@@ -177,8 +177,11 @@ fn quote_ambiguous_strings(value: &mut Value, nonce: &str, quotes: &mut Vec<(Str
 }
 
 /// 登记一处替换，返回占位符文本。
+///
+/// 索引补零到固定宽度：令牌之间互不为前缀，避免回填阶段 `_1` 误匹配
+/// `_10`/`_11` 等造成的"占位符冲突"误报（回填要求每个令牌恰好出现一次）。
 fn push_quote(nonce: &str, quotes: &mut Vec<(String, String)>, text: &str) -> String {
-    let token = format!("{nonce}_{}", quotes.len());
+    let token = format!("{nonce}_{:06}", quotes.len());
     quotes.push((token.clone(), format!("'{}'", text.replace('\'', "''"))));
     token
 }
@@ -457,6 +460,22 @@ mod tests {
         assert!(lines[0].starts_with("'off':"), "{text}");
         assert!(lines[1].starts_with("z:"), "{text}");
         assert!(lines[2].starts_with("a:"), "{text}");
+        assert_eq!(roundtrip(&value), value);
+    }
+
+    #[test]
+    fn quotes_more_than_ten_ambiguous_strings() {
+        // 回归：索引 >= 10 时 `_1` 曾是 `_10` 的前缀，回填阶段误报占位符冲突。
+        let mut map = serde_json::Map::new();
+        for i in 0..25 {
+            map.insert(format!("k{i}"), json!(i.to_string()));
+        }
+        let value = Value::Object(map);
+        let text = yaml_text(&value).expect("生成 YAML");
+        assert!(text.contains("k1: '1'"), "{text}");
+        assert!(text.contains("k10: '10'"), "{text}");
+        assert!(text.contains("k24: '24'"), "{text}");
+        assert!(!text.contains("cnodesq"), "占位符未全部回填：{text}");
         assert_eq!(roundtrip(&value), value);
     }
 }
