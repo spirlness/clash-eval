@@ -1,0 +1,84 @@
+{
+  "generated_by": "python cnodes.build_phone.BUILDERS(node, label) on this verified.json; labels from cnodes.select.pick_phone with cnodes.config.DEFAULTS; q/sub_url from cnodes.build_phone with phone.host=192.168.77.5",
+  "items": [
+    {
+      "id": "hk1",
+      "type": "vless",
+      "label": "🇭🇰 HK 01 vless 0.3s",
+      "uri": "vless://11111111-1111-4111-8111-111111111111@hk1.example.com:443?type=tcp&encryption=none&security=reality&pbk=jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0&sid=0123456789abcdef&sni=www.example.com&fp=chrome&flow=xtls-rprx-vision#%F0%9F%87%AD%F0%9F%87%B0%20HK%2001%20vless%200.3s"
+    },
+    {
+      "id": "hk2",
+      "type": "vmess",
+      "label": "🇭🇰 HK 02 vmess 0.5s",
+      "uri": "vmess://eyJ2IjogIjIiLCAicHMiOiAi8J+HrfCfh7AgSEsgMDIgdm1lc3MgMC41cyIsICJhZGQiOiAiaGsyLmV4YW1wbGUuY29tIiwgInBvcnQiOiAiODQ0MyIsICJpZCI6ICIyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIiLCAiYWlkIjogIjAiLCAic2N5IjogImF1dG8iLCAibmV0IjogIndzIiwgInR5cGUiOiAibm9uZSIsICJob3N0IjogImNkbi5leGFtcGxlLmNvbSIsICJwYXRoIjogIi9yYXkiLCAidGxzIjogInRscyIsICJzbmkiOiAiY2RuLmV4YW1wbGUuY29tIn0="
+    },
+    {
+      "id": "us1",
+      "type": "trojan",
+      "label": "🇺🇸 US 01 trojan 0.4s",
+      "uri": "trojan://p%40ss%20word%2F%E6%B1%89%E5%AD%97%3F@us1.example.com:443?sni=trojan.example.com&type=grpc&serviceName=GunService#%F0%9F%87%BA%F0%9F%87%B8%20US%2001%20trojan%200.4s"
+    },
+    {
+      "id": "jp1",
+      "type": "ss",
+      "label": "🇯🇵 JP 01 ss 0.6s",
+      "uri": "ss://YWVzLTEyOC1nY206c3M6cGFzcyt3b3JkLz0@jp1.example.com:8388#%F0%9F%87%AF%F0%9F%87%B5%20JP%2001%20ss%200.6s"
+    },
+    {
+      "id": "sg1",
+      "type": "hysteria2",
+      "label": "🇸🇬 SG 01 hysteria2 0.7s",
+      "uri": "hysteria2://hy2%20pass%21@sg1.example.com:443?sni=hy2.example.com&insecure=0&obfs=salamander&obfs-password=obfs%20pass#%F0%9F%87%B8%F0%9F%87%AC%20SG%2001%20hysteria2%200.7s"
+    },
+    {
+      "id": "nl1",
+      "type": "vless",
+      "label": "🇳🇱 NL 01 vless 0.8s",
+      "uri": "vless://33333333-3333-4333-8333-333333333333@nl1.example.com:2053?type=ws&encryption=none&security=tls&host=nl1.example.com&path=None#%F0%9F%87%B3%F0%9F%87%B1%20NL%2001%20vless%200.8s"
+    }
+  ],
+  "q_cases": [
+    {
+      "input": "",
+      "quoted": ""
+    },
+    {
+      "input": "simple",
+      "quoted": "simple"
+    },
+    {
+      "input": "a b",
+      "quoted": "a%20b"
+    },
+    {
+      "input": "a+b/c?d=e&f",
+      "quoted": "a%2Bb%2Fc%3Fd%3De%26f"
+    },
+    {
+      "input": "汉字🙂",
+      "quoted": "%E6%B1%89%E5%AD%97%F0%9F%99%82"
+    },
+    {
+      "input": "A-Z_a.z~09",
+      "quoted": "A-Z_a.z~09"
+    },
+    {
+      "input": "100%",
+      "quoted": "100%25"
+    },
+    {
+      "input": "x'y",
+      "quoted": "x%27y"
+    },
+    {
+      "input": "None",
+      "quoted": "None"
+    },
+    {
+      "input": "😀",
+      "quoted": "%F0%9F%98%80"
+    }
+  ],
+  "sub_url": "http://192.168.77.5:59192/shadowrocket-sub.txt"
+}
