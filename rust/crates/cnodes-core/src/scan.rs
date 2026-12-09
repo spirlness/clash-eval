@@ -15,6 +15,7 @@ use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 
 use crate::core::TempCore;
+use crate::interrupt;
 use crate::net;
 use crate::parsing::is_valid;
 use crate::sanitize::clean_node;
@@ -294,15 +295,10 @@ impl Drop for TunGuard {
     }
 }
 
-fn install_ctrlc(cfg: &Config, state: &Arc<Mutex<RestoreState>>) {
+fn install_ctrlc(cfg: &Config, state: &Arc<Mutex<RestoreState>>) -> bool {
     let cfg = cfg.clone();
     let state = Arc::clone(state);
-    if let Err(err) = ctrlc::set_handler(move || {
-        restore_once(&cfg, &state);
-        std::process::exit(130);
-    }) {
-        log(format!("!! Ctrl-C 处理器安装失败：{err}"));
-    }
+    interrupt::set_handler(move || restore_once(&cfg, &state))
 }
 
 /// 临时内核只在本作用域内存在；退出时停止内核并等待，与 Python 的 finally 一致。
@@ -536,7 +532,11 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
         prev: Some(prev_tun),
         restored: false,
     }));
-    install_ctrlc(cfg, &restore_state);
+    let installed = install_ctrlc(cfg, &restore_state);
+    if !installed {
+        log("!! 未能注册 Ctrl-C 兜底处理器，仅依赖 RAII 恢复 TUN");
+    }
+    let _interrupt_clear = interrupt::ClearGuard;
     let _tun_guard = TunGuard {
         cfg: cfg.clone(),
         state: Arc::clone(&restore_state),

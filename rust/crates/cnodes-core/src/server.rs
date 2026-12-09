@@ -10,6 +10,7 @@ use anyhow::Result;
 use tiny_http::{Header, Request, Response, Server, StatusCode};
 
 use crate::build_phone::{lan_ip, sub_url};
+use crate::interrupt;
 use crate::types::{Config, ServeArgs};
 use crate::util::log;
 
@@ -44,12 +45,9 @@ pub fn serve(cfg: &Config, args: &ServeArgs) -> Result<()> {
     Ok(())
 }
 
-/// Ctrl-C 时打印停止信息并以 130 退出（与 Python 的 KeyboardInterrupt 对齐）。
+/// Ctrl-C 时打印停止信息；退出码 130 由进程级分发器统一处理。
 fn install_ctrlc_handler() {
-    let _ = ctrlc::set_handler(|| {
-        log("已停止");
-        std::process::exit(130);
-    });
+    interrupt::set_handler(|| log("已停止"));
 }
 
 fn handle(request: Request, root: &Path) {

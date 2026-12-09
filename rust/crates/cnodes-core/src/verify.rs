@@ -14,13 +14,14 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use serde_json::{json, Map, Value};
 
 use crate::core::TempCore;
+use crate::interrupt;
 use crate::net;
 use crate::types::{Config, Node, Run, VerifyArgs};
 use crate::util;
@@ -165,7 +166,11 @@ pub fn run(cfg: &Config, run: &Run, args: &VerifyArgs) -> Result<Vec<Node>> {
 
     // Ctrl-C 兜底：中断时恢复 TUN 并停掉临时内核（与 Python `finally` 同序）。
     let state = Arc::new(InterruptState::new(cfg.clone(), prev_tun));
-    install_ctrl_c_state(Arc::clone(&state));
+    let installed = install_ctrl_c_state(Arc::clone(&state));
+    if !installed {
+        util::log("!! 未能注册 Ctrl-C 兜底处理器，仅依赖 RAII 恢复 TUN");
+    }
+    let _interrupt_clear = interrupt::ClearGuard;
     let _guard = TunGuard(Arc::clone(&state));
 
     let outcome = verify_selected(cfg, run, &mut sel, &state);
@@ -451,35 +456,18 @@ impl Drop for TunGuard {
     }
 }
 
-static CTRL_C_STATE: OnceLock<Mutex<Option<Arc<InterruptState>>>> = OnceLock::new();
-static CTRL_C_HANDLER: Once = Once::new();
-
-/// 注册进程级 Ctrl-C 处理器；重复调用只更新「当前中断状态」。
+/// 注册当前验证的中断清理：先恢复 TUN（最关键），再停掉临时内核。
 ///
-/// 处理器只注册一次（`ctrlc` 不支持反注册），每次 `run` 把它指向最新的状态，
-/// 因此同一进程多次验证时仍能恢复正确的 TUN 状态并停掉当前临时内核。
-fn install_ctrl_c_state(state: Arc<InterruptState>) {
-    let slot = CTRL_C_STATE.get_or_init(|| Mutex::new(None));
-    *slot.lock().unwrap_or_else(|err| err.into_inner()) = Some(state);
-    CTRL_C_HANDLER.call_once(|| {
-        let registered = ctrlc::set_handler(|| {
-            let slot = CTRL_C_STATE.get_or_init(|| Mutex::new(None));
-            let current = slot.lock().unwrap_or_else(|err| err.into_inner()).clone();
-            if let Some(state) = current {
-                // 先恢复 TUN（最关键），再停掉临时内核。
-                state.restorer.restore();
-                let core = {
-                    let mut slot = state.core.lock().unwrap_or_else(|err| err.into_inner());
-                    slot.take()
-                };
-                if let Some(mut core) = core {
-                    core.close();
-                }
-            }
-            std::process::exit(130);
-        });
-        if registered.is_err() {
-            util::log("!! 未能注册 Ctrl-C 兜底处理器，仅依赖 RAII 恢复 TUN");
+/// 返回 `false` 表示进程级处理器注册失败；此时仅依赖 RAII guard。
+fn install_ctrl_c_state(state: Arc<InterruptState>) -> bool {
+    interrupt::set_handler(move || {
+        state.restorer.restore();
+        let core = {
+            let mut slot = state.core.lock().unwrap_or_else(|err| err.into_inner());
+            slot.take()
+        };
+        if let Some(mut core) = core {
+            core.close();
         }
-    });
+    })
 }

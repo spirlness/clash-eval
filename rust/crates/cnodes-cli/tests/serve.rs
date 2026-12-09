@@ -46,7 +46,6 @@ fn wait_until_listening(port: u16) {
 }
 
 #[test]
-#[ignore = "需要 U8 的 build_phone::lan_ip/sub_url；合并后由 F4 去掉 ignore"]
 fn serve_static_files_and_reject_traversal() {
     let dir = tempfile::tempdir().expect("创建服务目录");
     std::fs::write(dir.path().join("shadowrocket-sub.txt"), "hello-sub\n").expect("写订阅");
