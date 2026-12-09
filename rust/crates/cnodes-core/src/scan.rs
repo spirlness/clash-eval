@@ -1,18 +1,955 @@
 //! 直连扫描：TCP 可达性 → 临时内核握手 → 复测延迟 → 真实出口。
 //!
-//! 由 U5 实现。TUN 生命周期必须是「读原状态 → 关 → 探测 → finally 恢复」，
-//! 并用 RAII guard + ctrlc 处理器双保险。
+//! 与 Python `cnodes/scan.py` 对等。TUN 生命周期固定为「读原状态 → 关 →
+//! 控制探测 → finally 恢复」：RAII guard 覆盖错误/panic，ctrlc 处理器在
+//! Ctrl-C 时按原状态恢复一次并 `exit(130)`；两者共享「是否已恢复」标记，
+//! 避免重复恢复。
 
-use anyhow::Result;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use anyhow::{anyhow, bail, Result};
+use rayon::prelude::*;
+use serde_json::{json, Map, Value};
+
+use crate::core::TempCore;
+use crate::net;
+use crate::parsing::is_valid;
+use crate::sanitize::clean_node;
 use crate::types::{Config, Node, Run, ScanArgs};
+use crate::util::{self, endpoint_key, log, nbool, nstr, read_json, value_string, write_json};
+
+/// 走 UDP 的协议：不做 TCP 握手，直接塞进临时内核。
+const UDP_TYPES: [&str; 2] = ["hysteria2", "tuic"];
+
+fn is_udp(node: &Node) -> bool {
+    nstr(node, "type").is_some_and(|kind| UDP_TYPES.contains(&kind))
+}
+
+// ---------------------------------------------------------------------------
+// 候选组装
+// ---------------------------------------------------------------------------
+
+/// 只保留 JSON 数组里的对象项；Python 的 `add()` 同样跳过非 dict。
+fn node_objects(value: Value) -> Vec<Node> {
+    match value {
+        Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| match item {
+                Value::Object(map) => Some(map),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn load_pool(run: &Run) -> Result<Vec<Node>> {
+    let geo = run.file("pool-geo.json");
+    let path = if geo.exists() {
+        geo
+    } else {
+        run.file("pool.json")
+    };
+    let value = read_json(&path, Value::Array(Vec::new()))?;
+    Ok(node_objects(value))
+}
+
+/// `None` 表示 new.json 缺失（或内容为 `null`），此时回退到 pool。
+fn load_new(run: &Run) -> Result<Option<Vec<Node>>> {
+    let value = read_json(&run.file("new.json"), Value::Null)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(node_objects(value)))
+}
+
+fn load_subscription(cfg: &Config) -> Result<Vec<Node>> {
+    let path = cfg.require("clash.subscription")?;
+    let path = Path::new(&path);
+    let value = util::load_yaml(path)
+        .map_err(|err| anyhow!("读取订阅失败（{}）：{err}", path.display()))?;
+    let mapping = value
+        .as_object()
+        .ok_or_else(|| anyhow!("订阅文件不是 YAML 映射：{}", path.display()))?;
+    Ok(match mapping.get("proxies") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_object().cloned())
+            .collect(),
+        // Python 迭代非列表的 truthy 值只会得到字符串/键，全部被 add() 跳过。
+        _ => Vec::new(),
+    })
+}
+
+fn srv_cc(node: &Node) -> String {
+    node.get("_srv_cc")
+        .map(value_string)
+        .unwrap_or_default()
+        .to_uppercase()
+}
 
 /// 组装候选：当天新增 + 历史池中的 UDP/reality + 当前订阅节点。
-pub fn build_candidates(_cfg: &Config, _run: &Run, _args: &ScanArgs) -> Result<Vec<Node>> {
-    unimplemented!()
+pub fn build_candidates(cfg: &Config, run: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
+    let pool = load_pool(run)?;
+    let new = load_new(run)?;
+    let sub_nodes = if args.no_sub {
+        Vec::new()
+    } else {
+        load_subscription(cfg)?
+    };
+
+    let country = args.country.as_deref().unwrap_or("").to_uppercase();
+    let mut picked: Vec<Node> = Vec::new();
+    let mut seen: HashSet<(String, i64)> = HashSet::new();
+
+    let mut add = |p: &Node, why: &str| {
+        let key = endpoint_key(p);
+        if !seen.insert(key) {
+            return;
+        }
+        let mut q = p.clone();
+        q.insert("_why".to_string(), Value::String(why.to_string()));
+        picked.push(q);
+    };
+
+    if !country.is_empty() {
+        for p in &pool {
+            if srv_cc(p) == country {
+                add(p, "geo");
+            }
+        }
+        for p in &sub_nodes {
+            if srv_cc(p) == country {
+                add(p, "sub");
+            }
+        }
+    } else {
+        match &new {
+            Some(new_nodes) => {
+                for p in new_nodes {
+                    add(p, "new");
+                }
+            }
+            None => {
+                for p in &pool {
+                    add(p, "pool");
+                }
+            }
+        }
+        for p in &pool {
+            if is_udp(p) {
+                add(p, "udp");
+            } else if nbool(p, "reality-opts") {
+                add(p, "reality");
+            }
+        }
+        if args.all {
+            for p in &pool {
+                add(p, "pool");
+            }
+        }
+        for p in &sub_nodes {
+            add(p, "sub");
+        }
+    }
+
+    if !country.is_empty() && picked.is_empty() {
+        bail!(
+            "池中没有 _srv_cc={country} 的节点，请先运行 `python -m cnodes geo --country {country}`"
+        );
+    }
+    if args.limit > 0 {
+        picked.truncate(args.limit);
+    }
+    Ok(picked)
+}
+
+// ---------------------------------------------------------------------------
+// tcp-cache.json：兼容新旧两种历史格式
+// ---------------------------------------------------------------------------
+
+struct TcpRow {
+    server: String,
+    port: i64,
+    ip: Option<String>,
+    ms: i64,
+    node: Node,
+}
+
+fn cache_key(node: &Node) -> String {
+    format!(
+        "{}:{}",
+        server_string(node).to_lowercase(),
+        util::ni64_or(node, "port", 0)
+    )
+}
+
+/// 新格式：`{ "server:port": {"ip": ..., "ms": ...} }`；
+/// 旧格式：`[[node, ip, ms], ...]`。无法解析的条目跳过（与 Python 相同）。
+fn load_tcp_cache(path: &Path) -> Result<HashMap<String, i64>> {
+    let raw = read_json(path, Value::Null)?;
+    let mut cache: HashMap<String, i64> = HashMap::new();
+    match raw {
+        Value::Object(entries) => {
+            for (key, value) in entries {
+                let ms = match &value {
+                    Value::Object(fields) => fields.get("ms").and_then(util::value_i64),
+                    // 旧式 list 值：Python 取 v[3]；字符串则取第 4 个字符。
+                    Value::Array(items) => items.get(3).and_then(util::value_i64),
+                    Value::String(text) => text
+                        .chars()
+                        .nth(3)
+                        .and_then(|c| c.to_digit(10))
+                        .map(i64::from),
+                    _ => None,
+                };
+                if let Some(ms) = ms {
+                    cache.insert(key, ms);
+                }
+            }
+        }
+        Value::Array(rows) => {
+            for row in rows {
+                let Value::Array(items) = row else { continue };
+                if items.len() != 3 {
+                    continue;
+                }
+                let Some(node) = items[0].as_object() else {
+                    continue;
+                };
+                if items[2].is_null() {
+                    continue;
+                }
+                let Some(ms) = util::value_i64(&items[2]) else {
+                    continue;
+                };
+                let Some(server) = node.get("server") else {
+                    continue;
+                };
+                let Some(port) = node.get("port").and_then(util::value_i64) else {
+                    continue;
+                };
+                cache.insert(
+                    format!("{}:{port}", value_string(server).to_lowercase()),
+                    ms,
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(cache)
+}
+
+fn save_tcp_cache(path: &Path, rows: &[TcpRow]) -> Result<()> {
+    let mut out: Map<String, Value> = Map::new();
+    for row in rows {
+        let mut entry: Map<String, Value> = Map::new();
+        entry.insert(
+            "ip".to_string(),
+            row.ip.clone().map(Value::String).unwrap_or(Value::Null),
+        );
+        entry.insert("ms".to_string(), Value::from(row.ms));
+        out.insert(
+            format!("{}:{}", row.server.to_lowercase(), row.port),
+            Value::Object(entry),
+        );
+    }
+    write_json(path, &Value::Object(out))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// TUN 双保险：RAII guard + ctrlc
+// ---------------------------------------------------------------------------
+
+struct RestoreState {
+    prev: Option<bool>,
+    restored: bool,
+}
+
+/// 共享的「恢复一次」逻辑；guard 与 ctrlc 处理器都走这里。
+fn restore_once(cfg: &Config, state: &Arc<Mutex<RestoreState>>) {
+    let mut guard = state.lock().unwrap_or_else(|err| err.into_inner());
+    if guard.restored {
+        return;
+    }
+    guard.restored = true;
+    let prev = guard.prev;
+    drop(guard);
+    net::restore_tun(cfg, prev);
+}
+
+/// 作用域退出（含错误与 panic 展开）时恢复 TUN 原状态。
+struct TunGuard {
+    cfg: Config,
+    state: Arc<Mutex<RestoreState>>,
+}
+
+impl Drop for TunGuard {
+    fn drop(&mut self) {
+        restore_once(&self.cfg, &self.state);
+    }
+}
+
+fn install_ctrlc(cfg: &Config, state: &Arc<Mutex<RestoreState>>) {
+    let cfg = cfg.clone();
+    let state = Arc::clone(state);
+    if let Err(err) = ctrlc::set_handler(move || {
+        restore_once(&cfg, &state);
+        std::process::exit(130);
+    }) {
+        log(format!("!! Ctrl-C 处理器安装失败：{err}"));
+    }
+}
+
+/// 临时内核只在本作用域内存在；退出时停止内核并等待，与 Python 的 finally 一致。
+#[derive(Default)]
+struct CoreGuard {
+    core: Option<TempCore>,
+}
+
+impl CoreGuard {
+    fn get(&self) -> Result<&TempCore> {
+        self.core.as_ref().ok_or_else(|| anyhow!("临时内核未就绪"))
+    }
+}
+
+impl Drop for CoreGuard {
+    fn drop(&mut self) {
+        if let Some(mut core) = self.core.take() {
+            core.close();
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 出口探测（经临时内核混合端口的代理）
+// ---------------------------------------------------------------------------
+
+struct ExitInfo {
+    exit: Value,
+    /// `None` 表示不写 `_exit_city`（Cloudflare 分支）。
+    city: Option<Value>,
+    ip: Value,
+    isp: Value,
+}
+
+fn probe_exit(client: &reqwest::blocking::Client) -> Result<ExitInfo> {
+    let text = client
+        .get("https://www.cloudflare.com/cdn-cgi/trace")
+        .timeout(Duration::from_secs(10))
+        .send()?
+        .text()?;
+    let mut loc: Option<String> = None;
+    let mut ip: Option<String> = None;
+    for line in text.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            match key {
+                "loc" => loc = Some(value.to_string()),
+                "ip" => ip = Some(value.to_string()),
+                _ => {}
+            }
+        }
+    }
+    match loc {
+        Some(loc) if !loc.is_empty() => Ok(ExitInfo {
+            exit: Value::String(loc),
+            city: None,
+            ip: ip.map(Value::String).unwrap_or(Value::Null),
+            isp: Value::String("cloudflare".to_string()),
+        }),
+        _ => {
+            let value = ipapi_exit(client)?;
+            let map = value
+                .as_object()
+                .cloned()
+                .ok_or_else(|| anyhow!("ip-api 返回格式错误"))?;
+            Ok(ExitInfo {
+                exit: map.get("countryCode").cloned().unwrap_or(Value::Null),
+                city: Some(map.get("city").cloned().unwrap_or(Value::Null)),
+                ip: map.get("query").cloned().unwrap_or(Value::Null),
+                isp: map.get("isp").cloned().unwrap_or(Value::Null),
+            })
+        }
+    }
+}
+
+fn ipapi_exit(client: &reqwest::blocking::Client) -> Result<Value> {
+    let url = "http://ip-api.com/json/?fields=countryCode,city,query,isp";
+    for attempt in 0..2u64 {
+        // 本 workspace 的 reqwest 未启用 json feature，手动解析响应文本。
+        let parsed = client
+            .get(url)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .and_then(|resp| resp.text())
+            .map_err(anyhow::Error::from)
+            .and_then(|text| serde_json::from_str::<Value>(&text).map_err(anyhow::Error::from));
+        match parsed {
+            Ok(value) => return Ok(value),
+            Err(_) => std::thread::sleep(Duration::from_secs(3 + attempt * 3)),
+        }
+    }
+    Err(anyhow!("ip-api failed"))
+}
+
+// ---------------------------------------------------------------------------
+// 日志辅助：尽量贴近 Python 的 str()/repr()
+// ---------------------------------------------------------------------------
+
+fn py_int_list(values: &[i64]) -> String {
+    let items: Vec<String> = values.iter().map(i64::to_string).collect();
+    format!("[{}]", items.join(", "))
+}
+
+fn py_repr_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => format!("'{text}'"),
+        other => value_string(other),
+    }
+}
+
+fn counter_repr<'a>(values: impl Iterator<Item = Option<&'a Value>>) -> String {
+    let mut keys: Vec<Value> = Vec::new();
+    let mut counts: Vec<usize> = Vec::new();
+    for value in values {
+        let key = value.cloned().unwrap_or(Value::Null);
+        match keys.iter().position(|existing| *existing == key) {
+            Some(index) => counts[index] += 1,
+            None => {
+                keys.push(key);
+                counts.push(1);
+            }
+        }
+    }
+    let items: Vec<String> = keys
+        .iter()
+        .zip(counts)
+        .map(|(key, count)| format!("{}: {count}", py_repr_value(key)))
+        .collect();
+    format!("{{{}}}", items.join(", "))
+}
+
+// ---------------------------------------------------------------------------
+// 扫描主流程
+// ---------------------------------------------------------------------------
+
+fn server_string(node: &Node) -> String {
+    node.get("server").map(value_string).unwrap_or_default()
+}
+
+fn node_name(node: &Node) -> String {
+    nstr(node, "name").unwrap_or_default().to_string()
+}
+
+fn detach_meta(node: &Node) -> Node {
+    let mut node = node.clone();
+    for key in ["_why", "_src", "_srv_cc"] {
+        node.remove(key);
+    }
+    node
+}
+
+/// 从源节点生成 `mNNNN` 命名的握手样本；返回样本名。
+fn push_sample(nodes: &mut Vec<Node>, source: &Node) -> String {
+    let mut node = detach_meta(source);
+    let name = format!("m{:04}", nodes.len());
+    node.insert("name".to_string(), Value::String(name.clone()));
+    nodes.push(node);
+    name
+}
+
+/// 握手样本的原始元数据（出口写回 `_src/_why/_srv_cc/_ip/_tcp_ms` 用）。
+#[derive(Clone, Default)]
+struct NodeMeta {
+    node: Node,
+    ip: Option<String>,
+    ms: Option<i64>,
+}
+
+/// 一轮或多轮 delay 的结果。
+struct DelaySample {
+    node: Node,
+    rounds: Vec<i64>,
+    best: i64,
+}
+
+fn build_rows(
+    tcp_c: &[Node],
+    fresh: Vec<(Node, String, i64)>,
+    cache: &HashMap<String, i64>,
+) -> Vec<TcpRow> {
+    let mut rows: Vec<TcpRow> = Vec::new();
+    for node in tcp_c {
+        if let Some(ms) = cache.get(&cache_key(node)) {
+            rows.push(TcpRow {
+                server: server_string(node),
+                port: util::ni64_or(node, "port", 0),
+                ip: None,
+                ms: *ms,
+                node: node.clone(),
+            });
+        }
+    }
+    for (node, ip, ms) in fresh {
+        rows.push(TcpRow {
+            server: server_string(&node),
+            port: util::ni64_or(&node, "port", 0),
+            ip: Some(ip),
+            ms,
+            node,
+        });
+    }
+    rows
 }
 
 /// 执行扫描，返回可用节点并写 `scan.json`。
-pub fn run(_cfg: &Config, _run: &Run, _args: &ScanArgs) -> Result<Vec<Node>> {
-    unimplemented!()
+pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
+    let cands = build_candidates(cfg, run_dir, args)?;
+    log(format!("候选 {} 条", cands.len()));
+
+    let mut cleaned: Vec<Node> = Vec::new();
+    for p in &cands {
+        let Some(mut q) = clean_node(p) else {
+            continue;
+        };
+        if !is_valid(&q, true) {
+            continue;
+        }
+        for key in ["_why", "_src", "_srv_cc"] {
+            let value = p.get(key).cloned().unwrap_or(Value::Null);
+            q.insert(key.to_string(), value);
+        }
+        cleaned.push(q);
+    }
+    let tcp_c: Vec<Node> = cleaned.iter().filter(|p| !is_udp(p)).cloned().collect();
+    let udp_c: Vec<Node> = cleaned.iter().filter(|p| is_udp(p)).cloned().collect();
+    log(format!("清洗后 TCP {} + UDP {}", tcp_c.len(), udp_c.len()));
+
+    let prev_tun = net::tun_state(cfg)
+        .ok_or_else(|| anyhow!("Clash 控制器不可达，无法确认/关闭 TUN；请先启动 Clash Verge"))?;
+    let restore_state = Arc::new(Mutex::new(RestoreState {
+        prev: Some(prev_tun),
+        restored: false,
+    }));
+    install_ctrlc(cfg, &restore_state);
+    let _tun_guard = TunGuard {
+        cfg: cfg.clone(),
+        state: Arc::clone(&restore_state),
+    };
+    // 声明顺序保证先停内核、再恢复 TUN（与 Python finally 一致）。
+    let mut core_guard = CoreGuard::default();
+
+    net::set_tun(cfg, false)?;
+    std::thread::sleep(Duration::from_millis(1500));
+    let target = cfg.get_str("network.control_target", "1.2.3.4:443");
+    let control_ms = net::control_probe(&target, Duration::from_millis(2500));
+    log(format!("控制探测 {control_ms:.0}ms"));
+    if control_ms < cfg.get_f64("network.control_min_ms", 1500.0) {
+        bail!("TUN 仍在拦截流量（控制探测过快），已中止");
+    }
+
+    // --- TCP 探测（带缓存） -------------------------------------------------
+    let cache_path = run_dir.file("tcp-cache.json");
+    let cache = load_tcp_cache(&cache_path)?;
+    let todo: Vec<Node> = tcp_c
+        .iter()
+        .filter(|node| !cache.contains_key(&cache_key(node)))
+        .cloned()
+        .collect();
+    log(format!(
+        "TCP 探测：缓存 {}，待测 {}",
+        tcp_c.len() - todo.len(),
+        todo.len()
+    ));
+
+    let started = Instant::now();
+    let tcp_workers = cfg.get_i64("scan.tcp_workers", 200).max(1) as usize;
+    let tcp_timeout = Duration::from_secs_f64(cfg.get_f64("scan.tcp_timeout", 2.2).max(0.001));
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(tcp_workers)
+        .build()?;
+    let fresh: Vec<(Node, String, i64)> = pool.install(|| {
+        todo.par_iter()
+            .filter_map(|node| {
+                net::tcp_probe(node, tcp_timeout).map(|(ip, ms)| (node.clone(), ip, ms))
+            })
+            .collect()
+    });
+    log(format!(
+        "TCP 开放 {}/{}，用时 {:.0}s",
+        fresh.len(),
+        todo.len(),
+        started.elapsed().as_secs_f64()
+    ));
+
+    let mut rows = build_rows(&tcp_c, fresh, &cache);
+    save_tcp_cache(&cache_path, &rows)?;
+    rows.sort_by_key(|row| row.ms);
+
+    let mut seen_servers: HashSet<String> = HashSet::new();
+    let mut dedup: Vec<&TcpRow> = Vec::new();
+    for row in &rows {
+        if seen_servers.insert(row.server.to_lowercase()) {
+            dedup.push(row);
+        }
+    }
+    log(format!(
+        "TCP 开放 {}，按服务器去重 {}",
+        rows.len(),
+        dedup.len()
+    ));
+
+    // --- 命名并组装握手样本（TCP 先行，UDP 直接加入） -----------------------
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut meta: HashMap<String, NodeMeta> = HashMap::new();
+    for row in dedup {
+        let name = push_sample(&mut nodes, &row.node);
+        meta.insert(
+            name,
+            NodeMeta {
+                node: row.node.clone(),
+                ip: row.ip.clone(),
+                ms: Some(row.ms),
+            },
+        );
+    }
+    for node in &udp_c {
+        let name = push_sample(&mut nodes, node);
+        meta.insert(
+            name,
+            NodeMeta {
+                node: node.clone(),
+                ip: None,
+                ms: None,
+            },
+        );
+    }
+    log(format!("握手样本 {}", nodes.len()));
+    if nodes.is_empty() {
+        log("没有可达候选，本次扫描为空");
+        write_json(&run_dir.file("scan.json"), &Value::Array(Vec::new()))?;
+        return Ok(Vec::new());
+    }
+
+    // --- 临时内核握手 -------------------------------------------------------
+    let core = TempCore::ready(
+        cfg,
+        nodes,
+        "scan",
+        &run_dir.path,
+        &run_dir.log_path("temp-core"),
+    )?;
+    if !core.dropped().is_empty() {
+        let shown: Vec<&str> = core.dropped().iter().take(12).map(String::as_str).collect();
+        log(format!(
+            "内核剔除 {} 条：{}",
+            core.dropped().len(),
+            shown.join(", ")
+        ));
+    }
+    let core_nodes: Vec<Node> = core.nodes().to_vec();
+    core_guard.core = Some(core);
+    let core = core_guard.get()?;
+
+    let delay_timeout = cfg.get_i64("scan.delay_timeout", 6000).max(0) as u64;
+    let started = Instant::now();
+    let handshake_workers = cfg.get_i64("scan.handshake_workers", 80).max(1) as usize;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(handshake_workers)
+        .build()?;
+    let first: Vec<DelaySample> = pool.install(|| {
+        core_nodes
+            .par_iter()
+            .map(|node| {
+                let (rounds, best) = core.delay(&node_name(node), 1, delay_timeout);
+                DelaySample {
+                    node: node.clone(),
+                    rounds,
+                    best,
+                }
+            })
+            .collect()
+    });
+    let surv: Vec<(Node, i64)> = first
+        .iter()
+        .filter(|sample| sample.best > 0)
+        .map(|sample| {
+            (
+                sample.node.clone(),
+                sample.rounds.first().copied().unwrap_or(-1),
+            )
+        })
+        .collect();
+    log(format!(
+        "第一轮握手通过 {}/{}，用时 {:.0}s",
+        surv.len(),
+        core_nodes.len(),
+        started.elapsed().as_secs_f64()
+    ));
+
+    // --- 复测 ---------------------------------------------------------------
+    let rounds = cfg.get_i64("scan.refine_rounds", 2).max(0) as usize;
+    let refine_workers = cfg.get_i64("scan.refine_workers", 24).max(1) as usize;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(refine_workers)
+        .build()?;
+    let mut res: Vec<DelaySample> = pool.install(|| {
+        surv.par_iter()
+            .map(|(node, first_round)| {
+                let (mut later, _) = core.delay(&node_name(node), rounds, delay_timeout);
+                let mut all = Vec::with_capacity(later.len() + 1);
+                all.push(*first_round);
+                all.append(&mut later);
+                let best = all.iter().copied().filter(|ms| *ms > 0).min().unwrap_or(-1);
+                DelaySample {
+                    node: node.clone(),
+                    rounds: all,
+                    best,
+                }
+            })
+            .collect()
+    });
+    // 稳定排序：可用节点按最优延迟升序，失败（<=0）排最后。
+    res.sort_by_key(|sample| (sample.best <= 0, sample.best));
+
+    let mut ok: Vec<Node> = Vec::new();
+    for sample in res {
+        if sample.best <= 0 {
+            continue;
+        }
+        let DelaySample {
+            node,
+            rounds: all_rounds,
+            best,
+        } = sample;
+        let origin = meta.get(&node_name(&node)).cloned().unwrap_or_default();
+        let mut q = node.clone();
+        q.insert(
+            "_rounds".to_string(),
+            Value::Array(all_rounds.iter().map(|ms| Value::from(*ms)).collect()),
+        );
+        q.insert("_best".to_string(), Value::from(best));
+        q.insert(
+            "_tcp_ms".to_string(),
+            origin.ms.map(Value::from).unwrap_or(Value::Null),
+        );
+        q.insert(
+            "_ip".to_string(),
+            origin.ip.clone().map(Value::String).unwrap_or(Value::Null),
+        );
+        q.insert(
+            "_src".to_string(),
+            origin.node.get("_src").cloned().unwrap_or(Value::Null),
+        );
+        q.insert(
+            "_why".to_string(),
+            origin.node.get("_why").cloned().unwrap_or(Value::Null),
+        );
+        q.insert(
+            "_srv_cc".to_string(),
+            origin.node.get("_srv_cc").cloned().unwrap_or(Value::Null),
+        );
+        log(format!(
+            "  D {best:>5}ms {:<16} {:<9} {}:{} [{}]",
+            py_int_list(&all_rounds),
+            nstr(&node, "type").unwrap_or_default(),
+            nstr(&node, "server").unwrap_or_default(),
+            util::ni64_or(&node, "port", 0),
+            q.get("_why").map(value_string).unwrap_or_default(),
+        ));
+        ok.push(q);
+    }
+    log(format!("直连可用 {}", ok.len()));
+
+    // --- 逐节点切 GLOBAL 并探测真实出口 -------------------------------------
+    let mixed_port = cfg.get_i64("temp_core.mixed_port", 7893);
+    let proxy = format!("http://127.0.0.1:{mixed_port}");
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .proxy(reqwest::Proxy::all(&proxy)?)
+        .build()?;
+
+    ok.sort_by_key(|node| util::ni64_or(node, "_best", i64::MAX));
+    for node in ok.iter_mut() {
+        let name = node_name(node);
+        let kind = nstr(node, "type").unwrap_or_default().to_string();
+        let server = server_string(node);
+        let port = util::ni64_or(node, "port", 0);
+        let best = util::ni64_or(node, "_best", 0);
+        let switched = core
+            .api(
+                "/proxies/GLOBAL",
+                "PUT",
+                Some(&json!({ "name": name })),
+                None,
+            )
+            .and_then(|_| {
+                std::thread::sleep(Duration::from_millis(300));
+                probe_exit(&client)
+            });
+        match switched {
+            Ok(exit) => {
+                node.insert("_exit".to_string(), exit.exit);
+                if let Some(city) = exit.city {
+                    node.insert("_exit_city".to_string(), city);
+                }
+                node.insert("_exit_ip".to_string(), exit.ip);
+                node.insert("_isp".to_string(), exit.isp);
+                log(format!(
+                    "  E {best:>5}ms {kind:<9} {server}:{port} -> {} {}",
+                    node.get("_exit").map(value_string).unwrap_or_default(),
+                    node.get("_exit_ip").map(value_string).unwrap_or_default(),
+                ));
+            }
+            Err(err) => {
+                node.insert("_exit".to_string(), Value::Null);
+                log(format!(
+                    "  E {best:>5}ms {kind:<9} {server}:{port} -> 失败 {err}"
+                ));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    write_json(
+        &run_dir.file("scan.json"),
+        &Value::Array(ok.iter().cloned().map(Value::Object).collect()),
+    )?;
+    log(format!(
+        "出口分布：{}",
+        counter_repr(ok.iter().map(|node| node.get("_exit")))
+    ));
+    log(format!(
+        "按来源：{}",
+        counter_repr(ok.iter().map(|node| node.get("_why")))
+    ));
+    Ok(ok)
+}
+
+// ---------------------------------------------------------------------------
+// 私有 helper 的单元测试（集成测试见 tests/scan.rs，只测 build_candidates）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn write(path: &Path, text: &str) {
+        fs::write(path, text).expect("写入测试文件");
+    }
+
+    fn row(server: &str, port: i64, ip: Option<&str>, ms: i64) -> TcpRow {
+        TcpRow {
+            server: server.to_string(),
+            port,
+            ip: ip.map(str::to_string),
+            ms,
+            node: Node::new(),
+        }
+    }
+
+    #[test]
+    fn tcp_cache_reads_legacy_dict_format() {
+        let dir = tempdir().expect("临时目录");
+        let path = dir.path().join("tcp-cache.json");
+        write(
+            &path,
+            r#"{
+                "Example.COM:443": {"ip": "1.2.3.4", "ms": 120},
+                "b.com:8443": {"ms": "77"},
+                "no-ms.com:1": {"ip": "5.6.7.8"},
+                "array.com:2": [0, 1, 2, 55],
+                "short.com:3": "abcde",
+                "digits.com:4": "1234",
+                "broken.com:5": {"ms": null},
+                "bool.com:6": {"ms": true}
+            }"#,
+        );
+        let cache = load_tcp_cache(&path).expect("解析旧 dict 格式");
+        assert_eq!(cache.get("Example.COM:443"), Some(&120));
+        assert_eq!(cache.get("b.com:8443"), Some(&77));
+        assert!(!cache.contains_key("no-ms.com:1"));
+        assert_eq!(cache.get("array.com:2"), Some(&55));
+        assert!(!cache.contains_key("short.com:3"));
+        assert_eq!(cache.get("digits.com:4"), Some(&4));
+        assert!(!cache.contains_key("broken.com:5"));
+        assert_eq!(cache.get("bool.com:6"), Some(&1));
+    }
+
+    #[test]
+    fn tcp_cache_reads_legacy_list_format() {
+        let dir = tempdir().expect("临时目录");
+        let path = dir.path().join("tcp-cache.json");
+        write(
+            &path,
+            r#"[
+                [{"server": "A.com", "port": 443}, "1.2.3.4", 88],
+                [{"server": "b.com", "port": "8443"}, null, 99],
+                [{"server": "c.com", "port": 1}, "x", null],
+                [{"port": 5}, "x", 10],
+                ["bad", "x", 10],
+                [{"server": "d.com"}, "x", 10],
+                [{"server": "e.com", "port": 2}, "x", "7"],
+                [{"server": "f.com", "port": 3}, "x", "nope"],
+                [{"server": "g.com", "port": 9}, "x", 1, 2]
+            ]"#,
+        );
+        let cache = load_tcp_cache(&path).expect("解析旧 list 格式");
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get("a.com:443"), Some(&88));
+        assert_eq!(cache.get("b.com:8443"), Some(&99));
+        assert_eq!(cache.get("e.com:2"), Some(&7));
+    }
+
+    #[test]
+    fn tcp_cache_missing_file_is_empty() {
+        let dir = tempdir().expect("临时目录");
+        let cache = load_tcp_cache(&dir.path().join("absent.json")).expect("缺文件不报错");
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn tcp_cache_malformed_json_is_error() {
+        let dir = tempdir().expect("临时目录");
+        let path = dir.path().join("tcp-cache.json");
+        write(&path, "{oops");
+        assert!(load_tcp_cache(&path).is_err());
+    }
+
+    #[test]
+    fn tcp_cache_writes_new_format_and_round_trips() {
+        let dir = tempdir().expect("临时目录");
+        let path = dir.path().join("tcp-cache.json");
+        let rows = vec![
+            row("Example.COM", 443, Some("1.2.3.4"), 120),
+            row("b.com", 8443, None, 77),
+        ];
+        save_tcp_cache(&path, &rows).expect("写缓存");
+
+        let written: Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("读回缓存")).expect("合法 JSON");
+        assert_eq!(
+            written["example.com:443"],
+            json!({"ip": "1.2.3.4", "ms": 120})
+        );
+        assert_eq!(written["b.com:8443"], json!({"ip": null, "ms": 77}));
+
+        let cache = load_tcp_cache(&path).expect("读回新格式");
+        assert_eq!(cache.get("example.com:443"), Some(&120));
+        assert_eq!(cache.get("b.com:8443"), Some(&77));
+    }
+
+    #[test]
+    fn cache_key_lowercases_server_and_parses_string_port() {
+        let node: Node = serde_json::from_value(json!({"server": "ExAmPle.COM", "port": "443"}))
+            .expect("节点是对象");
+        assert_eq!(cache_key(&node), "example.com:443");
+    }
 }
