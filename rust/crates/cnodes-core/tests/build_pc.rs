@@ -1,10 +1,7 @@
 //! `build_pc::build` 的黑盒测试。
 //!
-//! dry-run parity 依赖 `select::compose_pc` 与 `core::fix_subscription`；它们在本
-//! worktree 里还是 stub（`unimplemented!()`），因此完整的 dry-run parity 留给 F4
-//! 集成（`docs/RUST-REWRITE.md` 验收 5）。这里覆盖不依赖 stub 的失败路径，并保留
-//! 一个 `#[ignore]` 的 dry-run 用例；F4 实现 `compose_pc`/`fix_subscription` 后去掉
-//! ignore 即可启用。
+//! 覆盖失败路径与 dry-run（`select::compose_pc` + `core::fix_subscription` 已就绪，
+//! `docs/RUST-REWRITE.md` 验收 5）：dry-run 用例会真实调用本机 `mihomo -t` 校验预览。
 //!
 //! 测试只写临时目录；不读 `config/settings.yaml`，不碰 `data/`、`output/`，更不执行
 //! `--apply`。
@@ -115,10 +112,9 @@ fn build_requires_subscription_config() {
     );
 }
 
-/// F4 集成用例：`select::compose_pc` 与 `core::fix_subscription` 就绪后去掉 ignore。
-/// 准备一份最小 verified.json + subscription.yaml，断言 preview 落盘且含 proxies。
+/// dry-run 端到端用例：准备一份最小 verified.json + subscription.yaml，断言 preview
+/// 落盘且含 proxies。`fix_subscription` 会真实调用本机 `mihomo -t`（节点合法，应一次通过）。
 #[test]
-#[ignore = "select::compose_pc 与 core::fix_subscription 仍是 stub；dry-run parity 留给 F4"]
 fn build_dry_run_writes_preview() {
     let tmp = TempDir::new().unwrap();
     let run = temp_run(&tmp);
