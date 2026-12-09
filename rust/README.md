@@ -1,7 +1,7 @@
 # rust/ — cnodes 的 Rust 对等实现
 
-状态：foundation（workspace、共享类型、模块签名、CLI 骨架）已建立；各功能模块
-由并行单元实现，集成说明在 F4 完成后补齐。
+与仓库根目录的 Python `cnodes/` **完整对等**的 CLI：同样的子命令、同样的产物、
+同样的数据契约。Python 版保留为对照，本目录不修改它。
 
 ```powershell
 cargo build --workspace
@@ -9,9 +9,106 @@ cargo test --workspace
 cargo run -p cnodes-cli -- --help
 ```
 
-设计约定见 `docs/RUST-REWRITE.md` 与 `crates/cnodes-core/src/lib.rs`：
+所有命令都从**仓库根目录**执行（与 `cnodes.cmd` 的行为一致）；产物路径、运行目录、
+配置读取与 Python 版相同。
 
-- 节点是 `serde_json::Map`，保留任意协议字段与插入顺序；
-- 仓库根 = `CNODES_ROOT`，否则当前工作目录；相对路径相对它解析；
-- 网络与子进程同步阻塞，并发用 rayon（与 Python 线程池一一对应）；
-- Python 版 `cnodes/` 保留为对照，本目录不修改它。
+## 布局
+
+```
+rust/
+├── Cargo.toml                  # workspace
+├── crates/
+│   ├── cnodes-core/            # 核心库（对等 cnodes/）
+│   │   └── src/
+│   │       ├── lib.rs          # 模块声明
+│   │       ├── types.rs        # Node/Config/Run/Args/统计类型
+│   │       ├── config.rs       # settings.yaml + 内置默认值
+│   │       ├── state.rs        # data/runs/<时间戳>
+│   │       ├── util.rs         # 日志、JSON/YAML、节点键
+│   │       ├── parsing.rs      # YAML/base64/URI → 节点
+│   │       ├── sanitize.rs     # reality/uuid/ss 字段清洗
+│   │       ├── sources.rs      # 源下载
+│   │       ├── pool.rs         # 候选池
+│   │       ├── geo.rs          # 服务器国别标注
+│   │       ├── net.rs          # Clash 控制面 / TUN / TCP / HTTP
+│   │       ├── core.rs         # 临时 mihomo 内核
+│   │       ├── scan.rs         # 直连扫描
+│   │       ├── verify.rs       # 真实流量验证
+│   │       ├── select.rs       # 选点策略
+│   │       ├── build_pc.rs     # 电脑订阅构建与下发
+│   │       ├── build_phone.rs  # 手机 URI/二维码/订阅页
+│   │       ├── server.rs       # 静态 HTTP 服务
+│   │       └── status.rs       # 一屏状态
+│   └── cnodes-cli/
+│       └── src/main.rs         # clap 子命令
+└── fixtures/                   # 提交到仓库的小样本（无凭据）
+```
+
+## CLI 对等表
+
+| 命令 | 关键参数 | 产物/行为 |
+| --- | --- | --- |
+| `fetch` | `--run --sources --workers` | 下载到 `<run>/sources/` |
+| `pool` | `--run --dir --base` | `pool.json`、`new.json`、`pool-stats.json` |
+| `geo` | `--run --country` | `pool-geo.json`、`_srv_cc` |
+| `scan` | `--run --country --all --no-sub --limit` | `scan.json`、`tcp-cache.json` |
+| `verify` | `--run --limit` | `verified.json` |
+| `build-pc` | `--run --apply --no-prune` | 默认只写 `pc-preview.yaml` |
+| `build-phone` | `--run --out` | `output/shadowrocket/` 六件套 |
+| `serve` | `--port --bind --dir` | 静态服务；订阅路径固定 `/shadowrocket-sub.txt` |
+| `status` | 无 | 只读汇总 |
+| `maintain` | `--sources --apply --run` | 串起全流程，默认不下发电脑端 |
+
+通用参数：`--run <名称>` 指定运行目录，默认最近一次；`--config <路径>` 指定配置文件
+（也可用 `CNODES_CONFIG`）。相对路径相对仓库根（`CNODES_ROOT`，否则当前工作目录）。
+
+## 设计决策
+
+契约 `docs/RUST-REWRITE.md` 的 crate 列表是建议；实现时做了三处有意选择：
+
+1. **同步 + rayon，而不是 tokio**。Python 用 `ThreadPoolExecutor`，同步移植是一一对应的，
+   避免 async 着色到全部模块；HTTP 用 `reqwest::blocking`，并发用 rayon。
+2. **`serde_yaml_ng` 而不是 `serde_yml`**。同为 serde_yaml 的维护分支，API 与 0.10 一致。
+3. **`tiny_http` 而不是 `axum`**。只需静态文件服务，线程模型也更贴近 Python 的
+   `ThreadingTCPServer`。
+
+其余与 Python 的已知差异（语义不受影响）：
+
+- JSON 缩进用 2 空格（Python 用 1 空格）；YAML 文本格式不要求逐字节一致，
+  只要求语义一致且通过 `mihomo -t`。
+- PyYAML 按 YAML 1.1 解析 `yes/no/on/off` 为布尔；serde 系按 1.2。布尔字段读取保持
+  Python 真值语义（非空字符串为真）。
+- `pc-preview.yaml` / `status` 的日志行文本可能略有差异；节点、分组、URI 与文件内容
+  保持一致。
+
+## 安全约束
+
+- `build-pc` 默认 dry-run；只有显式 `--apply` 才写线上订阅/profile/runtime，写前备份、
+  失败回滚。
+- `scan` / `verify` 会读取并关闭 TUN，结束后按**读到的原状态**恢复；RAII guard 覆盖
+  错误与 panic，Ctrl-C 由处理器兜底恢复。
+- 临时内核使用独立端口（默认 9099/7893）与 `coretest/` 工作目录，与线上 9097/7897 隔离。
+- 手机端订阅服务默认 59192；测试一律使用其他端口。
+- `config/settings.yaml`、`data/`、`output/`、`legacy/` 不进入版本管理，也不要外发。
+
+## 测试
+
+fixture 在 `rust/fixtures/`，各模块自建小样本；不包含真实节点凭据。
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+与 Python 的 parity 由各模块的 `tests/*.rs` 断言（URI 逐字节、pool 计数、select 名称序列、
+build-pc 分组名称），集成 parity 见 F4 的端到端测试。
+
+`mihomo -t` 相关测试需要 `Country.mmdb`；缺失时测试会从
+`F:/Documents/clash-eval/coretest/Country.mmdb` 只读复制到临时目录。
+
+## 迁移状态
+
+- Python 版 `cnodes/` 仍是线上入口（`cnodes.cmd`）。
+- 只有人工确认 parity 后，才把 `cnodes.cmd` 指向 Rust 二进制；本仓库当前不切换。
+- 任何 `--apply` / 线上服务切换都需要单独评审。
