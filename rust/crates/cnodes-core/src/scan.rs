@@ -767,9 +767,13 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
     // --- 逐节点切 GLOBAL 并探测真实出口 -------------------------------------
     let mixed_port = cfg.get_i64("temp_core.mixed_port", 7893);
     let proxy = format!("http://127.0.0.1:{mixed_port}");
+    // 禁止连接复用：mihomo 的 GLOBAL 只在建立代理连接时生效，复用旧连接会让
+    // 后续节点沿用第一个节点的出口（与 verify::build_proxy_client 同理）。
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .proxy(reqwest::Proxy::all(&proxy)?)
+        .timeout(Duration::from_secs(12))
+        .pool_max_idle_per_host(0)
         .build()?;
 
     ok.sort_by_key(|node| util::ni64_or(node, "_best", i64::MAX));
