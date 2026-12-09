@@ -8,6 +8,9 @@
 - **每 1–3 天**：verify 结果满意时 `build-pc --apply`（或 `maintain --apply`）替换电脑端。
 - **每周**：看一眼 `status` 与 `data/runs` 体积，清理过旧运行目录。
 
+需要免手动执行时，用 `ops install` 把每日维护和订阅服务注册为计划任务（见
+[无人值守](#无人值守)）；默认仍只更新手机端，只有安装时显式 `--apply` 才随维护下发电脑端。
+
 ## 完整维护
 
 分步（推荐：先看结果再下发）：
@@ -101,6 +104,47 @@ foreach ($f in $j.files) {
 netstat -ano | findstr 59192    # 端口以 phone.port 为准
 ```
 
+## 无人值守
+
+安装计划任务（会修改当前用户的 Windows 任务计划，不需要管理员权限）：
+
+```powershell
+.\cnodes.cmd ops install --daily-at 03:17              # 每日维护只更新手机端
+.\cnodes.cmd ops install --apply --daily-at 03:17      # 同时下发电脑端
+.\cnodes.cmd ops status
+```
+
+安装后立即启动一次订阅服务；每日维护只在设定时间触发，不会在安装时跑长任务。
+任务名由 `ops.task_prefix`（默认 `cnodes`）派生：
+
+| 任务 | 触发 | 行为 |
+| --- | --- | --- |
+| `<prefix>-maintain` | 每日 `--daily-at` | `cnodes maintain`（安装时带 `--apply` 则加 `--apply`）；错过时间尽快补跑，失败最多重启 3 次 |
+| `<prefix>-serve` | 用户登录时 | `cnodes serve`；安装后立即启动，失败最多重启 10 次 |
+
+两个任务都以当前用户身份、交互式登录方式运行：**用户未登录或机器睡眠时不执行**。
+维护最长运行 6 小时；服务无执行时限。生成脚本与日志在 `data/ops/`
+（`maintain-task.log`、`serve-task.log`，每次启动前超过 5 MB 自动截断）。任务固化
+仓库根与显式 `--config`；移动仓库后需重新执行 `ops install`。
+
+每次 `maintain` 都写 `<run>/summary.json`，失败也会写并记录 `failed_stage`。
+`status` 会显示最近维护、失败阶段、电脑下发状态与健康告警；`status --check` 在
+以下任一情况返回非零，可直接接到外部监控：
+
+- 没有成功摘要，或最近成功摘要超过 `ops.max_age_hours`（默认 30）；
+- 最近一次维护失败；
+- 有 `maintain.log` 但该运行没有摘要（进程被强杀或断电）；
+- `phone.port` 没有监听。
+
+手机端健康是硬性条件；电脑端是否随维护下发只作为 `status` 的展示信息，不参与
+健康判定（默认安装就是只更新手机端，需要电脑端时安装加 `--apply`）。
+
+卸载（只删除本工具创建的两个任务与生成的 `data/ops/*.cmd`，不动其他任务和进程）：
+
+```powershell
+.\cnodes.cmd ops uninstall
+```
+
 ## 常见故障
 
 ### TUN 没有恢复
@@ -189,6 +233,7 @@ Get-ChildItem data\runs | Where-Object { $_.Name -lt "20261201" } | Remove-Item 
 | `phone.port` / `phone.host` / `phone.max_per_region` | `59192` / `auto` / `2` | 订阅服务端口与配额 |
 | `phone.regions` / `phone.extra_regions` | `HK,US,JP` / `SG,NL,DE,GB,CH,CA,FR,SE,FI` | 主地区与补充地区（extra 复用 `max_per_region`） |
 | `phone.title` | `Shadowrocket 节点二维码` | 手机页标题 |
+| `ops.max_age_hours` / `ops.task_prefix` | `30` / `cnodes` | 成功维护过期阈值（小时）；计划任务名前缀（仅字母、数字、`-`、`_`、`.`） |
 
 改完跑一次 `.\cnodes.cmd build-pc`（dry-run）确认配置仍能通过 `-t`。
 
@@ -204,6 +249,9 @@ Get-ChildItem data\runs | Where-Object { $_.Name -lt "20261201" } | Remove-Item 
 ## 维护检查清单
 
 - [ ] `status` 三块都正常（订阅可读、控制器可达、端口监听）
+- [ ] `status --check` 退出码为 0（无人值守场景）
+- [ ] 最新运行存在 `summary.json`，`status`、`failed_stage` 与日志一致
+- [ ] `ops status` 中两个任务均为 `Ready`（安装过计划任务时）
 - [ ] `verify` 通过数 ≥ 本次 `build-phone` 实际生成条数（默认配置上限 8）
 - [ ] `build-phone` 输出的节点均来自 `verified.json` 的 `_https_ok`
 - [ ] `build-pc` 预览的节点数与分组符合预期

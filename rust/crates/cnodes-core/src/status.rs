@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 
 use crate::build_phone;
 use crate::net;
+use crate::ops;
 use crate::state::list_runs;
 use crate::types::{Config, StatusArgs};
 use crate::util::{self, log, value_string};
@@ -32,21 +33,26 @@ pub fn port_open(port: u16) -> bool {
 }
 
 /// `status` 子命令：打印运行目录、订阅、控制器与手机端状态。
-pub fn run(cfg: &Config, _args: &StatusArgs) -> Result<()> {
+pub fn run(cfg: &Config, args: &StatusArgs) -> Result<()> {
     log("== 运行目录 ==");
     let runs = list_runs(cfg);
     if runs.is_empty() {
         log("  （空）");
     }
     for run in runs.iter().take(RUN_LINES) {
-        let stats = read_object(&run.file("pool-stats.json"))?;
+        let stats = lenient_object(&run.file("pool-stats.json"));
         let mut parts: Vec<String> = Vec::new();
         if let Some(union) = stats.get("union").filter(|value| util::truthy(value)) {
             parts.push(format!("池{}", value_string(union)));
         }
         for (file, label) in [("scan.json", "扫描"), ("verified.json", "验证")] {
-            if let Value::Array(items) = util::read_json(&run.file(file), Value::Null)? {
-                parts.push(format!("{label}{}", items.len()));
+            match util::read_json(&run.file(file), Value::Null) {
+                Ok(Value::Array(items)) => parts.push(format!("{label}{}", items.len())),
+                Ok(_) => {}
+                Err(err) => {
+                    parts.push(format!("{label}读取失败"));
+                    log(format!("  !! {} 的 {file} 损坏：{err:#}", run.name()));
+                }
             }
         }
         let detail = if parts.is_empty() {
@@ -57,7 +63,7 @@ pub fn run(cfg: &Config, _args: &StatusArgs) -> Result<()> {
         log(format!("  {:<18} {}", run.name(), detail));
     }
     if let Some(latest) = runs.first() {
-        let stats = read_object(&latest.file("pool-stats.json"))?;
+        let stats = lenient_object(&latest.file("pool-stats.json"));
         if !stats.is_empty() {
             log(format!(
                 "  最近新增 {}，合并池 {}",
@@ -103,15 +109,63 @@ pub fn run(cfg: &Config, _args: &StatusArgs) -> Result<()> {
     let port = cfg
         .get_i64("phone.port", DEFAULT_PHONE_PORT)
         .clamp(0, i64::from(u16::MAX)) as u16;
+    let listening = port_open(port);
     log(format!(
         "  端口 {port}：{}",
-        if port_open(port) {
-            "监听中"
-        } else {
-            "未监听"
-        }
+        if listening { "监听中" } else { "未监听" }
     ));
+
+    log("== 无人值守 ==");
+    let health = ops::health(cfg, listening)?;
+    if let Some((name, summary)) = health.latest.as_ref() {
+        log(format!(
+            "  最近维护 {}：{}，{}",
+            name,
+            summary.status,
+            summary.finished_at.as_deref().unwrap_or("未完成")
+        ));
+        if let Some(stage) = summary.failed_stage.as_ref() {
+            log(format!("  失败阶段：{stage}"));
+        }
+        log(format!(
+            "  电脑下发：{}",
+            if summary.pc_applied {
+                "已下发"
+            } else {
+                "未下发"
+            }
+        ));
+    } else {
+        log("  无维护摘要（旧版本运行或尚未执行 maintain）");
+    }
+    if let Some((name, summary)) = health.last_success.as_ref() {
+        let age = summary
+            .age()
+            .map(|age| format!("{} 小时前", age.as_secs() / 3600))
+            .unwrap_or_else(|| "时间未知".to_string());
+        log(format!("  最近成功 {name}（{age}）"));
+    }
+    if health.healthy() {
+        log("  健康检查：正常");
+    } else {
+        for alert in &health.alerts {
+            log(format!("  !! {alert}"));
+        }
+    }
+    if args.check && !health.healthy() {
+        bail!("无人值守健康检查失败（{} 项）", health.alerts.len());
+    }
     Ok(())
+}
+
+fn lenient_object(path: &Path) -> Map<String, Value> {
+    match read_object(path) {
+        Ok(map) => map,
+        Err(err) => {
+            log(format!("  !! {} 读取失败：{err:#}", path.display()));
+            Map::new()
+        }
+    }
 }
 
 /// 读取订阅文件，返回（路径、节点数、分组摘要）。

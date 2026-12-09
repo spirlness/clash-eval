@@ -14,6 +14,10 @@ use crate::util::load_yaml;
 
 /// 与 Python `config.DEFAULTS` 完全一致的默认配置。
 const DEFAULTS_JSON: &str = r#"{
+  "ops": {
+    "max_age_hours": 30,
+    "task_prefix": "cnodes"
+  },
   "paths": {
     "data": "data",
     "output": "output/shadowrocket",

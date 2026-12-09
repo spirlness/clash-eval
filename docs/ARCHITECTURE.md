@@ -11,9 +11,9 @@
 ## 分层
 
 ```
-CLI（cnodes-cli/src/main.rs：10 个子命令 + 全局 --config）
+CLI（cnodes-cli/src/main.rs：11 个子命令 + 全局 --config）
  │
- ├─ 编排：scan  verify  build_pc  build_phone  pool  geo  maintain
+ ├─ 编排：scan  verify  build_pc  build_phone  pool  geo  maintain  ops  scheduler
  ├─ 领域：parsing  sanitize  select（纯策略，不碰网络与文件）
  └─ 基础：config  state  util  sources  net  core  interrupt  status  server  types
 ```
@@ -39,7 +39,9 @@ CLI（cnodes-cli/src/main.rs：10 个子命令 + 全局 --config）
 | `build_pc` | 组装订阅、校验、备份、下发、复核、回滚 | 不抓源 |
 | `build_phone` | URI、二维码、订阅页、zip | 不改电脑订阅 |
 | `server` | 静态 HTTP 服务 | 不生成内容 |
-| `status` | 只读汇总 | 不改状态 |
+| `status` | 只读汇总、无人值守健康检查 | 不改状态 |
+| `ops` | 运行摘要、健康判定（过期/失败/下发/服务） | 不安装任务 |
+| `scheduler` | 生成脚本、注册/查询/卸载 Windows 计划任务 | 不改订阅与配置 |
 | `config` / `state` / `util` / `types` | 配置深合并、运行目录、日志与 YAML/JSON 落盘、共享类型 | — |
 
 ## 数据契约
@@ -82,6 +84,7 @@ dns-cache.json / ip-geo.json / pool-geo.json   geo 缓存与标注（可选）
 core-scan.yaml / core-verify.yaml             临时内核配置
 tcp-cache.json                  端点 → TCP 延迟缓存
 scan.json / verified.json       扫描 / 验证结果
+summary.json                   maintain 的阶段、耗时、计数与最终状态
 pc-preview.yaml                 电脑订阅预览
 work/check-pc.yaml              build-pc 的 -t 临时配置
 backup/                         paths.backup 为空时 --apply 的备份与事务清单
@@ -171,6 +174,36 @@ control_probe(network.control_target)   # 耗时 < network.control_min_ms → �
 - 订阅 URL 的主机与端口来自 `phone.host`（`auto` 时按 192.168 / 10 / 172 网段探测，
   优先 192.168，兜底 127.0.0.1）与 `phone.port`；`serve --port` 只改监听地址，
   与 `phone.port` 不一致时扫码/订阅地址不可用。
+
+## 无人值守
+
+`maintain` 每次运行写 `<run>/summary.json`：`status`、`apply`、`pc_applied`、起止时间、
+各阶段状态/耗时/错误，以及源、池、扫描、验证、手机与线上节点计数。阶段从
+`recover`（恢复上次中断的下发事务）开始；失败时也写摘要，`failed_stage` 指明停在
+哪个阶段。
+
+`status` 基于最近一份摘要与最近一份成功摘要判定健康：
+
+- 从无成功摘要，或成功摘要早于 `ops.max_age_hours` 未更新；
+- 最近一份摘要为 `failed`（含被中断、未写摘要的最新运行）；
+- 存在 `maintain.log` 但对应运行没有摘要（被强杀）；
+- `phone.port` 无监听；
+- `status --check` 有告警时返回非零。
+
+`pc_applied` 只用于展示本次成功维护是否下发了电脑订阅；`ops install` 默认只更新
+手机端，这属于预期状态，不触发健康告警。需要电脑端随维护更新时安装时显式
+`--apply`。
+
+`ops install` 只生成并注册两个任务，任务名由 `ops.task_prefix` 派生：
+
+- `<prefix>-maintain`：每日 `--daily-at`（HH:MM）运行 `cnodes maintain`；安装时
+  `--apply` 决定是否随维护下发电脑订阅；错过触发时间时尽快补跑，最多重启 3 次。
+- `<prefix>-serve`：用户登录时启动 `cnodes serve`，立即启动一次，失败最多重启 10 次。
+
+两个任务都以当前用户、交互式登录方式运行，只在该用户登录且机器唤醒时执行。生成的
+`<data>/ops/*.cmd` 固化仓库根、`--config`（如显式指定）与命令，日志写入
+`<data>/ops/*.log`（启动时超过 5 MB 截断）。卸载只删除这两个任务与本工具生成的脚本，
+不触碰其他任务或进程。
 
 ## 失败模式与不变量
 

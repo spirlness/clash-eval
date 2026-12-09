@@ -9,8 +9,8 @@ use cnodes_core::types::{
     ServeArgs, StatusArgs, VerifyArgs,
 };
 use cnodes_core::{
-    build_pc, build_phone, config as config_mod, geo, pool, scan, server, sources as sources_mod,
-    state, status, util, verify,
+    build_pc, build_phone, config as config_mod, geo, ops, pool, scan, scheduler, server,
+    sources as sources_mod, state, status, util, verify,
 };
 
 #[derive(Debug, Parser)]
@@ -115,7 +115,11 @@ enum Command {
         dir: Option<String>,
     },
     /// 查看项目与线上状态
-    Status,
+    Status {
+        /// 无人值守健康检查失败时返回非零
+        #[arg(long)]
+        check: bool,
+    },
     /// 一次跑完抓取→池→扫描→验证→手机→电脑
     Maintain {
         /// 源清单（默认 config/sources.txt）
@@ -127,11 +131,33 @@ enum Command {
         #[arg(long)]
         run: Option<String>,
     },
+    /// 安装、卸载或查看无人值守计划任务
+    Ops {
+        #[command(subcommand)]
+        command: OpsCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum OpsCommand {
+    /// 安装每日维护任务与登录时订阅服务任务
+    Install {
+        /// 每日维护一并下发电脑订阅
+        #[arg(long)]
+        apply: bool,
+        /// 每日维护时间（HH:MM，本机时区）
+        #[arg(long, default_value = "03:17")]
+        daily_at: String,
+    },
+    /// 卸载本工具创建的计划任务
+    Uninstall,
+    /// 查看计划任务状态
+    Status,
 }
 
 fn main() -> std::process::ExitCode {
-    let cli = Cli::parse();
-    let cfg = match config_mod::load(cli.config.as_deref()) {
+    let Cli { config, command } = Cli::parse();
+    let cfg = match config_mod::load(config.as_deref()) {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("ERROR: {err}");
@@ -139,7 +165,7 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    match dispatch(&cfg, cli.command) {
+    match dispatch(&cfg, command, config.as_deref()) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
             if std::env::var_os("CNODES_DEBUG").is_some() {
@@ -152,7 +178,7 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn dispatch(cfg: &Config, command: Command) -> Result<()> {
+fn dispatch(cfg: &Config, command: Command, config_path: Option<&std::path::Path>) -> Result<()> {
     match command {
         Command::Fetch {
             run,
@@ -206,7 +232,7 @@ fn dispatch(cfg: &Config, command: Command) -> Result<()> {
                 dir,
             },
         ),
-        Command::Status => status::run(cfg, &StatusArgs),
+        Command::Status { check } => status::run(cfg, &StatusArgs { check }),
         Command::Maintain {
             sources,
             apply,
@@ -219,6 +245,28 @@ fn dispatch(cfg: &Config, command: Command) -> Result<()> {
                 run,
             },
         ),
+        Command::Ops { command } => cmd_ops(cfg, command, config_path),
+    }
+}
+
+fn cmd_ops(cfg: &Config, command: OpsCommand, config_path: Option<&std::path::Path>) -> Result<()> {
+    match command {
+        OpsCommand::Install { apply, daily_at } => {
+            scheduler::install(cfg, apply, &daily_at, config_path.or(cfg.source.as_deref()))?;
+            Ok(())
+        }
+        OpsCommand::Uninstall => scheduler::uninstall(cfg),
+        OpsCommand::Status => {
+            let text = scheduler::status(cfg)?;
+            if text.is_empty() {
+                util::log("未找到计划任务");
+            } else {
+                for line in text.lines() {
+                    util::log(line);
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -291,38 +339,91 @@ fn cmd_serve(cfg: &Config, args: ServeArgs) -> Result<()> {
 }
 
 fn cmd_maintain(cfg: &Config, args: MaintainArgs) -> Result<()> {
-    build_pc::recover_pending(cfg)?;
     let run = state::new_run(cfg, args.run.as_deref())?;
     util::set_log(Some(&run.log_path("maintain")));
     util::log(format!("=== 维护运行 {} ===", run.name()));
 
-    let src_file = sources_file(cfg, args.sources.as_deref());
-    if !src_file.exists() {
-        bail!("源清单不存在：{}", src_file.display());
-    }
-    std::fs::copy(&src_file, run.file("sources.txt"))?;
-    let items = sources_mod::load_sources(&src_file);
+    let mut summary = ops::RunSummary::new(&run, args.apply);
+    let outcome = (|| -> Result<()> {
+        // 上次下发若停在 pending，先恢复线上文件与旧 runtime；失败也要留下摘要。
+        summary.stage(&run, "recover", || build_pc::recover_pending(cfg))?;
 
-    util::log(format!("[1/6] 下载 {} 个源", items.len()));
-    sources_mod::fetch_all(cfg, &items, &run.file("sources"), None)?;
-    util::log("[2/6] 解析候选池");
-    pool::run(cfg, &run, &PoolArgs::default())?;
-    util::log("[3/6] 直连扫描");
-    scan::run(cfg, &run, &ScanArgs::default())?;
-    util::log("[4/6] 真实流量验证");
-    verify::run(cfg, &run, &VerifyArgs::default())?;
-    util::log("[5/6] 手机端产物");
-    build_phone::build(cfg, &run, &BuildPhoneArgs::default())?;
-    util::log("[6/6] 电脑订阅");
-    build_pc::build(
-        cfg,
-        &run,
-        &BuildPcArgs {
-            run: None,
-            apply: args.apply,
-            no_prune: false,
-        },
-    )?;
-    util::log(format!("=== 完成：{} ===", run.path.display()));
+        let src_file = sources_file(cfg, args.sources.as_deref());
+        let items = summary.stage(&run, "prepare", || {
+            if !src_file.exists() {
+                bail!("源清单不存在：{}", src_file.display());
+            }
+            std::fs::copy(&src_file, run.file("sources.txt"))?;
+            Ok(sources_mod::load_sources(&src_file))
+        })?;
+
+        util::log(format!("[1/6] 下载 {} 个源", items.len()));
+        let fetched = summary.stage(&run, "fetch", || {
+            sources_mod::fetch_all(cfg, &items, &run.file("sources"), None)
+        })?;
+        summary.counts.fetched_ok = fetched.ok;
+        summary.counts.fetched_fail = fetched.fail;
+        summary.counts.fetched_bytes = fetched.bytes;
+
+        util::log("[2/6] 解析候选池");
+        let pool_info =
+            summary.stage(&run, "pool", || pool::run(cfg, &run, &PoolArgs::default()))?;
+        summary.counts.pool_new = pool_info.new;
+        summary.counts.pool_union = pool_info.union;
+
+        util::log("[3/6] 直连扫描");
+        let scanned = summary.stage(&run, "scan", || scan::run(cfg, &run, &ScanArgs::default()))?;
+        summary.counts.scanned = scanned.len();
+
+        util::log("[4/6] 真实流量验证");
+        let verified = summary.stage(&run, "verify", || {
+            verify::run(cfg, &run, &VerifyArgs::default())
+        })?;
+        summary.counts.verified = verified.len();
+        summary.counts.https_ok = verified
+            .iter()
+            .filter(|node| util::nbool(node, "_https_ok"))
+            .count();
+
+        util::log("[5/6] 手机端产物");
+        let phone = summary.stage(&run, "phone", || {
+            build_phone::build(cfg, &run, &BuildPhoneArgs::default())
+        })?;
+        summary.counts.phone_nodes = phone.len();
+
+        util::log("[6/6] 电脑订阅");
+        summary.stage(&run, "pc", || {
+            build_pc::build(
+                cfg,
+                &run,
+                &BuildPcArgs {
+                    run: None,
+                    apply: args.apply,
+                    no_prune: false,
+                },
+            )
+            .map(|_| ())
+        })?;
+        Ok(())
+    })();
+
+    if let Err(err) = outcome {
+        if summary.finished_at.is_none() {
+            summary.finish(&run, "failed", Some(format!("{err:#}")), false);
+        }
+        if let Err(write) = summary.write(&run) {
+            util::log(format!("!! 运行摘要写入失败：{write:#}"));
+        }
+        util::log(format!("!! 维护失败：{err:#}"));
+        return Err(err);
+    }
+
+    summary.succeed(cfg, &run, args.apply);
+    summary.write(&run)?;
+    util::log(format!(
+        "=== 完成：{}（摘要 {}）===",
+        run.path.display(),
+        ops::summary_path(&run).display()
+    ));
     Ok(())
 }

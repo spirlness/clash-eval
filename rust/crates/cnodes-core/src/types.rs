@@ -86,7 +86,9 @@ pub struct ServeArgs {
 }
 
 #[derive(Debug, Default, Clone)]
-pub struct StatusArgs;
+pub struct StatusArgs {
+    pub check: bool,
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct MaintainArgs {

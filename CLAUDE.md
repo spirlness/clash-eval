@@ -78,7 +78,8 @@ sources → parsing/sanitize → pool → scan → verify → build_pc / build_p
 
 - Clash Verge 控制器 `127.0.0.1:9097`，secret 在 `settings.yaml`；TUN 为 gVisor。
 - 线上订阅、profile、runtime 的具体路径只在 `settings.yaml` 维护，不在文档中复述。
-- 手机订阅服务由 `cnodes.cmd serve` 发布（`phone.port`，默认 59192）；是会话内进程，
-  会话退出可能终止——手机打不开时先 `status` 看端口，必要时重新 `serve`。
+- 手机订阅服务由 `cnodes.cmd serve` 发布（`phone.port`，默认 59192）；手动启动是会话内
+  进程，会话退出可能终止。需要持久化时用 `ops install` 注册 `<prefix>-serve` 登录启动
+  任务；手机打不开时先 `status` 看端口，必要时重新 `serve` 或启动任务。
 - 路由器已做 IP/MAC 绑定（`phone.host=auto` 时探测私有网段 192.168 / 10 / 172，优先
   192.168，兜底 127.0.0.1）；换路由器/网卡需重新绑定。

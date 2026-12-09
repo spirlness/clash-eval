@@ -1,8 +1,8 @@
 # clash-eval
 
 个人免费节点流水线：从公开订阅源抓取节点，经直连扫描和真实流量验证后，下发到
-电脑端 Clash Verge（mihomo）和手机端 Shadowrocket。只在本机运行，是每天手动或
-半自动执行的运维工具，不是常驻服务。
+电脑端 Clash Verge（mihomo）和手机端 Shadowrocket。默认在本机手动执行，也可通过
+`ops` 安装 Windows 计划任务，实现每日维护与手机订阅服务持久化。
 
 设计目标：**可重复、可检查、可回滚**——每步落盘证据，出错不破坏正在使用的网络。
 节点"当天有效"，不承诺长期可用；当前线上状态以 `.\cnodes.cmd status` 为准。
@@ -32,15 +32,21 @@ copy config\settings.example.yaml config\settings.yaml    # 仅首次；填写 c
 | `build-pc` | 构建电脑订阅（默认 dry-run） | `--apply` `--no-prune` |
 | `build-phone` | 生成手机端产物 | `--out` |
 | `serve` | 启动订阅 HTTP 服务 | `--port` `--bind` `--dir` |
-| `status` | 只读汇总：运行目录、订阅、控制器、服务 | — |
+| `status` | 只读汇总：运行目录、订阅、控制器、服务、健康 | `--check`（异常时非零退出） |
 | `maintain` | 依次执行 fetch→pool→scan→verify→phone→pc | `--sources` `--apply` |
+| `ops install` | 安装每日维护与登录启动服务任务 | `--apply` `--daily-at 03:17` |
+| `ops status` / `ops uninstall` | 查看 / 卸载本工具的计划任务 | — |
 
 全局参数：`--config <路径>`（同 `CNODES_CONFIG`）；根目录由 `CNODES_ROOT` 或当前目录
 决定；`cnodes.cmd` 使用的二进制可用 `CNODES_EXE` 覆盖。完整参数以 `cnodes --help` 为准。
 
 `--run` 分两类：`fetch` / `maintain` 每次**新建**运行目录（`--run` 只用于命名，重名
 自动追加 `-2` / `-3`）；`pool` / `geo` / `scan` / `verify` / `build-pc` / `build-phone`
-**默认取最近一次**，`--run` 可复现旧结果；`serve` / `status` 不接受 `--run`。
+**默认取最近一次**，`--run` 可复现旧结果；`serve` / `status` / `ops` 不接受 `--run`。
+
+每次 `maintain` 结束都会写 `<run>/summary.json`；`status` 据此判断维护是否过期、
+最近是否失败、电脑订阅是否随成功维护下发。`status --check` 在任一项异常时返回
+非零，可直接用于计划任务或外部监控。
 
 只有 `build-pc --apply` 与 `maintain --apply` 会写线上订阅 / profile / runtime；
 `scan` / `verify` 会临时关闭 TUN（结束按原状态恢复）；其余命令只写 `data/`、`output/`。

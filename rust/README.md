@@ -41,7 +41,9 @@ rust/
 │   │       ├── transaction.rs  # 下发备份、原子替换与崩溃恢复
 │   │       ├── build_phone.rs  # 手机 URI/二维码/订阅页
 │   │       ├── server.rs       # 静态 HTTP 服务
-│   │       └── status.rs       # 一屏状态
+│   │       ├── status.rs       # 一屏状态
+│   │       ├── ops.rs          # 运行摘要与无人值守健康检查
+│   │       └── scheduler.rs    # Windows 计划任务安装/查询/卸载
 │   └── cnodes-cli/
 │       └── src/main.rs         # clap 子命令
 └── fixtures/                   # 提交到仓库的小样本（无凭据）
