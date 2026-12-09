@@ -76,6 +76,9 @@ rust/
 
 - JSON 缩进用 2 空格（Python 用 1 空格）；YAML 文本格式不要求逐字节一致，
   只要求语义一致且通过 `mihomo -t`。
+- 手机端文本产物（`shadowrocket-nodes.txt` / `shadowrocket-sub.txt` / `index.html`）
+  按 Python `Path.write_text` 的文本模式语义落盘：Windows 上 `\n` 翻译为 CRLF，
+  因此与 Python 产物**逐字节一致**（`util::write_text`）。
 - PyYAML 按 YAML 1.1 解析 `yes/no/on/off` 为布尔；serde 系按 1.2。布尔字段读取保持
   Python 真值语义（非空字符串为真）。
 - `pc-preview.yaml` / `status` 的日志行文本可能略有差异；节点、分组、URI 与文件内容
