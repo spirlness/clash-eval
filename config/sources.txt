@@ -65,3 +65,10 @@ zfh	https://raw.githubusercontent.com/zloi-user/hideip.me/main/clash.yaml
 nnd	https://raw.githubusercontent.com/NoMoreWalls/NoMoreWalls/master/list.yml
 openproxy	https://raw.githubusercontent.com/roosterkid/openproxylist/main/HTTPS_RAW.txt
 snail	https://raw.githubusercontent.com/Snail2/com.github.Snail2/main/clash.yaml
+haiwanai	https://raw.githubusercontent.com/haiwanai/free-nodes/main/sub.yaml
+awesomevpn	https://raw.githubusercontent.com/awesome-vpn/awesome-vpn/master/clash.yaml
+learnli	https://github.com/learnLi/free-nodes/releases/latest/download/list.meta.yml
+learnli_us	https://github.com/learnLi/free-nodes/releases/latest/download/list.meta.us.yml
+freeharbor	https://raw.githubusercontent.com/Leechuihui/FreeHarbor/main/sub/all.txt
+snakem982	https://raw.githubusercontent.com/snakem982/proxypool/main/source/clash-meta-2.yaml
+radarhub	https://radarhub.top/clash.yaml
