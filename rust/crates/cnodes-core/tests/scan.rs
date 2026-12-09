@@ -310,7 +310,7 @@ fn country_without_matches_is_error() {
     let message = err.to_string();
     assert!(message.contains("_srv_cc=HK"), "错误信息：{message}");
     assert!(
-        message.contains("cnodes geo --country HK"),
+        message.contains("cnodes.cmd geo --country HK"),
         "错误信息：{message}"
     );
 }

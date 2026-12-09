@@ -10,12 +10,6 @@ legacy/
 # 历史报告含节点凭据，仅保留在本机
 docs/reports/
 
-# Python
-__pycache__/
-*.pyc
-*.pyo
-.ruff_cache/
-
 # Rust
 rust/target/
 target/

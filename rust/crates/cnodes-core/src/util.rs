@@ -117,9 +117,10 @@ pub fn dump_yaml(path: &Path, obj: &Value) -> Result<PathBuf> {
 /// YAML 文本（保留键顺序、UTF-8）。
 ///
 /// serde_yaml_ng 按 YAML 1.2 决定标量引号：字符串 `off`/`yes`/`1_000` 会被写成
-/// 裸标量，而 PyYAML（YAML 1.1）会把它们解析成布尔/数字。Python 版仍是线上入口，
-/// 下一天构建会重新读回订阅；若读到 `find-process-mode: false`，mihomo 会直接报
-/// `invalid find process mode`。因此这里对**字符串**节点复现 PyYAML 的引号规则：
+/// 裸标量，而 YAML 1.1 解析器（此前的 PyYAML、部分下游工具）会把它们解析成
+/// 布尔/数字。订阅会被反复读回；若 `find-process-mode: off` 被读成 `false`，
+/// mihomo 会直接报 `invalid find process mode`。因此这里对**字符串**节点复现
+/// PyYAML 的引号规则：
 ///
 /// 1. 先把会歧义的字符串换成唯一占位符（布尔/数字等非字符串标量不受影响）；
 /// 2. 序列化后再把占位符替换成单引号标量。

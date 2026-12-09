@@ -80,7 +80,7 @@ pub fn get_run(cfg: &Config, name: Option<&str>) -> Result<Run> {
     let runs = list_runs(cfg);
     match runs.into_iter().next() {
         Some(run) => Ok(run),
-        None => bail!("还没有任何运行目录，请先执行 `python -m cnodes fetch`"),
+        None => bail!("还没有任何运行目录，请先执行 `cnodes.cmd fetch`"),
     }
 }
 

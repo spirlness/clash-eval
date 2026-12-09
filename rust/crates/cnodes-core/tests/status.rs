@@ -139,10 +139,7 @@ fn geo_run_reports_missing_pool_like_python() {
     let err = geo::run(&cfg, &run, &GeoArgs::default()).expect_err("缺少 pool.json 应报错");
     assert_eq!(
         err.to_string(),
-        format!(
-            "{} 缺少 pool.json，请先运行 `python -m cnodes pool`",
-            run.name()
-        )
+        format!("{} 缺少 pool.json，请先运行 `cnodes.cmd pool`", run.name())
     );
 }
 

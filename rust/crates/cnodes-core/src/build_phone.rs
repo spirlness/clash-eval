@@ -39,7 +39,7 @@ pub fn build(cfg: &Config, run: &Run, args: &BuildPhoneArgs) -> Result<Vec<Phone
     let verified = util::read_json(&run.file("verified.json"), Value::Null)?;
     if verified.is_null() {
         bail!(
-            "{} 缺少 verified.json，请先运行 `python -m cnodes verify`",
+            "{} 缺少 verified.json，请先运行 `cnodes.cmd verify`",
             run.name()
         );
     }

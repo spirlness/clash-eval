@@ -174,10 +174,7 @@ pub fn run(_cfg: &Config, run: &Run, args: &GeoArgs) -> Result<GeoInfo> {
     let pool_path = run.file("pool.json");
     let pool_value = util::read_json(&pool_path, Value::Null)?;
     if pool_value.is_null() {
-        bail!(
-            "{} 缺少 pool.json，请先运行 `python -m cnodes pool`",
-            run.name()
-        );
+        bail!("{} 缺少 pool.json，请先运行 `cnodes.cmd pool`", run.name());
     }
     let Value::Array(items) = pool_value else {
         bail!("{} 不是节点数组", pool_path.display());

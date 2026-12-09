@@ -1,5 +1,9 @@
 # Rust 重写契约（/batch 用）
 
+> **2026-12-09 状态**：迁移已完成——`cnodes.cmd` 已指向 Rust 二进制，Python `cnodes/`
+> 已按用户决定移除。下文保留为迁移期的原始契约与验收记录；其中「保留 Python 版」
+> 等约束只具历史意义。
+
 目标：在 `rust/` 下实现与现有 Python `cnodes` **完整对等**的 CLI，保留 Python 版
 作为对照，直到验收全部通过。本文是并行 agent 的共享契约；改动本文需要集成者同意。
 
@@ -104,10 +108,10 @@ rust/
 
 ## 实施状态（2026-12-09）
 
-`rust/` 已完成全部 10 个工作单元并合入 `worktree/wt-20261209-170056-19792`；
-验收 1–8 的结果见 `rust/README.md` 的「验收记录」。Python `cnodes/` 仍是线上入口，
-`cnodes.cmd` 未切换；是否把该分支合入 `main`、是否把入口指向 Rust 二进制、以及
-任何 `--apply` 直接写入线上，均由人工单独决定。
+`rust/` 已完成全部 10 个工作单元并合入 `main`；验收 1–8 的结果见 `rust/README.md`
+的「验收记录」。同一天按用户决定完成切换：`cnodes.cmd` 指向 Rust 二进制
+（`rust\target\release\cnodes.exe`，缺失时回退 debug），Python `cnodes/`、
+`pyproject.toml`、`requirements.txt` 已移除。任何 `--apply` 直接写入线上仍需单独评审。
 
 ## /batch 工作流拆分
 
@@ -125,5 +129,6 @@ worktree 中标注 TODO，由 F4 统一合并；不要各自扩展 `types.rs`。
 
 1. 先让 Rust 在 `rust/` 内自测通过，不接管线上。
 2. 用 fixture + 12-09 运行目录（只读绝对路径）做 parity；确认 phone/pc 预览一致。
-3. 人工确认后，才把 `cnodes.cmd` 指向 Rust 二进制；Python 版保留一个版本周期。
+3. ~~人工确认后，才把 `cnodes.cmd` 指向 Rust 二进制；Python 版保留一个版本周期。~~
+   2026-12-09 已按用户要求直接切换并移除 Python 版，未保留过渡周期。
 4. 任何 `--apply`/`serve` 切换都要单独评审，不在并行 agent 中执行。

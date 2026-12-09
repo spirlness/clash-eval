@@ -1,7 +1,7 @@
 # rust/ — cnodes 的 Rust 对等实现
 
-与仓库根目录的 Python `cnodes/` **完整对等**的 CLI：同样的子命令、同样的产物、
-同样的数据契约。Python 版保留为对照，本目录不修改它。
+`cnodes` 流水线的 Rust 实现，也是当前唯一实现：同样的子命令、产物与数据契约。
+此前的 Python 版已移除；本文保留迁移期的对等验收记录。
 
 ```powershell
 cargo build --workspace
@@ -10,7 +10,7 @@ cargo run -p cnodes-cli -- --help
 ```
 
 所有命令都从**仓库根目录**执行（与 `cnodes.cmd` 的行为一致）；产物路径、运行目录、
-配置读取与 Python 版相同。
+配置读取与迁移前一致。
 
 ## 布局
 
@@ -18,7 +18,7 @@ cargo run -p cnodes-cli -- --help
 rust/
 ├── Cargo.toml                  # workspace
 ├── crates/
-│   ├── cnodes-core/            # 核心库（对等 cnodes/）
+│   ├── cnodes-core/            # 核心库
 │   │   └── src/
 │   │       ├── lib.rs          # 模块声明
 │   │       ├── types.rs        # Node/Config/Run/Args/统计类型
@@ -72,12 +72,12 @@ rust/
 3. **`tiny_http` 而不是 `axum`**。只需静态文件服务，线程模型也更贴近 Python 的
    `ThreadingTCPServer`。
 
-其余与 Python 的已知差异（语义不受影响）：
+其余与迁移前 Python 版的已知差异（语义不受影响，记录备查）：
 
 - JSON 缩进用 2 空格（Python 用 1 空格）；YAML 文本格式不要求逐字节一致，
   只要求语义一致且通过 `mihomo -t`。
 - YAML 输出对字符串复现 PyYAML 的 YAML 1.1 引号规则（`off`/`yes`/`1_000`/日期等
-  加单引号），保证 Python 版读回时仍是字符串而不是布尔/数字——否则
+  加单引号），保证 YAML 1.1 解析器读回时仍是字符串而不是布尔/数字——否则
   `find-process-mode: off` 会被读成 `false`，mihomo 报 `invalid find process mode`。
 - 手机端文本产物（`shadowrocket-nodes.txt` / `shadowrocket-sub.txt` / `index.html`）
   按 Python `Path.write_text` 的文本模式语义落盘：Windows 上 `\n` 翻译为 CRLF，
@@ -107,13 +107,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-与 Python 的 parity 由各模块的 `tests/*.rs` 断言（URI 逐字节、pool 计数、select 名称序列、
-build-pc 分组名称），集成 parity 见 F4 的端到端测试。
+迁移期与 Python 的 parity 由各模块的 `tests/*.rs` 断言（URI 逐字节、pool 计数、
+select 名称序列、build-pc 分组名称），集成 parity 见 F4 的端到端测试；这些断言
+现在作为回归测试保留。
 
 `mihomo -t` 相关测试需要 `Country.mmdb`；缺失时测试会从
 `F:/Documents/clash-eval/coretest/Country.mmdb` 只读复制到临时目录。
 
-## 验收记录（2026-12-09）
+## 验收记录（2026-12-09，迁移期 Python 对照）
 
 | 验收项 | 结果 |
 | --- | --- |
@@ -131,6 +132,7 @@ build-pc 分组名称），集成 parity 见 F4 的端到端测试。
 
 ## 迁移状态
 
-- Python 版 `cnodes/` 仍是线上入口（`cnodes.cmd`）。
-- 只有人工确认 parity 后，才把 `cnodes.cmd` 指向 Rust 二进制；本仓库当前不切换。
-- 任何 `--apply` / 线上服务切换都需要单独评审。
+- `cnodes.cmd` 已指向 Rust 二进制：优先 `rust\target\release\cnodes.exe`，
+  缺失时回退 `rust\target\debug\cnodes.exe`；可用 `CNODES_EXE` 覆盖。
+- 构建：`cargo build --release --manifest-path rust\Cargo.toml`。
+- Python 版已移除；本目录是唯一实现。任何 `--apply` / 线上服务切换仍需单独评审。

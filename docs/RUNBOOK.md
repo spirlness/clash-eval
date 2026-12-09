@@ -114,7 +114,7 @@ netstat -ano | findstr 59192
 按顺序排查：
 
 1. `status` 看端口是否监听、订阅 URL 里的 IP 是否是当前局域网 IP。
-2. 手机与电脑是否同一 Wi-Fi；Windows 防火墙是否放行 Python。
+2. 手机与电脑是否同一 Wi-Fi；Windows 防火墙是否放行 `cnodes.exe`。
 3. 电脑 IP 是否变化。本项目已在路由器上把电脑 MAC 绑定到 `192.168.0.100`；
    若换了路由器/网卡，需要重新绑定，或把 `phone.host` 改成固定 IP。
 4. 重新生成产物：`.\cnodes.cmd build-phone`，再扫新二维码。
@@ -129,7 +129,7 @@ netstat -ano | findstr 59192
 
 `scan`/`verify` 会打印 `剔除 #N ...`，`build-pc` 会打印
 `剔除内核拒绝节点 <名称>`。这是正常的兜底，不需要手工修；若某类节点被大量
-拒绝，检查 `sanitize.py` 是否缺少该协议的字段规则。
+拒绝，检查 `sanitize.rs` 是否缺少该协议的字段规则。
 
 ### 磁盘占用
 
@@ -157,7 +157,8 @@ Get-ChildItem data\runs | Where-Object { $_.Name -lt "20261201" } | Remove-Item 
 
 ## 从零重建
 
-1. 安装 Python 3.11+ 与 PyYAML；安装 Clash Verge（自带 mihomo 内核）。
+1. 安装 Rust 1.85+ 工具链与 Clash Verge（自带 mihomo 内核），然后构建：
+   `cargo build --release --manifest-path rust\Cargo.toml`。
 2. 把 `coretest/Country.mmdb` 放好（可从 Clash Verge 安装目录复制）。
 3. 复制 `config/settings.example.yaml` 为 `config/settings.yaml`，填：
    - `clash.exe`、`clash.controller`、`clash.secret`

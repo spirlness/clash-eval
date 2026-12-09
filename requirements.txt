@@ -1,2 +1,0 @@
-PyYAML>=6.0
-# segno 已内置在 cnodes/_vendor/segno（BSD-3-Clause），无需安装

@@ -151,10 +151,7 @@ fn same_status(got: &Value, want: &Value) -> bool {
 pub fn run(cfg: &Config, run: &Run, args: &VerifyArgs) -> Result<Vec<Node>> {
     let scan_raw = util::read_json(&run.file("scan.json"), Value::Null)?;
     if scan_raw.is_null() {
-        bail!(
-            "{} 缺少 scan.json，请先运行 `python -m cnodes scan`",
-            run.name()
-        );
+        bail!("{} 缺少 scan.json，请先运行 `cnodes.cmd scan`", run.name());
     }
     let scan = scan_nodes(scan_raw)?;
     let mut sel = select(cfg, &scan, args.limit);

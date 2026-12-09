@@ -12,51 +12,51 @@
 
 ```
 ┌─────────────────────────────────────────────┐
-│ CLI (cnodes/cli.py)                          │
+│ CLI (rust/crates/cnodes-cli/src/main.rs)    │
 │ fetch / pool / geo / scan / verify /         │
 │ build-pc / build-phone / serve / status      │
 └───────────────┬─────────────────────────────┘
                 │
 ┌───────────────▼─────────────────────────────┐
 │ 编排层                                       │
-│ scan.py  verify.py  build_pc.py  build_phone │
-│ pool.py  geo.py     maintain(cli)            │
+│ scan.rs  verify.rs  build_pc.rs  build_phone │
+│ pool.rs  geo.rs     maintain(cli)            │
 └───────────────┬─────────────────────────────┘
                 │
 ┌───────────────▼─────────────────────────────┐
 │ 领域层                                       │
-│ parsing.py  sanitize.py  select.py           │
+│ parsing.rs  sanitize.rs  select.rs           │
 └───────────────┬─────────────────────────────┘
                 │
 ┌───────────────▼─────────────────────────────┐
 │ 基础设施                                     │
-│ net.py（TUN/探测/HTTP） core.py（临时内核）   │
-│ sources.py（下载） state.py（运行目录）       │
-│ config.py  util.py                           │
+│ net.rs（TUN/探测/HTTP） core.rs（临时内核）   │
+│ sources.rs（下载） state.rs（运行目录）       │
+│ config.rs  util.rs                           │
 └─────────────────────────────────────────────┘
 ```
 
 依赖方向只能向下：编排层可以调用领域层和基础设施，基础设施不反向依赖编排层。
-`select.py` 不碰网络，`parsing.py` 不碰文件系统以外的状态，便于单测。
+`select.rs` 不碰网络，`parsing.rs` 不碰文件系统以外的状态，便于单测。
 
 ## 模块职责
 
 | 模块 | 职责 | 不做什么 |
 | --- | --- | --- |
-| `sources.py` | 读源清单、并发下载、gzip 解压 | 不解析节点 |
-| `parsing.py` | 识别 YAML/base64/URI，统一成 node dict | 不做连通性判断 |
-| `sanitize.py` | 修正 reality short-id、uuid、ss cipher 等 | 不测延迟 |
-| `pool.py` | 解析当天源，与 `base.json` 对比，产出全量池与新增 | 不测网络 |
-| `geo.py` | 域名解析 + ip-api 批量国别 | 不判断节点可用 |
-| `net.py` | TUN 开关、控制探测、TCP 探测、HTTP 抓取 | 不管业务策略 |
-| `core.py` | 临时内核配置、`-t` 逐条剔除、启动、delay API | 不选节点 |
-| `scan.py` | 候选组装、TCP→握手→复测→出口 | 不做真实流量验证 |
-| `verify.py` | 真实 HTTPS 三站验证 | 不下发 |
-| `select.py` | 底座/地区直连/手机配额策略 | 不写文件 |
-| `build_pc.py` | 组装订阅、校验、备份、下发、复核、回滚 | 不抓源 |
-| `build_phone.py` | URI 编码、二维码、订阅页、zip | 不改电脑订阅 |
-| `server.py` | 静态 HTTP 服务 | 不生成内容 |
-| `status.py` | 只读汇总 | 不修改任何状态 |
+| `sources.rs` | 读源清单、并发下载、gzip 解压 | 不解析节点 |
+| `parsing.rs` | 识别 YAML/base64/URI，统一成 node dict | 不做连通性判断 |
+| `sanitize.rs` | 修正 reality short-id、uuid、ss cipher 等 | 不测延迟 |
+| `pool.rs` | 解析当天源，与 `base.json` 对比，产出全量池与新增 | 不测网络 |
+| `geo.rs` | 域名解析 + ip-api 批量国别 | 不判断节点可用 |
+| `net.rs` | TUN 开关、控制探测、TCP 探测、HTTP 抓取 | 不管业务策略 |
+| `core.rs` | 临时内核配置、`-t` 逐条剔除、启动、delay API | 不选节点 |
+| `scan.rs` | 候选组装、TCP→握手→复测→出口 | 不做真实流量验证 |
+| `verify.rs` | 真实 HTTPS 三站验证 | 不下发 |
+| `select.rs` | 底座/地区直连/手机配额策略 | 不写文件 |
+| `build_pc.rs` | 组装订阅、校验、备份、下发、复核、回滚 | 不抓源 |
+| `build_phone.rs` | URI 编码、二维码、订阅页、zip | 不改电脑订阅 |
+| `server.rs` | 静态 HTTP 服务 | 不生成内容 |
+| `status.rs` | 只读汇总 | 不修改任何状态 |
 
 ## 数据契约
 
@@ -192,9 +192,9 @@ finally:
 
 ## 扩展点
 
-- 新协议：在 `parsing.PARSERS` 加 URI 解析，在 `sanitize.clean_node` 加字段清洗，
-  在 `build_phone.BUILDERS` 加 URI 输出。
+- 新协议：在 `parsing.rs` 加 URI 解析，在 `sanitize.rs` 的 `clean_node` 加字段清洗，
+  在 `build_phone.rs` 的 URI 函数加输出。
 - 新源：追加到 `config/sources.txt`，无需改代码。
 - 新地区：改 `pc.regions` / `phone.regions`；需要独立自动分组时加
   `pc.group_regions`。
-- 新筛选条件：`verify.CHECKS` 与 `verify.require` 配置。
+- 新筛选条件：`verify.rs` 的站点定义与 `verify.require` 配置。

@@ -16,24 +16,12 @@
 
 ```
 clash-eval/
-├── cnodes/                 # 流水线 Python 包（唯一代码来源）
-│   ├── cli.py              # 命令行入口
-│   ├── config.py           # 配置加载
-│   ├── sources.py          # 源下载
-│   ├── parsing.py          # YAML/base64/URI 统一解析
-│   ├── sanitize.py         # 节点字段清洗（reality/uuid/ss…）
-│   ├── pool.py             # 候选池合并
-│   ├── geo.py              # 服务器国别标注（按国家筛节点用）
-│   ├── net.py              # TUN / 控制探测 / TCP 探测 / HTTP
-│   ├── core.py             # 临时 mihomo 内核（-t 校验、延迟测试）
-│   ├── scan.py             # 直连扫描
-│   ├── verify.py           # 真实流量验证
-│   ├── select.py           # 选点策略（电脑/手机）
-│   ├── build_pc.py         # 电脑订阅构建与下发
-│   ├── build_phone.py      # 手机二维码/订阅生成
-│   ├── server.py           # 订阅 HTTP 服务
-│   ├── status.py           # 一屏状态
-│   └── _vendor/segno/      # 内置二维码库（BSD-3-Clause）
+├── rust/                   # 流水线实现（Rust workspace，唯一代码来源）
+│   ├── Cargo.toml          # workspace 与共享依赖
+│   └── crates/
+│       ├── cnodes-core/    # 核心库：解析、池、扫描、验证、选点、构建、服务
+│       └── cnodes-cli/     # 命令行入口（clap）
+├── cnodes.cmd              # 包装脚本：定位并调用 rust\target 下的 cnodes.exe
 ├── config/
 │   ├── settings.yaml       # 本机配置（含密钥，勿外发）
 │   ├── settings.example.yaml
@@ -51,7 +39,11 @@ clash-eval/
 
 ## 快速开始
 
-依赖：Python 3.11+、PyYAML。二维码库已内置，无需安装。
+依赖：Rust 1.85+（见 `rust/Cargo.toml` 的 `rust-version`）与 cargo。首次使用先构建：
+
+```powershell
+cargo build --release --manifest-path rust\Cargo.toml
+```
 
 ```powershell
 # 1. 配置（仅首次部署；已有 settings.yaml 时不要覆盖）
@@ -75,7 +67,8 @@ copy config\settings.example.yaml config\settings.yaml
 .\cnodes.cmd maintain --apply
 ```
 
-也可以直接 `F:\conda\python.exe -m cnodes <命令>`。
+`cnodes.cmd` 会优先使用 `rust\target\release\cnodes.exe`，未构建时回退到 debug 构建；
+也可以直接运行 `rust\target\release\cnodes.exe <命令>`。
 
 ## 命令一览
 

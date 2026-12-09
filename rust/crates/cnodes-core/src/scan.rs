@@ -158,9 +158,7 @@ pub fn build_candidates(cfg: &Config, run: &Run, args: &ScanArgs) -> Result<Vec<
     }
 
     if !country.is_empty() && picked.is_empty() {
-        bail!(
-            "池中没有 _srv_cc={country} 的节点，请先运行 `python -m cnodes geo --country {country}`"
-        );
+        bail!("池中没有 _srv_cc={country} 的节点，请先运行 `cnodes.cmd geo --country {country}`");
     }
     if args.limit > 0 {
         picked.truncate(args.limit);
