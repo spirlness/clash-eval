@@ -1,0 +1,248 @@
+//! `cnodes_core::core` 的 E2E 测试：用真实 mihomo 校验 `-t` 剔除与临时内核生命周期。
+//!
+//! 只写 `tempfile` 临时目录；不触碰 `data/`、`output/`、`config/settings.yaml`。
+//! 需要本机 `verge-mihomo.exe`；`Country.mmdb` 从主检出的 `coretest/` 只读复制。
+
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use cnodes_core::config;
+use cnodes_core::core::{build_config, fix_subscription, run_config_test, TempCore};
+use cnodes_core::types::{Config, Node};
+use cnodes_core::util::{dump_yaml, load_yaml};
+use serde_json::{json, Value};
+
+const MIHOMO: &str = r"C:\Program Files\Clash Verge\verge-mihomo.exe";
+
+fn fixture_path(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/core")
+        .join(name)
+}
+
+/// `Country.mmdb` 的候选位置：环境变量 → 主检出相对路径 → 本机默认路径。
+fn mmdb_candidates() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(path) = std::env::var_os("CNODES_TEST_COUNTRY_MMDB") {
+        paths.push(PathBuf::from(path));
+    }
+    paths.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../coretest/Country.mmdb"));
+    paths.push(PathBuf::from(
+        r"F:\Documents\clash-eval\coretest\Country.mmdb",
+    ));
+    paths
+}
+
+fn prepare_coretest_dir(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("创建 coretest 临时目录");
+    let target = dir.join("Country.mmdb");
+    if target.exists() {
+        return;
+    }
+    for candidate in mmdb_candidates() {
+        if candidate.exists() {
+            std::fs::copy(&candidate, &target).expect("复制 Country.mmdb");
+            return;
+        }
+    }
+}
+
+/// 同时预留 `count` 个互不相同的本地端口，返回后即刻释放。
+fn free_ports(count: usize) -> Vec<u16> {
+    let listeners: Vec<TcpListener> = (0..count)
+        .map(|_| TcpListener::bind("127.0.0.1:0").expect("绑定临时端口"))
+        .collect();
+    let ports = listeners
+        .iter()
+        .map(|listener| listener.local_addr().expect("读取临时端口").port())
+        .collect();
+    drop(listeners);
+    ports
+}
+
+fn test_config(root: &Path, port: u16, mixed_port: u16) -> Config {
+    let mut data = config::defaults();
+    data["clash"]["exe"] = json!(MIHOMO);
+    data["paths"]["coretest"] = json!(root.join("coretest").to_string_lossy());
+    data["temp_core"]["port"] = json!(port);
+    data["temp_core"]["mixed_port"] = json!(mixed_port);
+    Config {
+        data,
+        source: None,
+        root: root.to_path_buf(),
+    }
+}
+
+fn socks_node(name: &str, port: u16) -> Node {
+    json!({"name": name, "type": "socks5", "server": "127.0.0.1", "port": port})
+        .as_object()
+        .cloned()
+        .expect("节点必须是对象")
+}
+
+fn wait_port_closed(port: u16, timeout: Duration) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let deadline = Instant::now() + timeout;
+    loop {
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+            Err(_) => return true,
+            Ok(stream) => drop(stream),
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn temp_core_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<TempCore>();
+}
+
+/// `build_config` 的键顺序与取值必须与 Python `core.build_config` 一致。
+#[test]
+fn build_config_matches_python_shape() {
+    let tmp = tempfile::tempdir().expect("临时目录");
+    let cfg = test_config(tmp.path(), 9301, 9302);
+    let nodes = vec![socks_node("a", 1080), socks_node("b", 1081)];
+    let value = build_config(&cfg, &nodes);
+
+    assert_eq!(value["mixed-port"], json!(9302));
+    assert_eq!(value["allow-lan"], json!(false));
+    assert_eq!(value["mode"], json!("global"));
+    assert_eq!(value["log-level"], json!("warning"));
+    assert_eq!(value["external-controller"], json!("127.0.0.1:9301"));
+    assert_eq!(value["secret"], json!("x"));
+    assert_eq!(
+        value["proxies"],
+        json!([nodes[0].clone(), nodes[1].clone()])
+    );
+    assert_eq!(
+        value["proxy-groups"],
+        json!([{"name": "GLOBAL", "type": "select", "proxies": ["a", "b"]}])
+    );
+    assert_eq!(value["rules"], json!(["MATCH,DIRECT"]));
+    assert_eq!(
+        value
+            .as_object()
+            .expect("配置必须是对象")
+            .keys()
+            .collect::<Vec<_>>(),
+        vec![
+            "mixed-port",
+            "allow-lan",
+            "mode",
+            "log-level",
+            "external-controller",
+            "secret",
+            "proxies",
+            "proxy-groups",
+            "rules",
+        ]
+    );
+}
+
+/// `max_rounds=0` 时不做任何剔除，直接报「超过上限」（与 Python 一致）。
+#[test]
+fn fix_subscription_round_limit_errors() {
+    let tmp = tempfile::tempdir().expect("临时目录");
+    let ports = free_ports(2);
+    let cfg = test_config(tmp.path(), ports[0], ports[1]);
+    let mut data = json!({"proxies": [], "proxy-groups": []});
+
+    let err = fix_subscription(&cfg, &mut data, tmp.path(), "limit", 0)
+        .expect_err("max_rounds=0 必须报错");
+    assert!(err.to_string().contains("剔除节点超过上限"));
+}
+
+/// E2E：`fix_subscription` 用 `mihomo -t` 删除非法节点、同步分组，最终配置通过校验。
+#[test]
+fn fix_subscription_drops_invalid_proxy_and_groups() {
+    let tmp = tempfile::tempdir().expect("临时目录");
+    let ports = free_ports(2);
+    let cfg = test_config(tmp.path(), ports[0], ports[1]);
+    prepare_coretest_dir(&tmp.path().join("coretest"));
+
+    let mut data = load_yaml(&fixture_path("subscription-invalid.yaml")).expect("读取 fixture");
+    let workdir = tmp.path().join("work");
+    let dropped =
+        fix_subscription(&cfg, &mut data, &workdir, "test", 60).expect("剔除非法节点后应通过 -t");
+
+    assert_eq!(dropped, vec!["e2e-bad".to_string()]);
+    let proxies = data["proxies"].as_array().expect("proxies 数组");
+    assert_eq!(proxies.len(), 1);
+    assert_eq!(proxies[0]["name"], json!("e2e-good"));
+
+    let groups = data["proxy-groups"].as_array().expect("proxy-groups 数组");
+    assert_eq!(groups.len(), 1, "只含非法节点的空分组应被删除");
+    assert_eq!(groups[0]["name"], json!("GLOBAL"));
+    assert_eq!(groups[0]["proxies"], json!(["e2e-good"]));
+
+    let check_path = workdir.join("check-test.yaml");
+    assert!(check_path.exists(), "应写出 -t 用的临时配置");
+
+    let final_path = tmp.path().join("final.yaml");
+    dump_yaml(&final_path, &data).expect("写最终配置");
+    let (ok, msg) = run_config_test(
+        &cfg,
+        &final_path,
+        Some(&tmp.path().join("coretest")),
+        Duration::from_secs(60),
+    );
+    assert!(ok, "最终配置应通过 mihomo -t：{msg}");
+}
+
+/// E2E：临时内核 prepare 剔除非法节点 → 启动 → `/version` → delay → close 后进程退出。
+#[test]
+fn temp_core_prepares_starts_serves_api_and_closes() {
+    let tmp = tempfile::tempdir().expect("临时目录");
+    prepare_coretest_dir(&tmp.path().join("coretest"));
+    let ports = free_ports(4);
+    let (port, mixed_port, unused, bad_server) = (ports[0], ports[1], ports[2], ports[3]);
+    let cfg = test_config(tmp.path(), port, mixed_port);
+
+    let mut bad = socks_node("bad", bad_server);
+    bad.insert("type".to_string(), json!("nope"));
+    let nodes = vec![socks_node("ok", unused), bad];
+
+    let log_path = tmp.path().join("logs").join("temp-core.log");
+    let mut core =
+        TempCore::ready(&cfg, nodes, "e2e", tmp.path(), &log_path).expect("临时内核应能启动");
+
+    assert_eq!(core.dropped(), &["bad".to_string()]);
+    assert_eq!(core.nodes().len(), 1);
+    assert_eq!(core.nodes()[0]["name"], json!("ok"));
+
+    let version = core
+        .api("/version", "GET", None, Some(Duration::from_secs(5)))
+        .expect("启动后 /version 应可达");
+    let parsed: Value = serde_json::from_str(&version).expect("/version 返回 JSON");
+    assert!(
+        parsed.get("version").is_some(),
+        "/version 响应缺少 version：{version}"
+    );
+
+    let (delays, best) = core.delay("ok", 1, 1000);
+    assert_eq!(delays.len(), 1);
+    assert_eq!(best, -1, "不可达节点的延迟应为 -1：{delays:?}");
+
+    core.close();
+    assert!(
+        core.api("/version", "GET", None, Some(Duration::from_secs(1)))
+            .is_err(),
+        "close 后控制器 API 不应可达"
+    );
+    assert!(
+        wait_port_closed(port, Duration::from_secs(5)),
+        "close 后控制器端口仍可连接"
+    );
+    assert!(
+        wait_port_closed(mixed_port, Duration::from_secs(5)),
+        "close 后混合端口仍可连接"
+    );
+    let log_len = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+    assert!(log_len > 0, "内核日志应写入 {log_path:?}");
+}

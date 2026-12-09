@@ -1,0 +1,10 @@
+# core 模块 E2E fixture：一条合法 socks5 节点 + 一条内核拒绝的非法节点。
+# 主机名/端口均为合成值，不含任何真实凭据。
+proxies:
+  - {name: e2e-good, type: socks5, server: 127.0.0.1, port: 1080}
+  - {name: e2e-bad, type: nope, server: 127.0.0.1, port: 1081}
+proxy-groups:
+  - {name: GLOBAL, type: select, proxies: [e2e-good, e2e-bad]}
+  - {name: E2E-BAD-ONLY, type: select, proxies: [e2e-bad]}
+rules:
+  - MATCH,DIRECT

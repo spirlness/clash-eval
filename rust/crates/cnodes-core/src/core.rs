@@ -2,99 +2,573 @@
 //!
 //! 独立实例使用 `temp_core.port` 控制、`temp_core.mixed_port` 混合端口，
 //! 与正在使用的 Clash Verge（9097/7897）互不影响。
-//! 由 U4 实现。
+//!
+//! 与 Python `cnodes/core.py` 对齐：
+//! - [`run_config_test`] 调用 `mihomo -t` 做纯配置校验；
+//! - [`fix_subscription`] 用 `-t` 逐轮剔除内核拒绝的节点（正则 `proxy (\d+):`）；
+//! - [`TempCore`] 启动独立内核，`prepare` 阶段同样用 `-t` 剔除非法节点，
+//!   请求控制器 API 时**直连**（绕过系统代理和 TUN）。
 
-use std::path::Path;
-use std::time::Duration;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
-use serde_json::Value;
+use anyhow::{bail, Context, Result};
+use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
+use regex::Regex;
+use serde_json::{json, Map, Value};
 
 use crate::types::{Config, Node};
+use crate::util::{dump_yaml, log, truthy, value_i64, value_string};
 
-/// 运行 `mihomo -t`，返回（是否通过，完整输出）。
-pub fn run_config_test(
-    _cfg: &Config,
-    _path: &Path,
-    _data_dir: Option<&Path>,
-    _timeout: Duration,
-) -> (bool, String) {
-    unimplemented!()
+/// 内核报错里的节点索引，例如 `proxy 1: unsupport proxy type: nope`。
+static PROXY_ERR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"proxy (\d+):").expect("内置正则必须合法"));
+
+/// `-t` 校验超时，与 Python `run_config_test` 的默认值一致。
+const CONFIG_TEST_TIMEOUT: Duration = Duration::from_secs(180);
+/// `TempCore.prepare` 的最大剔除轮数（与 Python 一致）。
+const PREPARE_LIMIT: usize = 300;
+/// `/version` 轮询次数与间隔（120 × 0.5s ≈ 60s）。
+const START_POLLS: usize = 120;
+const START_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// 控制器 API 默认超时（秒）。
+const API_DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+/// `close` 等待子进程退出的上限。
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// Python `urllib.parse.quote(text, safe="")` 的等价字符集：
+/// 只保留字母、数字与 `_.-~`，其余 ASCII 全部百分号编码。
+const QUOTE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'!')
+    .add(b'"')
+    .add(b'#')
+    .add(b'$')
+    .add(b'%')
+    .add(b'&')
+    .add(b'\'')
+    .add(b'(')
+    .add(b')')
+    .add(b'*')
+    .add(b'+')
+    .add(b',')
+    .add(b'/')
+    .add(b':')
+    .add(b';')
+    .add(b'<')
+    .add(b'=')
+    .add(b'>')
+    .add(b'?')
+    .add(b'@')
+    .add(b'[')
+    .add(b'\\')
+    .add(b']')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'|')
+    .add(b'}');
+
+/// 以 `CREATE_NO_WINDOW` 启动子进程，避免弹出控制台窗口。
+#[cfg(windows)]
+fn no_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
-/// 组装临时内核配置。
-pub fn build_config(_cfg: &Config, _nodes: &[Node]) -> Value {
-    unimplemented!()
+#[cfg(not(windows))]
+fn no_window(_cmd: &mut Command) {}
+
+/// 运行 `mihomo -t`，返回（是否通过，stdout+stderr 合并后的输出）。
+///
+/// 行为与 Python `core.run_config_test` 一致：合并输出、忽略大小写匹配
+/// `test is successful`；`data_dir` 缺省时使用 `paths.coretest`。
+/// 子进程无法启动或等待超时时返回 `false` 与错误描述；内部调用方应改用
+/// 私有 `config_test`，让这类错误像 Python 的异常一样中止流程。
+pub fn run_config_test(
+    cfg: &Config,
+    path: &Path,
+    data_dir: Option<&Path>,
+    timeout: Duration,
+) -> (bool, String) {
+    match config_test(cfg, path, data_dir, timeout) {
+        Ok(result) => result,
+        Err(err) => (false, format!("{err:#}")),
+    }
+}
+
+/// `run_config_test` 的可失败版本：启动失败、等待失败与超时都返回 `Err`，
+/// 与 Python 版抛出 `FileNotFoundError` / `TimeoutExpired` 的行为一致，
+/// 避免把超时输出误当成 `proxy N:` 校验错误而误删节点。
+fn config_test(
+    cfg: &Config,
+    path: &Path,
+    data_dir: Option<&Path>,
+    timeout: Duration,
+) -> Result<(bool, String)> {
+    let exe = cfg.get_str("clash.exe", "");
+    let workdir = match data_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => cfg
+            .path("paths.coretest", Some("coretest"))
+            .unwrap_or_else(|_| cfg.root.join("coretest")),
+    };
+    let _ = std::fs::create_dir_all(&workdir);
+
+    let mut cmd = Command::new(&exe);
+    cmd.arg("-t")
+        .arg("-d")
+        .arg(&workdir)
+        .arg("-f")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    no_window(&mut cmd);
+    let child = cmd.spawn().with_context(|| format!("无法启动内核 {exe}"))?;
+
+    let (stdout, stderr, timed_out) =
+        wait_with_output(child, timeout).context("等待内核 -t 失败")?;
+    let mut out = String::from_utf8_lossy(&stdout).into_owned();
+    out.push_str(&String::from_utf8_lossy(&stderr));
+    let out = out.trim().to_string();
+    if timed_out {
+        bail!("内核 -t 超时（{}s）：\n{out}", timeout.as_secs_f64());
+    }
+    let ok = out.to_lowercase().contains("test is successful");
+    Ok((ok, out))
+}
+
+/// 等待子进程退出（超时则强杀），并收集 stdout/stderr。
+fn wait_with_output(
+    mut child: Child,
+    timeout: Duration,
+) -> std::io::Result<(Vec<u8>, Vec<u8>, bool)> {
+    let out_handle = read_pipe(child.stdout.take());
+    let err_handle = read_pipe(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let mut wait_error: Option<std::io::Error> = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                wait_error = Some(err);
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    let join = |handle: Option<std::thread::JoinHandle<Vec<u8>>>| {
+        handle
+            .map(|h| h.join().unwrap_or_default())
+            .unwrap_or_default()
+    };
+    let stdout = join(out_handle);
+    let stderr = join(err_handle);
+    match wait_error {
+        Some(err) => Err(err),
+        None => Ok((stdout, stderr, timed_out)),
+    }
+}
+
+fn read_pipe<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    pipe.map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    })
+}
+
+/// 组装临时内核配置（键顺序与 Python `build_config` 一致）。
+pub fn build_config(cfg: &Config, nodes: &[Node]) -> Value {
+    let names: Vec<Value> = nodes
+        .iter()
+        .map(|node| node.get("name").cloned().unwrap_or(Value::Null))
+        .collect();
+    let proxies: Vec<Value> = nodes.iter().cloned().map(Value::Object).collect();
+    let mut root = Map::new();
+    root.insert(
+        "mixed-port".to_string(),
+        json!(cfg.get_i64("temp_core.mixed_port", 7893)),
+    );
+    root.insert("allow-lan".to_string(), Value::Bool(false));
+    root.insert("mode".to_string(), Value::String("global".to_string()));
+    root.insert(
+        "log-level".to_string(),
+        Value::String("warning".to_string()),
+    );
+    root.insert(
+        "external-controller".to_string(),
+        Value::String(format!("127.0.0.1:{}", cfg.get_i64("temp_core.port", 9099))),
+    );
+    root.insert(
+        "secret".to_string(),
+        Value::String(cfg.get_str("temp_core.secret", "x")),
+    );
+    root.insert("proxies".to_string(), Value::Array(proxies));
+    root.insert(
+        "proxy-groups".to_string(),
+        json!([{"name": "GLOBAL", "type": "select", "proxies": names}]),
+    );
+    root.insert("rules".to_string(), json!(["MATCH,DIRECT"]));
+    Value::Object(root)
 }
 
 /// 用内核 `-t` 逐条剔除订阅里内核拒绝的节点；返回被剔除的名称。
+///
+/// 每轮把配置写到 `<workdir>/check-<tag>.yaml` 再跑 `-t`，按 `proxy N:`
+/// 的索引删除节点、同步从所有分组的 `proxies` 中剔除，并删除因此变空的分组。
 pub fn fix_subscription(
-    _cfg: &Config,
-    _data: &mut Value,
-    _workdir: &Path,
-    _tag: &str,
-    _max_rounds: usize,
+    cfg: &Config,
+    data: &mut Value,
+    workdir: &Path,
+    tag: &str,
+    max_rounds: usize,
 ) -> Result<Vec<String>> {
-    unimplemented!()
+    std::fs::create_dir_all(workdir)
+        .with_context(|| format!("无法创建目录 {}", workdir.display()))?;
+    let path = workdir.join(format!("check-{tag}.yaml"));
+    let data_dir = cfg.path("paths.coretest", Some("coretest")).ok();
+    let mut dropped: Vec<String> = Vec::new();
+    for _ in 0..max_rounds {
+        dump_yaml(&path, data)?;
+        let (ok, msg) = config_test(cfg, &path, data_dir.as_deref(), CONFIG_TEST_TIMEOUT)?;
+        if ok {
+            return Ok(dropped);
+        }
+        let Some(idx) = proxy_index(&msg) else {
+            bail!("配置校验失败且无法定位节点：\n{}", tail_chars(&msg, 1500));
+        };
+        let available = proxy_array(data).len();
+        if idx >= available {
+            bail!(
+                "内核报错索引越界 {idx}/{available}：\n{}",
+                tail_chars(&msg, 800)
+            );
+        }
+        let victim = remove_proxy(data, idx);
+        let name = victim
+            .get("name")
+            .map(value_string)
+            .unwrap_or_else(|| format!("#{idx}"));
+        log(format!(
+            "  剔除内核拒绝节点 {name} ({} {}:{})",
+            field_string(&victim, "type"),
+            field_string(&victim, "server"),
+            field_string(&victim, "port")
+        ));
+        dropped.push(name.clone());
+        prune_groups(data, &name);
+    }
+    bail!("剔除节点超过上限，配置仍有错误")
+}
+
+/// 从内核输出里解析报错的节点索引。
+fn proxy_index(msg: &str) -> Option<usize> {
+    PROXY_ERR_RE
+        .captures(msg)
+        .and_then(|caps| caps.get(1))
+        .and_then(|m| m.as_str().parse::<usize>().ok())
+}
+
+fn proxy_array(data: &Value) -> &[Value] {
+    data.get("proxies")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+fn remove_proxy(data: &mut Value, idx: usize) -> Value {
+    data.get_mut("proxies")
+        .and_then(Value::as_array_mut)
+        .map(|arr| arr.remove(idx))
+        .unwrap_or(Value::Null)
+}
+
+/// 与 Python `_prune_groups` 一致：先剔除成员，再删除空分组并清掉对它们的引用。
+fn prune_groups(data: &mut Value, removed: &str) {
+    let Some(groups) = data.get_mut("proxy-groups").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for group in groups.iter_mut() {
+        if let Some(members) = group.get_mut("proxies").and_then(Value::as_array_mut) {
+            members.retain(|member| member.as_str() != Some(removed));
+        }
+    }
+    let empty: Vec<String> = groups
+        .iter()
+        .filter(|group| !group.get("proxies").map(truthy).unwrap_or(false))
+        .map(|group| group.get("name").map(value_string).unwrap_or_default())
+        .collect();
+    if empty.is_empty() {
+        return;
+    }
+    groups.retain(|group| {
+        let name = group.get("name").map(value_string).unwrap_or_default();
+        !empty.contains(&name)
+    });
+    for group in groups.iter_mut() {
+        if let Some(members) = group.get_mut("proxies").and_then(Value::as_array_mut) {
+            members.retain(|member| match member.as_str() {
+                Some(name) => !empty.iter().any(|empty_name| empty_name == name),
+                None => true,
+            });
+        }
+    }
+}
+
+fn field_string(node: &Value, key: &str) -> String {
+    node.get(key)
+        .map(value_string)
+        .unwrap_or_else(|| "None".to_string())
+}
+
+/// 保留字符串末尾 `limit` 个字符（Python `msg[-limit:]`）。
+fn tail_chars(text: &str, limit: usize) -> String {
+    let count = text.chars().count();
+    if count <= limit {
+        text.to_string()
+    } else {
+        text.chars().skip(count - limit).collect()
+    }
 }
 
 /// 临时内核实例，带 `-t` 自动剔除非法节点。
 pub struct TempCore {
+    cfg: Config,
     nodes: Vec<Node>,
     dropped: Vec<String>,
+    path: PathBuf,
+    log_path: PathBuf,
+    port: i64,
+    secret: String,
+    client: reqwest::blocking::Client,
+    proc: Option<Child>,
+    log_handle: Option<File>,
 }
 
 impl TempCore {
     pub fn new(
-        _cfg: &Config,
-        _nodes: Vec<Node>,
-        _tag: &str,
-        _workdir: &Path,
-        _log_path: &Path,
-        _prepare: bool,
+        cfg: &Config,
+        nodes: Vec<Node>,
+        tag: &str,
+        workdir: &Path,
+        log_path: &Path,
+        prepare: bool,
     ) -> Result<Self> {
-        unimplemented!()
+        std::fs::create_dir_all(workdir)
+            .with_context(|| format!("无法创建目录 {}", workdir.display()))?;
+        if let Some(parent) = log_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("无法创建目录 {}", parent.display()))?;
+        }
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .context("无法创建临时内核 HTTP 客户端")?;
+        let mut core = Self {
+            cfg: cfg.clone(),
+            nodes,
+            dropped: Vec::new(),
+            path: workdir.join(format!("core-{tag}.yaml")),
+            log_path: log_path.to_path_buf(),
+            port: cfg.get_i64("temp_core.port", 9099),
+            secret: cfg.get_str("temp_core.secret", "x"),
+            client,
+            proc: None,
+            log_handle: None,
+        };
+        if prepare {
+            core.prepare()?;
+        }
+        Ok(core)
     }
 
     /// 准备（`-t` 剔除）并启动。
     pub fn ready(
-        _cfg: &Config,
-        _nodes: Vec<Node>,
-        _tag: &str,
-        _workdir: &Path,
-        _log_path: &Path,
+        cfg: &Config,
+        nodes: Vec<Node>,
+        tag: &str,
+        workdir: &Path,
+        log_path: &Path,
     ) -> Result<Self> {
-        unimplemented!()
+        let mut core = Self::new(cfg, nodes, tag, workdir, log_path, true)?;
+        core.start()?;
+        Ok(core)
     }
 
     /// `-t` 循环剔除内核拒绝的节点。
     pub fn prepare(&mut self) -> Result<()> {
-        unimplemented!()
+        let data_dir = self.cfg.path("paths.coretest", Some("coretest")).ok();
+        for _ in 0..PREPARE_LIMIT {
+            if self.nodes.is_empty() {
+                bail!("没有可用的候选节点");
+            }
+            dump_yaml(&self.path, &build_config(&self.cfg, &self.nodes))?;
+            let (ok, msg) = config_test(
+                &self.cfg,
+                &self.path,
+                data_dir.as_deref(),
+                CONFIG_TEST_TIMEOUT,
+            )?;
+            if ok {
+                return Ok(());
+            }
+            let Some(idx) = proxy_index(&msg) else {
+                bail!("临时内核配置无效：\n{}", tail_chars(&msg, 1500));
+            };
+            if idx >= self.nodes.len() {
+                bail!("内核报错索引越界 {idx}/{}", self.nodes.len());
+            }
+            let victim = self.nodes.remove(idx);
+            let name = victim
+                .get("name")
+                .map(value_string)
+                .unwrap_or_else(|| idx.to_string());
+            self.dropped.push(name);
+        }
+        bail!("剔除节点超过上限")
     }
 
     /// 启动内核并轮询 `/version`。
     pub fn start(&mut self) -> Result<()> {
-        unimplemented!()
+        dump_yaml(&self.path, &build_config(&self.cfg, &self.nodes))?;
+        let handle = File::create(&self.log_path)
+            .with_context(|| format!("无法写入内核日志 {}", self.log_path.display()))?;
+        let out = handle.try_clone().context("无法复制内核日志句柄")?;
+        let err = handle.try_clone().context("无法复制内核日志句柄")?;
+
+        let coretest = self
+            .cfg
+            .path("paths.coretest", Some("coretest"))
+            .unwrap_or_else(|_| self.cfg.root.join("coretest"));
+        let exe = self.cfg.get_str("clash.exe", "");
+        let mut cmd = Command::new(&exe);
+        cmd.arg("-d")
+            .arg(&coretest)
+            .arg("-f")
+            .arg(&self.path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err));
+        no_window(&mut cmd);
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("无法启动临时内核 {exe}"))?;
+        self.log_handle = Some(handle);
+        self.proc = Some(child);
+
+        for _ in 0..START_POLLS {
+            std::thread::sleep(START_POLL_INTERVAL);
+            let exited = match self.proc.as_mut() {
+                Some(proc) => matches!(proc.try_wait(), Ok(Some(_))),
+                None => true,
+            };
+            if exited {
+                break;
+            }
+            if self
+                .api("/version", "GET", None, Some(Duration::from_secs(2)))
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+
+        let tail = match std::fs::read(&self.log_path) {
+            Ok(bytes) => tail_chars(&String::from_utf8_lossy(&bytes), 800),
+            Err(_) => String::new(),
+        };
+        self.close();
+        bail!("临时内核启动失败：\n{tail}")
     }
 
+    /// 直连调用临时内核控制器 API（绕过系统代理）。
     pub fn api(
         &self,
-        _path: &str,
-        _method: &str,
-        _body: Option<&Value>,
-        _timeout: Option<Duration>,
+        path: &str,
+        method: &str,
+        body: Option<&Value>,
+        timeout: Option<Duration>,
     ) -> Result<String> {
-        unimplemented!()
+        let url = format!("http://127.0.0.1:{}{}", self.port, path);
+        let method = reqwest::Method::from_bytes(method.as_bytes())
+            .with_context(|| format!("非法 HTTP 方法：{method}"))?;
+        let mut request = self
+            .client
+            .request(method, &url)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {}", self.secret),
+            )
+            .timeout(timeout.unwrap_or(API_DEFAULT_TIMEOUT));
+        if let Some(body) = body {
+            let data = serde_json::to_vec(body)?;
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(data);
+        }
+        let response = request
+            .send()
+            .with_context(|| format!("请求临时内核失败：{url}"))?;
+        let response = response
+            .error_for_status()
+            .with_context(|| format!("临时内核返回错误：{url}"))?;
+        Ok(response.text()?)
     }
 
     /// 多轮延迟测试，返回（各轮结果，最小正值或 -1）。
-    pub fn delay(&self, _name: &str, _rounds: usize, _timeout_ms: u64) -> (Vec<i64>, i64) {
-        unimplemented!()
+    pub fn delay(&self, name: &str, rounds: usize, timeout_ms: u64) -> (Vec<i64>, i64) {
+        let quoted_name = utf8_percent_encode(name, QUOTE_SET).to_string();
+        let test_url = self
+            .cfg
+            .get_str("clash.test_url", "https://www.gstatic.com/generate_204");
+        let quoted_url = utf8_percent_encode(&test_url, QUOTE_SET).to_string();
+        let path = format!("/proxies/{quoted_name}/delay?timeout={timeout_ms}&url={quoted_url}");
+        // Python: timeout = timeout_ms / 1000 + 6（秒）。
+        let request_timeout = Duration::from_millis(timeout_ms.saturating_add(6000));
+        let mut results: Vec<i64> = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let delay = match self.api(&path, "GET", None, Some(request_timeout)) {
+                Ok(text) => serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|value| value.get("delay").and_then(value_i64))
+                    .unwrap_or(-1),
+                Err(_) => -1,
+            };
+            results.push(delay);
+        }
+        let best = results.iter().copied().filter(|value| *value > 0).min();
+        (results, best.unwrap_or(-1))
     }
 
     /// 停止内核并关闭日志句柄。
     pub fn close(&mut self) {
-        unimplemented!()
+        if let Some(mut child) = self.proc.take() {
+            let _ = child.kill();
+            let _ = wait_briefly(&mut child, CLOSE_WAIT);
+        }
+        self.log_handle = None;
     }
 
     /// 剔除后实际可用的节点。
@@ -105,5 +579,27 @@ impl TempCore {
     /// 被内核剔除的节点名称。
     pub fn dropped(&self) -> &[String] {
         &self.dropped
+    }
+}
+
+impl Drop for TempCore {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// 轮询等待子进程退出，最多 `timeout`；返回是否已退出。
+fn wait_briefly(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
