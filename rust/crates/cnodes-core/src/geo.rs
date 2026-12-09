@@ -1,12 +1,278 @@
 //! 服务器侧地理标注：域名解析 + ip-api 批量查询。
 //!
 //! 用于「按服务器所在国筛节点」（例如只扫香港），避免逐条连接测出口。
-//! 由 U10 实现。
+//! 与 `cnodes/geo.py` 对等：
+//!
+//! - 域名并发解析并缓存到 `dns-cache.json`（`std::net::ToSocketAddrs`，只取 IPv4）；
+//! - IP 按每批 100 条请求 `http://ip-api.com/batch`（批间 4.2s，**直连**）；
+//! - 国别缓存 `ip-geo.json`，标注结果写 `pool-geo.json`，并向每个节点写入 `_srv_cc`。
+//!
+//! 缓存与 pool 都按读取时的键序往返，保持与 Python `dict` 相同的顺序语义。
 
-use anyhow::Result;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::path::Path;
+use std::time::Duration;
 
-use crate::types::{Config, GeoArgs, GeoInfo, Run};
+use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
+use serde_json::{Map, Value};
 
-pub fn run(_cfg: &Config, _run: &Run, _args: &GeoArgs) -> Result<GeoInfo> {
-    unimplemented!()
+use crate::types::{Config, GeoArgs, GeoInfo, Node, Run};
+use crate::util::{self, log, value_string};
+
+/// ip-api 批量查询端点（字段与 Python 完全一致）。
+const IP_API_URL: &str = "http://ip-api.com/batch?fields=status,countryCode,query";
+/// 单批上限（ip-api 限制 100 条）。
+const BATCH_SIZE: usize = 100;
+/// 批间隔毫秒数，遵守 ip-api 的限速。
+const BATCH_DELAY_MS: u64 = 4200;
+/// 默认 DNS 并发数（与 Python `workers=300` 一致）。
+const DNS_WORKERS: usize = 300;
+/// 直连 HTTP 超时（与 Python `timeout=30` 一致）。
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `ipaddress.ip_address(s)` 的近似实现：标准 IPv4/IPv6 字面量。
+///
+/// 对应 Python 的 `_is_ip`；用于区分「服务器是 IP 还是域名」。
+pub fn is_ip(s: &str) -> bool {
+    s.parse::<IpAddr>().is_ok()
+}
+
+/// 并发解析域名并维护 `dns-cache.json`。
+///
+/// 缓存命中直接复用；未命中的域名用 `ToSocketAddrs` 解析并取第一个 IPv4
+/// （等价于 Python 的 `AF_INET` 查询），失败记为 `null`。只有存在待解析项时才回写缓存。
+pub fn resolve_domains(
+    domains: &[String],
+    cache_path: &Path,
+    workers: usize,
+) -> Result<Map<String, Value>> {
+    let mut cache = read_cache(cache_path)?;
+    let todo: Vec<String> = domains
+        .iter()
+        .filter(|domain| !cache.contains_key(domain.as_str()))
+        .cloned()
+        .collect();
+    log(format!(
+        "域名解析：共 {}，待解析 {}",
+        domains.len(),
+        todo.len()
+    ));
+    if todo.is_empty() {
+        return Ok(cache);
+    }
+
+    let threads = workers.max(1).min(todo.len());
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .context("创建 DNS 线程池失败")?;
+    let resolved: Vec<(String, Option<String>)> = pool.install(|| {
+        todo.par_iter()
+            .map(|domain| (domain.clone(), resolve_one(domain)))
+            .collect()
+    });
+
+    for (domain, ip) in resolved {
+        cache.insert(domain, ip.map_or(Value::Null, Value::String));
+    }
+    util::write_json(cache_path, &Value::Object(cache.clone()))?;
+    Ok(cache)
+}
+
+/// 批量查询 IP 国别并维护 `ip-geo.json`。
+///
+/// 每批最多 100 条，批间休眠 4.2s；请求走 `no_proxy` 直连。单批失败只记日志并继续，
+/// 每批结束后都会把缓存落盘（与 Python 行为一致）。
+pub fn batch_country(ips: &[String], cache_path: &Path) -> Result<Map<String, Value>> {
+    let mut cache = read_cache(cache_path)?;
+    let todo: Vec<String> = ips
+        .iter()
+        .filter(|ip| !cache.contains_key(ip.as_str()))
+        .cloned()
+        .collect();
+    log(format!(
+        "IP 国别查询：共 {}，待查 {}",
+        ips.len(),
+        todo.len()
+    ));
+    if todo.is_empty() {
+        return Ok(cache);
+    }
+
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .context("创建直连 HTTP 客户端失败")?;
+
+    for (index, chunk) in todo.chunks(BATCH_SIZE).enumerate() {
+        let body = serde_json::to_string(chunk).context("序列化 IP 批次失败")?;
+        let response = client
+            .post(IP_API_URL)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .and_then(|resp| resp.error_for_status())
+            .and_then(|resp| resp.text());
+        match response {
+            Ok(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(Value::Array(rows)) => {
+                    for row in rows {
+                        let Value::Object(row) = row else { continue };
+                        let Some(Value::String(query)) = row.get("query") else {
+                            continue;
+                        };
+                        let country = row.get("countryCode").cloned().unwrap_or(Value::Null);
+                        cache.insert(query.clone(), country);
+                    }
+                }
+                Ok(_) => log(format!("  批次 {} 失败：响应不是数组", index + 1)),
+                Err(err) => log(format!("  批次 {} 失败：{err}", index + 1)),
+            },
+            Err(err) => log(format!("  批次 {} 失败：{err}", index + 1)),
+        }
+        util::write_json(cache_path, &Value::Object(cache.clone()))?;
+        let done = ((index + 1) * BATCH_SIZE).min(todo.len());
+        log(format!("  已查 {done}/{}", todo.len()));
+        if done < todo.len() {
+            std::thread::sleep(Duration::from_millis(BATCH_DELAY_MS));
+        }
+    }
+    Ok(cache)
+}
+
+/// 服务器国别分布：按数量降序，同数量保持首次出现顺序（Python `Counter.most_common`）。
+pub fn country_distribution(pool: &[Node]) -> Vec<(String, usize)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for node in pool {
+        let cc = match node.get("_srv_cc") {
+            Some(value) if util::truthy(value) => value_string(value),
+            _ => "?".to_string(),
+        };
+        let count = counts.entry(cc.clone()).or_insert(0);
+        if *count == 0 {
+            order.push(cc);
+        }
+        *count += 1;
+    }
+    let mut dist: Vec<(String, usize)> = order
+        .into_iter()
+        .map(|cc| {
+            let count = counts.get(&cc).copied().unwrap_or(0);
+            (cc, count)
+        })
+        .collect();
+    dist.sort_by(|a, b| b.1.cmp(&a.1));
+    dist
+}
+
+/// `geo` 子命令：读 `pool.json`、解析/查询服务器国别、写 `pool-geo.json`。
+pub fn run(_cfg: &Config, run: &Run, args: &GeoArgs) -> Result<GeoInfo> {
+    let pool_path = run.file("pool.json");
+    let pool_value = util::read_json(&pool_path, Value::Null)?;
+    if pool_value.is_null() {
+        bail!(
+            "{} 缺少 pool.json，请先运行 `python -m cnodes pool`",
+            run.name()
+        );
+    }
+    let Value::Array(items) = pool_value else {
+        bail!("{} 不是节点数组", pool_path.display());
+    };
+    let mut pool: Vec<Node> = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Object(node) = item else {
+            bail!("{} 存在非对象节点", pool_path.display());
+        };
+        pool.push(node);
+    }
+
+    let mut servers: BTreeSet<String> = BTreeSet::new();
+    for node in &pool {
+        if let Some(server) = node.get("server").filter(|value| util::truthy(value)) {
+            servers.insert(value_string(server));
+        }
+    }
+    let domains: Vec<String> = servers.iter().filter(|s| !is_ip(s)).cloned().collect();
+    let dns = resolve_domains(&domains, &run.file("dns-cache.json"), DNS_WORKERS)?;
+
+    let mut ips: BTreeSet<String> = servers.iter().filter(|s| is_ip(s)).cloned().collect();
+    for ip in dns.values() {
+        if let Value::String(ip) = ip {
+            if !ip.is_empty() {
+                ips.insert(ip.clone());
+            }
+        }
+    }
+    let ips: Vec<String> = ips.into_iter().collect();
+    let geo = batch_country(&ips, &run.file("ip-geo.json"))?;
+
+    for node in &mut pool {
+        let server = node.get("server").map(value_string).unwrap_or_default();
+        let ip = if is_ip(&server) {
+            Some(server)
+        } else {
+            dns.get(&server).and_then(|value| match value {
+                Value::String(ip) if !ip.is_empty() => Some(ip.clone()),
+                _ => None,
+            })
+        };
+        let cc = ip
+            .and_then(|ip| geo.get(&ip).cloned())
+            .unwrap_or(Value::Null);
+        node.insert("_srv_cc".to_string(), cc);
+    }
+
+    let output: Vec<Value> = pool.iter().cloned().map(Value::Object).collect();
+    util::write_json(&run.file("pool-geo.json"), &Value::Array(output))?;
+
+    let dist = country_distribution(&pool);
+    let summary = dist
+        .iter()
+        .take(12)
+        .map(|(cc, count)| format!("{cc}:{count}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    log(format!("服务器国别分布：{summary}"));
+
+    let country = args.country.as_deref().unwrap_or("").to_uppercase();
+    if !country.is_empty() {
+        let hits = pool
+            .iter()
+            .filter(|node| node.get("_srv_cc").and_then(Value::as_str) == Some(country.as_str()))
+            .count();
+        log(format!("{country} 候选：{hits}"));
+    }
+
+    let dist_map: BTreeMap<String, usize> = dist.into_iter().collect();
+    Ok(GeoInfo {
+        geo: dist_map,
+        country,
+    })
+}
+
+/// 解析单个域名的第一个 IPv4（Python 的 `AF_INET` 查询）。
+fn resolve_one(domain: &str) -> Option<String> {
+    let addrs = (domain, 443u16).to_socket_addrs().ok()?;
+    for addr in addrs {
+        if let SocketAddr::V4(v4) = addr {
+            return Some(v4.ip().to_string());
+        }
+    }
+    None
+}
+
+/// 读取缓存对象；缺失、`null` 或其他「假值」内容都当作空缓存。
+///
+/// 对应 Python 的 `read_json(path, {}) or {}`：空数组、`0`、`""`、`false` 都会
+/// 退化成空缓存继续运行；只有非空且非对象的缓存才报错。
+fn read_cache(path: &Path) -> Result<Map<String, Value>> {
+    match util::read_json(path, Value::Object(Map::new()))? {
+        Value::Object(map) => Ok(map),
+        value if !util::truthy(&value) => Ok(Map::new()),
+        _ => bail!("{} 不是 JSON 对象", path.display()),
+    }
 }
