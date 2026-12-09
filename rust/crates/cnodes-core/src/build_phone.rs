@@ -78,7 +78,7 @@ pub fn build(cfg: &Config, run: &Run, args: &BuildPhoneArgs) -> Result<Vec<Phone
     render_qr_png(&url, &out.join("00-subscription.png"))?;
 
     let html = index_html(cfg, run, &out, &url, &items)?;
-    std::fs::write(out.join("index.html"), html)?;
+    util::write_text(&out.join("index.html"), &html)?;
 
     write_zip(&out, &items)?;
 
@@ -568,9 +568,10 @@ fn clean_output(out: &Path) -> Result<()> {
 
 fn write_subscription_files(out: &Path, uris: &[String]) -> Result<()> {
     let text = uris.join("\n");
-    std::fs::write(out.join("shadowrocket-nodes.txt"), format!("{text}\n"))?;
+    // 与 Python `write_text` 一致：Windows 上落盘为 CRLF（见 `util::write_text`）。
+    util::write_text(&out.join("shadowrocket-nodes.txt"), &format!("{text}\n"))?;
     let encoded = STANDARD.encode(text.as_bytes());
-    std::fs::write(out.join("shadowrocket-sub.txt"), format!("{encoded}\n"))?;
+    util::write_text(&out.join("shadowrocket-sub.txt"), &format!("{encoded}\n"))?;
     Ok(())
 }
 
@@ -734,13 +735,15 @@ mod tests {
         let uris = vec!["vless://a".to_string(), "ss://b".to_string()];
         write_subscription_files(dir.path(), &uris).expect("写入");
 
+        // 与 Python `write_text` 一致：Windows 上换行为 CRLF。
+        let nl = if cfg!(windows) { "\r\n" } else { "\n" };
         let nodes =
             std::fs::read_to_string(dir.path().join("shadowrocket-nodes.txt")).expect("读取 nodes");
-        assert_eq!(nodes, "vless://a\nss://b\n");
+        assert_eq!(nodes, format!("vless://a{nl}ss://b{nl}"));
 
         let sub =
             std::fs::read_to_string(dir.path().join("shadowrocket-sub.txt")).expect("读取 sub");
-        assert_eq!(sub, format!("{}\n", STANDARD.encode("vless://a\nss://b")));
+        assert_eq!(sub, format!("{}{nl}", STANDARD.encode("vless://a\nss://b")));
         let decoded = STANDARD.decode(sub.trim_end()).expect("base64 可解码");
         assert_eq!(decoded, "vless://a\nss://b".as_bytes());
     }
@@ -881,6 +884,7 @@ mod tests {
             .expect("nodes 条目")
             .read_to_string(&mut text)
             .expect("读取 nodes");
-        assert_eq!(text, "vless://example\n");
+        let nl = if cfg!(windows) { "\r\n" } else { "\n" };
+        assert_eq!(text, format!("vless://example{nl}"));
     }
 }

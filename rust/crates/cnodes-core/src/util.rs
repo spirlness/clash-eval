@@ -70,6 +70,20 @@ pub fn read_json(path: &Path, default: Value) -> Result<Value> {
 }
 
 /// 原子写入 JSON（先写 `.tmp` 再替换）。
+/// 以 Python 文本模式（`open(..., "w", encoding="utf-8")`）的换行语义写文件。
+///
+/// Python 的 `Path.write_text` / `open("w")` 在 Windows 上会把每个 `\n` 翻译成
+/// `os.linesep`（`\r\n`）。手机端产物要与 Python 逐字节一致，必须复现这一行为；
+/// 在非 Windows 平台等价于直接写 `\n`（Python 同样如此）。
+pub fn write_text(path: &Path, text: &str) -> std::io::Result<()> {
+    let translated = if cfg!(windows) {
+        text.replace('\n', "\r\n")
+    } else {
+        text.to_string()
+    };
+    std::fs::write(path, translated)
+}
+
 pub fn write_json(path: &Path, obj: &Value) -> Result<PathBuf> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

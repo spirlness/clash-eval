@@ -1,12 +1,15 @@
 //! `build-phone` 与 Python `cnodes/build_phone.py` 的对等测试。
 //!
-//! 硬性验收：6 条 URI 与 Python 生成的 `expected.json` 逐字节一致；
-//! 二维码 PNG 可被 `image` 解码。完整 `build` 流程依赖 `select::pick_phone`
-//!（由 F4 集成），这里只验证不依赖选点的错误路径。
+//! 硬性验收：6 条 URI 与 Python 生成的 `expected.json` 逐字节一致；完整 `build`
+//! 流程落盘的 `shadowrocket-nodes.txt` / `shadowrocket-sub.txt` 与 Python 的文件
+//! 字节一致（Windows 上 Python `write_text` 会把换行翻译成 CRLF）；二维码 PNG
+//! 可被 `image` 解码。
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use cnodes_core::build_phone::{
     build, hy2_uri, lan_ip, q, qr_png, ss_uri, sub_url, trojan_uri, vless_uri, vmess_uri,
 };
@@ -180,4 +183,78 @@ fn missing_verified_does_not_touch_output() {
         0,
         "报错时不应写入旧产物目录"
     );
+}
+
+/// 完整 `build` 流程的落盘 parity：URI 顺序、节点/订阅文件的换行字节（Windows
+/// 上 Python 写 CRLF）、二维码可解码、`index.html` 引用订阅地址。
+#[test]
+fn build_writes_python_compatible_artifacts() {
+    let run_dir = tempfile::tempdir().expect("临时目录");
+    let out_dir = tempfile::tempdir().expect("临时目录");
+    std::fs::copy(
+        fixture_path("verified.json"),
+        run_dir.path().join("verified.json"),
+    )
+    .expect("复制 verified.json");
+
+    let cfg = Config {
+        data: config::defaults(),
+        source: None,
+        root: PathBuf::from("."),
+    };
+    let run = Run {
+        path: run_dir.path().to_path_buf(),
+    };
+    let args = BuildPhoneArgs {
+        run: None,
+        out: Some(out_dir.path().to_string_lossy().to_string()),
+    };
+    let items = build(&cfg, &run, &args).expect("构建手机产物");
+    assert_eq!(items.len(), 6, "fixture 应选出 6 条节点");
+
+    let expected = expected_json();
+    let wants: Vec<&str> = expected["items"]
+        .as_array()
+        .expect("items 应为数组")
+        .iter()
+        .map(|item| item["uri"].as_str().expect("item.uri"))
+        .collect();
+    let got: Vec<&str> = items.iter().map(|item| item.uri.as_str()).collect();
+    assert_eq!(got, wants, "选点顺序与 URI 必须与 Python 一致");
+
+    // Python `write_text` 在 Windows 上把 `\n` 翻译成 CRLF；订阅 base64 编码的是
+    // 未翻译的 LF 字符串，只有文件末尾的换行随平台翻译。
+    let nl = if cfg!(windows) { "\r\n" } else { "\n" };
+    let nodes = std::fs::read_to_string(out_dir.path().join("shadowrocket-nodes.txt"))
+        .expect("读取 nodes.txt");
+    assert_eq!(nodes, format!("{}{nl}", wants.join(nl)));
+    let sub =
+        std::fs::read_to_string(out_dir.path().join("shadowrocket-sub.txt")).expect("读取 sub.txt");
+    assert_eq!(
+        sub,
+        format!("{}{nl}", STANDARD.encode(wants.join("\n"))),
+        "订阅文件必须与 Python 字节一致"
+    );
+
+    assert!(
+        out_dir.path().join("00-subscription.png").exists(),
+        "应生成订阅二维码"
+    );
+    let mut png_count = 0;
+    for entry in std::fs::read_dir(out_dir.path())
+        .expect("读取输出目录")
+        .flatten()
+    {
+        if entry.file_name().to_string_lossy().ends_with(".png") {
+            let bytes = std::fs::read(entry.path()).expect("读取 PNG");
+            image::load_from_memory(&bytes).expect("PNG 必须可解码");
+            png_count += 1;
+        }
+    }
+    assert_eq!(png_count, 7, "1 张订阅码 + 6 张节点码");
+
+    let html = std::fs::read_to_string(out_dir.path().join("index.html")).expect("读取 index.html");
+    assert!(html.contains("shadowrocket-sub.txt"));
+    assert!(html.contains("6 条直连节点"));
+    assert!(out_dir.path().join("shadowrocket-qr.zip").exists());
 }
