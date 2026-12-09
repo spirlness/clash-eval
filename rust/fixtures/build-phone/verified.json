@@ -1,0 +1,155 @@
+[
+  {
+    "name": "hk-reality-vless",
+    "type": "vless",
+    "server": "hk1.example.com",
+    "port": 443,
+    "uuid": "11111111-1111-4111-8111-111111111111",
+    "network": "tcp",
+    "tls": true,
+    "servername": "www.example.com",
+    "client-fingerprint": "chrome",
+    "flow": "xtls-rprx-vision",
+    "reality-opts": {
+      "public-key": "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0",
+      "short-id": "0123456789abcdef"
+    },
+    "_https_ok": true,
+    "_best": 300,
+    "_exit": "HK",
+    "_test_id": "hk1"
+  },
+  {
+    "name": "hk-ws-vmess",
+    "type": "vmess",
+    "server": "hk2.example.com",
+    "port": 8443,
+    "uuid": "22222222-2222-4222-8222-222222222222",
+    "alterId": 0,
+    "cipher": "auto",
+    "network": "ws",
+    "tls": true,
+    "servername": "cdn.example.com",
+    "ws-opts": {
+      "path": "/ray",
+      "headers": {
+        "Host": "cdn.example.com"
+      }
+    },
+    "_https_ok": true,
+    "_best": 500,
+    "_exit": "HK",
+    "_test_id": "hk2"
+  },
+  {
+    "name": "us-grpc-trojan",
+    "type": "trojan",
+    "server": "us1.example.com",
+    "port": 443,
+    "password": "p@ss word/汉字?",
+    "sni": "trojan.example.com",
+    "network": "grpc",
+    "grpc-opts": {
+      "grpc-service-name": "GunService"
+    },
+    "_https_ok": true,
+    "_best": 400,
+    "_exit": "US",
+    "_test_id": "us1"
+  },
+  {
+    "name": "jp-ss",
+    "type": "ss",
+    "server": "jp1.example.com",
+    "port": 8388,
+    "cipher": "aes-128-gcm",
+    "password": "ss:pass+word/=",
+    "_https_ok": true,
+    "_best": 600,
+    "_exit": "JP",
+    "_test_id": "jp1"
+  },
+  {
+    "name": "sg-hysteria2",
+    "type": "hysteria2",
+    "server": "sg1.example.com",
+    "port": 443,
+    "password": "hy2 pass!",
+    "sni": "hy2.example.com",
+    "obfs": "salamander",
+    "obfs-password": "obfs pass",
+    "_https_ok": true,
+    "_best": 700,
+    "_exit": "SG",
+    "_test_id": "sg1"
+  },
+  {
+    "name": "nl-ws-vless",
+    "type": "vless",
+    "server": "nl1.example.com",
+    "port": 2053,
+    "uuid": "33333333-3333-4333-8333-333333333333",
+    "network": "ws",
+    "tls": true,
+    "ws-opts": {
+      "path": null,
+      "headers": {}
+    },
+    "_https_ok": true,
+    "_best": 800,
+    "_exit": "NL",
+    "_test_id": "nl1"
+  },
+  {
+    "name": "us-fast-unverified",
+    "type": "vless",
+    "server": "us2.example.com",
+    "port": 443,
+    "uuid": "44444444-4444-4444-8444-444444444444",
+    "network": "tcp",
+    "tls": true,
+    "servername": "www.example.com",
+    "_https_ok": false,
+    "_best": 100,
+    "_exit": "US",
+    "_test_id": "us-unverified"
+  },
+  {
+    "name": "hk-tuic",
+    "type": "tuic",
+    "server": "hk3.example.com",
+    "port": 443,
+    "uuid": "55555555-5555-4555-8555-555555555555",
+    "password": "tuic-pass",
+    "_https_ok": true,
+    "_best": 50,
+    "_exit": "HK",
+    "_test_id": "hk-tuic"
+  },
+  {
+    "name": "us-zero-best",
+    "type": "vless",
+    "server": "us3.example.com",
+    "port": 443,
+    "uuid": "66666666-6666-4666-8666-666666666666",
+    "network": "tcp",
+    "tls": true,
+    "_https_ok": true,
+    "_best": 0,
+    "_exit": "US",
+    "_test_id": "us-zero"
+  },
+  {
+    "name": "de-extra-slower",
+    "type": "vless",
+    "server": "de1.example.com",
+    "port": 443,
+    "uuid": "77777777-7777-4777-8777-777777777777",
+    "network": "tcp",
+    "tls": true,
+    "_https_ok": true,
+    "_best": 900,
+    "_exit": "DE",
+    "_test_id": "de-extra"
+  }
+]
