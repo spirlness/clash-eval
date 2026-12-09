@@ -11,9 +11,10 @@
 
 use std::fs::File;
 use std::io::Read;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -83,6 +84,31 @@ fn no_window(cmd: &mut Command) {
 
 #[cfg(not(windows))]
 fn no_window(_cmd: &mut Command) {}
+
+fn loopback(port: i64) -> Result<SocketAddr> {
+    let port = u16::try_from(port).with_context(|| format!("临时内核端口非法：{port}"))?;
+    Ok(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)))
+}
+
+/// 连接失败只能说明端口现在不可连接；成功绑定仍可能与其他监听器竞争。
+/// 启动前后都必须结合子进程状态确认，绝不清理不属于本实例的进程。
+fn ensure_ports_available(port: i64, mixed_port: i64) -> Result<()> {
+    let mut reservations = Vec::with_capacity(2);
+    for (label, port) in [("控制器", port), ("mixed", mixed_port)] {
+        if port == 0 {
+            bail!("临时内核{label}端口不能为 0");
+        }
+        let address = loopback(port)?;
+        if TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
+            bail!("临时内核{label}端口 {port} 已被占用，请关闭对应程序后重试");
+        }
+        reservations.push(TcpListener::bind(address).with_context(|| {
+            format!("临时内核{label}端口 {port} 不可用，请检查占用或修改 temp_core 配置")
+        })?);
+    }
+    drop(reservations);
+    Ok(())
+}
 
 /// 运行 `mihomo -t`，返回（是否通过，stdout+stderr 合并后的输出）。
 ///
@@ -363,7 +389,7 @@ pub struct TempCore {
     port: i64,
     secret: String,
     client: reqwest::blocking::Client,
-    proc: Option<Child>,
+    proc: Option<Arc<Mutex<Child>>>,
     log_handle: Option<File>,
 }
 
@@ -452,6 +478,7 @@ impl TempCore {
 
     /// 启动内核并轮询 `/version`。
     pub fn start(&mut self) -> Result<()> {
+        ensure_ports_available(self.port, self.cfg.get_i64("temp_core.mixed_port", 7893))?;
         dump_yaml(&self.path, &build_config(&self.cfg, &self.nodes))?;
         let handle = File::create(&self.log_path)
             .with_context(|| format!("无法写入内核日志 {}", self.log_path.display()))?;
@@ -476,12 +503,17 @@ impl TempCore {
             .spawn()
             .with_context(|| format!("无法启动临时内核 {exe}"))?;
         self.log_handle = Some(handle);
-        self.proc = Some(child);
+        self.proc = Some(Arc::new(Mutex::new(child)));
 
         for _ in 0..START_POLLS {
             std::thread::sleep(START_POLL_INTERVAL);
-            let exited = match self.proc.as_mut() {
-                Some(proc) => matches!(proc.try_wait(), Ok(Some(_))),
+            let exited = match self.proc.as_ref() {
+                Some(proc) => matches!(
+                    proc.lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .try_wait(),
+                    Ok(Some(_))
+                ),
                 None => true,
             };
             if exited {
@@ -503,6 +535,19 @@ impl TempCore {
         bail!("临时内核启动失败：\n{tail}")
     }
 
+    fn ensure_running(&self) -> Result<u32> {
+        let proc = self
+            .proc
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("临时内核尚未启动"))?;
+        let mut child = proc.lock().unwrap_or_else(|err| err.into_inner());
+        match child.try_wait() {
+            Ok(None) => Ok(child.id()),
+            Ok(Some(status)) => bail!("临时内核已退出（{status}）"),
+            Err(err) => Err(err).context("无法确认临时内核进程状态"),
+        }
+    }
+
     /// 直连调用临时内核控制器 API（绕过系统代理）。
     pub fn api(
         &self,
@@ -511,6 +556,7 @@ impl TempCore {
         body: Option<&Value>,
         timeout: Option<Duration>,
     ) -> Result<String> {
+        let pid = self.ensure_running()?;
         let url = format!("http://127.0.0.1:{}{}", self.port, path);
         let method = reqwest::Method::from_bytes(method.as_bytes())
             .with_context(|| format!("非法 HTTP 方法：{method}"))?;
@@ -531,6 +577,10 @@ impl TempCore {
         let response = request
             .send()
             .with_context(|| format!("请求临时内核失败：{url}"))?;
+        let after = self.ensure_running()?;
+        if after != pid {
+            bail!("临时内核实例已变化，拒绝继续请求：{url}");
+        }
         let response = response
             .error_for_status()
             .with_context(|| format!("临时内核返回错误：{url}"))?;
@@ -564,11 +614,19 @@ impl TempCore {
 
     /// 停止内核并关闭日志句柄。
     pub fn close(&mut self) {
-        if let Some(mut child) = self.proc.take() {
+        if let Some(proc) = self.proc.take() {
+            let mut child = proc.lock().unwrap_or_else(|err| err.into_inner());
             let _ = child.kill();
             let _ = wait_briefly(&mut child, CLOSE_WAIT);
         }
         self.log_handle = None;
+    }
+
+    /// 返回本次子进程 PID，供调用方记录和诊断；不用于查找或终止其他进程。
+    pub fn pid(&self) -> Option<u32> {
+        self.proc
+            .as_ref()
+            .map(|proc| proc.lock().unwrap_or_else(|err| err.into_inner()).id())
     }
 
     /// 剔除后实际可用的节点。

@@ -38,6 +38,7 @@ rust/
 │   │       ├── verify.rs       # 真实流量验证
 │   │       ├── select.rs       # 选点策略
 │   │       ├── build_pc.rs     # 电脑订阅构建与下发
+│   │       ├── transaction.rs  # 下发备份、原子替换与崩溃恢复
 │   │       ├── build_phone.rs  # 手机 URI/二维码/订阅页
 │   │       ├── server.rs       # 静态 HTTP 服务
 │   │       └── status.rs       # 一屏状态

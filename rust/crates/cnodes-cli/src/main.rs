@@ -291,6 +291,7 @@ fn cmd_serve(cfg: &Config, args: ServeArgs) -> Result<()> {
 }
 
 fn cmd_maintain(cfg: &Config, args: MaintainArgs) -> Result<()> {
+    build_pc::recover_pending(cfg)?;
     let run = state::new_run(cfg, args.run.as_deref())?;
     util::set_log(Some(&run.log_path("maintain")));
     util::log(format!("=== 维护运行 {} ===", run.name()));

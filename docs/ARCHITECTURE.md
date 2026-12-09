@@ -84,7 +84,7 @@ tcp-cache.json                  端点 → TCP 延迟缓存
 scan.json / verified.json       扫描 / 验证结果
 pc-preview.yaml                 电脑订阅预览
 work/check-pc.yaml              build-pc 的 -t 临时配置
-backup/                         paths.backup 为空时 --apply 的备份
+backup/                         paths.backup 为空时 --apply 的备份与事务清单
 logs/                           各命令日志（scan/verify 共用 temp-core.log，后写覆盖）
 ```
 
@@ -106,10 +106,15 @@ control_probe(network.control_target)   # 耗时 < network.control_min_ms → �
 控制探测按**耗时阈值**判定（默认低于 1500ms 视为仍被拦截），不是可达性检查；
 探测自身超时为 2.5s，超时同样满足阈值。它只能区分"快速接管 / 未接管"。
 
-`scan` 的 Ctrl-C 只保证恢复 TUN，不关闭临时内核（中断后检查 9099/7893）；`verify`
-把内核放进 InterruptState，中断时会关闭。
+`scan` 与 `verify` 的 Ctrl-C 回调都会先恢复 TUN，再关闭临时内核；中断后
+9099/7893 不应残留监听。
 
 ### 临时内核
+
+启动前同时检查 `temp_core.port` / `temp_core.mixed_port`：端口已监听或无法绑定
+时直接报错，不启动子进程。启动后每次控制器 API 请求前后都核对本次子进程仍在运行，
+避免误用残留实例或端口被其他程序抢占。临时内核进程只按本次 `Child` 句柄终止，
+不按端口或进程名扫描、清理其他进程。
 
 独立端口（`temp_core.port` / `temp_core.mixed_port`，默认 9099/7893）与工作目录
 `coretest/`（需 `Country.mmdb`），避开线上 9097/7897。`-t` 报 `proxy N:` 时按
@@ -144,7 +149,13 @@ control_probe(network.control_target)   # 耗时 < network.control_min_ms → �
    `find-process-mode: off` 与 `clash.tun`；`clash.test_url` 同时用于分组健康检查
    和复核的延迟测试。备份到 `paths.backup`（空则 `<run>/backup/`）。
 
-写失败或热加载失败：从备份恢复三个文件，并尝试重新 PUT 旧 runtime。
+写失败或热加载失败：从事务备份恢复三个文件，并重新加载旧 runtime。三份新文件先在
+同目录临时文件中完整生成，再逐个原子替换；备份目录中的 `apply-journal.json` 记录
+每个目标的绝对路径、独立备份名和原本是否存在。正常成功后清单标记 `committed`。
+进程被强杀或断电时清单停在 `pending`，下一次 `build-pc`（含 dry-run）或 `maintain`
+开始时先恢复三份文件并重新加载旧 runtime；只有控制器重载成功后才把清单标记
+`restored`，失败则保留清单供下次重试。`paths.backup` 为空时还会扫描
+`data/runs/*/backup/`，因此旧 run 的残留事务也会被发现。
 
 `skip-cert-verify`：解析阶段拒绝带该选项的新节点；已有节点放行，由真实流量验证兜底。
 
@@ -169,7 +180,9 @@ control_probe(network.control_target)   # 耗时 < network.control_min_ms → �
 | 节点字段非法 | `parse` 阶段拒绝；`-t` 阶段再兜底剔除 |
 | TUN 关不掉 / 仍拦截 | 立即中止并恢复原状态 |
 | 临时内核起不来 | 关闭进程、恢复 TUN、保留日志 |
+| 订阅为空或分组全部失效 | 取消写入，不触碰线上文件 |
 | 订阅写入后热加载失败 | 回滚三个文件并重新加载旧配置 |
+| `--apply` 进程被强杀/断电 | 留下 pending 事务；下次 build-pc/maintain 自动恢复文件与旧 runtime |
 | 复核发现死节点 | 从订阅与所有分组剔除后二次下发 |
 | 手机端无合格节点 | 报错退出，不覆盖旧产物 |
 

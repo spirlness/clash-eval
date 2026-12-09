@@ -2,8 +2,8 @@
 //!
 //! 与 Python `cnodes/scan.py` 对等。TUN 生命周期固定为「读原状态 → 关 →
 //! 控制探测 → finally 恢复」：RAII guard 覆盖错误/panic，ctrlc 处理器在
-//! Ctrl-C 时按原状态恢复一次并 `exit(130)`；两者共享「是否已恢复」标记，
-//! 避免重复恢复。
+//! Ctrl-C 时按原状态恢复一次并关闭临时内核，随后 `exit(130)`；guard 与
+//! ctrlc 共享「是否已恢复」标记，避免重复恢复。
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -293,30 +293,46 @@ impl Drop for TunGuard {
     }
 }
 
-fn install_ctrlc(cfg: &Config, state: &Arc<Mutex<RestoreState>>) -> bool {
+fn install_ctrlc(
+    cfg: &Config,
+    state: &Arc<Mutex<RestoreState>>,
+    core: &Arc<Mutex<Option<TempCore>>>,
+) -> bool {
     let cfg = cfg.clone();
     let state = Arc::clone(state);
-    interrupt::set_handler(move || restore_once(&cfg, &state))
+    let core = Arc::clone(core);
+    interrupt::set_handler(move || {
+        restore_once(&cfg, &state);
+        close_shared_core(&core);
+    })
 }
 
-/// 临时内核只在本作用域内存在；退出时停止内核并等待，与 Python 的 finally 一致。
-#[derive(Default)]
+/// 临时内核与 Ctrl-C 回调共享；中断时先恢复 TUN，再关闭内核。
 struct CoreGuard {
-    core: Option<TempCore>,
+    core: Arc<Mutex<Option<TempCore>>>,
 }
 
 impl CoreGuard {
-    fn get(&self) -> Result<&TempCore> {
-        self.core.as_ref().ok_or_else(|| anyhow!("临时内核未就绪"))
+    fn get(&self) -> Result<std::sync::MutexGuard<'_, Option<TempCore>>> {
+        let guard = self.core.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.is_none() {
+            bail!("临时内核未就绪或已被中断关闭");
+        }
+        Ok(guard)
     }
 }
 
 impl Drop for CoreGuard {
     fn drop(&mut self) {
-        if let Some(mut core) = self.core.take() {
-            core.close();
-            std::thread::sleep(Duration::from_millis(400));
-        }
+        close_shared_core(&self.core);
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
+fn close_shared_core(shared: &Arc<Mutex<Option<TempCore>>>) {
+    let core = shared.lock().unwrap_or_else(|err| err.into_inner()).take();
+    if let Some(mut core) = core {
+        core.close();
     }
 }
 
@@ -530,7 +546,8 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
         prev: Some(prev_tun),
         restored: false,
     }));
-    let installed = install_ctrlc(cfg, &restore_state);
+    let shared_core = Arc::new(Mutex::new(None));
+    let installed = install_ctrlc(cfg, &restore_state, &shared_core);
     if !installed {
         log("!! 未能注册 Ctrl-C 兜底处理器，仅依赖 RAII 恢复 TUN");
     }
@@ -540,7 +557,7 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
         state: Arc::clone(&restore_state),
     };
     // 声明顺序保证先停内核、再恢复 TUN（与 Python finally 一致）。
-    let mut core_guard = CoreGuard::default();
+    let core_guard = CoreGuard { core: shared_core };
 
     net::set_tun(cfg, false)?;
     std::thread::sleep(Duration::from_millis(1500));
@@ -650,9 +667,19 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
             shown.join(", ")
         ));
     }
-    let core_nodes: Vec<Node> = core.nodes().to_vec();
-    core_guard.core = Some(core);
-    let core = core_guard.get()?;
+    *core_guard
+        .core
+        .lock()
+        .unwrap_or_else(|err| err.into_inner()) = Some(core);
+    if let Some(pid) = core_guard.get()?.as_ref().and_then(TempCore::pid) {
+        log(format!("临时内核 PID {pid}"));
+    }
+    let core_nodes = core_guard
+        .get()?
+        .as_ref()
+        .expect("已检查内核")
+        .nodes()
+        .to_vec();
 
     let delay_timeout = cfg.get_i64("scan.delay_timeout", 6000).max(0) as u64;
     let started = Instant::now();
@@ -660,19 +687,23 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(handshake_workers)
         .build()?;
-    let first: Vec<DelaySample> = pool.install(|| {
-        core_nodes
-            .par_iter()
-            .map(|node| {
-                let (rounds, best) = core.delay(&node_name(node), 1, delay_timeout);
-                DelaySample {
-                    node: node.clone(),
-                    rounds,
-                    best,
-                }
-            })
-            .collect()
-    });
+    let first: Vec<DelaySample> = {
+        let core = core_guard.get()?;
+        let core = core.as_ref().expect("已检查内核");
+        pool.install(|| {
+            core_nodes
+                .par_iter()
+                .map(|node| {
+                    let (rounds, best) = core.delay(&node_name(node), 1, delay_timeout);
+                    DelaySample {
+                        node: node.clone(),
+                        rounds,
+                        best,
+                    }
+                })
+                .collect()
+        })
+    };
     let surv: Vec<(Node, i64)> = first
         .iter()
         .filter(|sample| sample.best > 0)
@@ -696,22 +727,26 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(refine_workers)
         .build()?;
-    let mut res: Vec<DelaySample> = pool.install(|| {
-        surv.par_iter()
-            .map(|(node, first_round)| {
-                let (mut later, _) = core.delay(&node_name(node), rounds, delay_timeout);
-                let mut all = Vec::with_capacity(later.len() + 1);
-                all.push(*first_round);
-                all.append(&mut later);
-                let best = all.iter().copied().filter(|ms| *ms > 0).min().unwrap_or(-1);
-                DelaySample {
-                    node: node.clone(),
-                    rounds: all,
-                    best,
-                }
-            })
-            .collect()
-    });
+    let mut res: Vec<DelaySample> = {
+        let core = core_guard.get()?;
+        let core = core.as_ref().expect("已检查内核");
+        pool.install(|| {
+            surv.par_iter()
+                .map(|(node, first_round)| {
+                    let (mut later, _) = core.delay(&node_name(node), rounds, delay_timeout);
+                    let mut all = Vec::with_capacity(later.len() + 1);
+                    all.push(*first_round);
+                    all.append(&mut later);
+                    let best = all.iter().copied().filter(|ms| *ms > 0).min().unwrap_or(-1);
+                    DelaySample {
+                        node: node.clone(),
+                        rounds: all,
+                        best,
+                    }
+                })
+                .collect()
+        })
+    };
     // 稳定排序：可用节点按最优延迟升序，失败（<=0）排最后。
     res.sort_by_key(|sample| (sample.best <= 0, sample.best));
 
@@ -783,7 +818,10 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
         let server = server_string(node);
         let port = util::ni64_or(node, "port", 0);
         let best = util::ni64_or(node, "_best", 0);
-        let switched = core
+        let switched = core_guard
+            .get()?
+            .as_ref()
+            .expect("已检查内核")
             .api(
                 "/proxies/GLOBAL",
                 "PUT",

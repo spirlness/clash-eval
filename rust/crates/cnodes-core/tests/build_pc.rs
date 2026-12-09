@@ -11,6 +11,7 @@ use std::path::Path;
 
 use cnodes_core::build_pc;
 use cnodes_core::config;
+use cnodes_core::transaction::Transaction;
 use cnodes_core::types::{BuildPcArgs, Config, Run};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -109,6 +110,37 @@ fn build_requires_subscription_config() {
     assert!(
         err.to_string().contains("clash.subscription"),
         "错误应提到 clash.subscription：{err}"
+    );
+}
+
+#[test]
+fn build_recovers_pending_transaction_even_on_dry_run() {
+    let tmp = TempDir::new().unwrap();
+    let run = temp_run(&tmp);
+    let cfg = test_config(tmp.path());
+    let target = tmp.path().join("online-subscription.yaml");
+    fs::write(&target, b"old").unwrap();
+
+    let transaction = Transaction::begin(
+        &tmp.path()
+            .join("data")
+            .join("runs")
+            .join("pending")
+            .join("backup"),
+        std::slice::from_ref(&target),
+    )
+    .expect("创建未完成事务");
+    transaction.replace(&target, b"new").unwrap();
+    // 模拟下发途中进程被强杀：只剩磁盘上的 pending 清单。
+    std::mem::forget(transaction);
+
+    let err = build_pc::build(&cfg, &run, &BuildPcArgs::default())
+        .expect_err("缺少 verified.json 仍应报错");
+    assert!(err.to_string().contains("verified.json"), "{err}");
+    assert_eq!(
+        fs::read(&target).unwrap(),
+        b"old",
+        "dry-run 前也必须先恢复残留事务"
     );
 }
 

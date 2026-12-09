@@ -25,6 +25,7 @@ pub mod server;
 pub mod sources;
 pub mod state;
 pub mod status;
+pub mod transaction;
 pub mod types;
 pub mod util;
 pub mod verify;

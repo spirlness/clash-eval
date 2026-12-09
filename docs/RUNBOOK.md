@@ -60,20 +60,29 @@ GLOBAL 指向自动优选组。
 
 **备份位置**：`paths.backup` 配置的目录；未配置（默认空）时为
 `data/runs/<run>/backup/clash-verge-maint-<时间戳>/`。以 `--apply` 日志的
-「已备份到 …」为准，其中包含订阅、profile、runtime 三个文件。
+「已备份到 …」为准。目录内以 `0-backup`、`1-backup`、`2-backup` 保存订阅、
+profile、runtime 的独立备份，`apply-journal.json` 记录每个备份对应的绝对目标；
+同名文件不会再互相覆盖。
 
 回滚（任选其一）：
 
-1. 在 Clash Verge 里重新导入 / 切换配置（最直观）。
-2. 用备份覆盖三个文件后重启 Clash Verge。三个目标路径见 `config/settings.yaml` 的
-   `clash.subscription` / `clash.profile` / `clash.runtime`：
+1. **自动恢复**：直接重跑 `.\cnodes.cmd build-pc`（dry-run 也会触发恢复）或
+   `.\cnodes.cmd maintain`。若上次在下发途中被强杀/断电，会先恢复三份文件并重新
+   加载旧 runtime；控制器不可达时恢复不会标记完成，下次继续重试。
+2. 在 Clash Verge 里重新导入 / 切换配置（最直观）。
+3. 按事务清单手工覆盖。目标路径见 `config/settings.yaml` 的 `clash.subscription` /
+   `clash.profile` / `clash.runtime`：
 
 ```powershell
 $bk = "<备份目录>"
-copy "$bk\<订阅文件名>"    "<clash.subscription>"
-copy "$bk\<profile 文件名>" "<clash.profile>"
-copy "$bk\<runtime 文件名>" "<clash.runtime>"
+$j = Get-Content (Join-Path $bk "apply-journal.json") -Raw | ConvertFrom-Json
+foreach ($f in $j.files) {
+  if ($f.existed) { Copy-Item $f.backup $f.target -Force }
+  else { Remove-Item $f.target -ErrorAction SilentlyContinue }
+}
 ```
+
+手工恢复后重启 Clash Verge，确保控制器不再持有新 runtime。
 
 ## 订阅 HTTP 服务
 
@@ -98,8 +107,20 @@ netstat -ano | findstr 59192    # 端口以 phone.port 为准
 
 `status` 查看 `tun`。`tun=False` 但需要 TUN 时，在 Clash Verge 界面打开即可。
 流水线的 RAII guard 与 Ctrl-C 兜底会按原状态恢复；只有进程被强杀（任务管理器、
-断电）才可能留下中间状态。`scan` 被中断时临时内核不会自动关闭，之后检查
-9099 / 7893 是否被占用。
+断电）才可能留下中间状态。`scan` / `verify` 被中断时会同时关闭临时内核，之后可
+用 `status` 或 `netstat -ano | findstr 9099` 复核端口。
+
+### 临时内核端口被占用
+
+启动日志出现「临时内核控制器端口 / mixed 端口已被占用」时，本次不会启动内核，也
+不会清理任何外部进程。先确认占用者：
+
+```powershell
+netstat -ano | findstr "9099 7893"
+```
+
+关闭自己遗留的实例，或修改 `settings.yaml` 的 `temp_core.port` / `mixed_port`。
+端口预检在启动前完成，避免误用残留内核。
 
 ### 控制器 401 / 不可达
 

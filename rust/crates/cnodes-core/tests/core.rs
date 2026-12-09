@@ -97,6 +97,76 @@ fn wait_port_closed(port: u16, timeout: Duration) -> bool {
 }
 
 #[test]
+fn temp_core_rejects_occupied_ports_without_starting_mihomo() {
+    for occupied_controller in [true, false] {
+        let tmp = tempfile::tempdir().expect("临时目录");
+        let controller = TcpListener::bind("127.0.0.1:0").expect("占用控制器端口");
+        let mixed = TcpListener::bind("127.0.0.1:0").expect("占用 mixed 端口");
+        let (port, mixed_port) = if occupied_controller {
+            (
+                controller.local_addr().unwrap().port(),
+                mixed.local_addr().unwrap().port(),
+            )
+        } else {
+            let unused = free_ports(1)[0];
+            (unused, mixed.local_addr().unwrap().port())
+        };
+        let mut cfg = test_config(tmp.path(), port, mixed_port);
+        // 故意使用不存在的内核：占用预检必须在 spawn 前失败，不依赖本机安装。
+        cfg.data["clash"]["exe"] = json!(tmp.path().join("missing-mihomo.exe"));
+        let err = TempCore::new(
+            &cfg,
+            vec![socks_node("ok", 1080)],
+            "occupied",
+            tmp.path(),
+            &tmp.path().join("core.log"),
+            false,
+        )
+        .and_then(|mut core| core.start())
+        .expect_err("任一端口被占用都必须拒绝启动");
+        assert!(err.to_string().contains("端口"), "错误应定位端口：{err}");
+        assert!(err.to_string().contains("占用") || err.to_string().contains("不可用"));
+    }
+}
+
+#[test]
+fn temp_core_rejects_zero_port_before_spawn() {
+    let tmp = tempfile::tempdir().expect("临时目录");
+    let mut cfg = test_config(tmp.path(), 0, 9302);
+    cfg.data["clash"]["exe"] = json!(tmp.path().join("missing-mihomo.exe"));
+    let err = TempCore::new(
+        &cfg,
+        vec![socks_node("ok", 1080)],
+        "zero",
+        tmp.path(),
+        &tmp.path().join("core.log"),
+        false,
+    )
+    .and_then(|mut core| core.start())
+    .expect_err("端口 0 必须在启动前被拒绝");
+    assert!(err.to_string().contains("不能为 0"), "{err}");
+}
+
+#[test]
+fn temp_core_api_rejects_closed_or_unstarted_instance() {
+    let tmp = tempfile::tempdir().expect("临时目录");
+    let ports = free_ports(2);
+    let cfg = test_config(tmp.path(), ports[0], ports[1]);
+    let mut core = TempCore::new(
+        &cfg,
+        vec![socks_node("ok", 1080)],
+        "identity",
+        tmp.path(),
+        &tmp.path().join("core.log"),
+        false,
+    )
+    .expect("创建未启动实例");
+    assert!(core.api("/version", "GET", None, None).is_err());
+    core.close();
+    assert!(core.api("/version", "GET", None, None).is_err());
+}
+
+#[test]
 fn temp_core_is_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<TempCore>();
@@ -216,6 +286,7 @@ fn temp_core_prepares_starts_serves_api_and_closes() {
     assert_eq!(core.nodes().len(), 1);
     assert_eq!(core.nodes()[0]["name"], json!("ok"));
 
+    assert!(core.pid().is_some(), "启动后应保留本次子进程 PID");
     let version = core
         .api("/version", "GET", None, Some(Duration::from_secs(5)))
         .expect("启动后 /version 应可达");

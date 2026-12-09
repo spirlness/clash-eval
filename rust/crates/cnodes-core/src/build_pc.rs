@@ -16,16 +16,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Map, Value};
 
 use crate::core;
 use crate::net;
 use crate::select;
+use crate::state;
+use crate::transaction::{self, Transaction};
 use crate::types::{BuildPcArgs, Config, Node, PcInfo, Run};
 use crate::util::{
-    dump_yaml, load_yaml, log, read_json, stamp, truthy, value_i64, value_string, yaml_text,
+    dump_yaml, load_yaml, log, read_json, truthy, value_i64, value_string, yaml_text,
 };
 
 /// `urllib.parse.quote(name, safe="")` 的等价字符集：只保留 RFC 3986 unreserved
@@ -46,11 +48,63 @@ const FIX_ROUNDS: usize = 60;
 const PRUNE_ROUNDS: usize = 2;
 const PRUNE_TIMEOUT_MS: u64 = 7000;
 
+/// 开始下发或维护前恢复上次未完成事务，防止部分新配置继续留在线上。
+pub fn recover_pending(cfg: &Config) -> Result<()> {
+    let mut reload = |files: &[transaction::RecoveredFile]| {
+        reload_recovered_runtime(cfg, files, &mut |value| push_runtime(cfg, value))
+    };
+    let data = cfg.path("paths.data", Some("data"))?;
+    let root = state::runs_root(cfg);
+    let mut parents = vec![data.join("backups")];
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        parents.extend(
+            entries
+                .flatten()
+                .map(|entry| entry.path().join("backup"))
+                .filter(|path| path.is_dir()),
+        );
+    }
+    if !cfg.get_str("paths.backup", "").trim().is_empty() {
+        parents.push(cfg.path("paths.backup", None)?);
+    }
+    parents.sort();
+    parents.dedup();
+    for parent in parents {
+        transaction::recover_pending(&parent, &mut reload)?;
+    }
+    Ok(())
+}
+
+/// 文件恢复后把备份中的旧 runtime 重新热加载，避免控制器继续运行新配置。
+fn reload_recovered_runtime(
+    cfg: &Config,
+    files: &[transaction::RecoveredFile],
+    push: &mut PushHook<'_>,
+) -> Result<()> {
+    let configured = cfg.get_str("clash.runtime", "");
+    if configured.trim().is_empty() {
+        return Ok(());
+    }
+    let target = cfg.path("clash.runtime", None)?;
+    let Some(file) = files
+        .iter()
+        .find(|file| file.target == target && file.existed)
+    else {
+        return Ok(());
+    };
+    let old = load_yaml(&file.backup)
+        .with_context(|| format!("读取旧 runtime 备份失败：{}", file.backup.display()))?;
+    push(&old)?;
+    log("未完成下发已回滚，旧 runtime 已重新加载");
+    Ok(())
+}
+
 /// 构建电脑端订阅，返回选点统计。
 ///
 /// 非 `args.apply` 时只写 `pc-preview.yaml` 并记录 dry-run 日志；`apply` 为真时
-/// 继续调用 [`_apply`] 下发（测试绝不触发）。
+/// 继续调用 [`_apply`] 下发（测试绝不触发）。开始前会恢复上次未完成的下发事务。
 pub fn build(cfg: &Config, run: &Run, args: &BuildPcArgs) -> Result<PcInfo> {
+    recover_pending(cfg)?;
     let verified_raw = read_json(&run.file("verified.json"), Value::Null)?;
     let verified = verified_nodes(&verified_raw, run)?;
 
@@ -87,6 +141,9 @@ pub fn build(cfg: &Config, run: &Run, args: &BuildPcArgs) -> Result<PcInfo> {
         ));
     }
     _ensure_groups(&mut data);
+    if array_len(&data, "proxies") == 0 || array_len(&data, "proxy-groups") == 0 {
+        bail!("订阅为空或没有有效分组，取消写入（未改动线上订阅）");
+    }
 
     let preview = run.file("pc-preview.yaml");
     dump_yaml(&preview, &data)?;
@@ -273,15 +330,28 @@ struct OnlineFiles<'a> {
     runtime: &'a Path,
 }
 
-impl OnlineFiles<'_> {
-    fn all(&self) -> [&Path; 3] {
-        [self.subscription, self.profile, self.runtime]
-    }
-}
+impl OnlineFiles<'_> {}
+
+type PushHook<'a> = dyn FnMut(&Value) -> Result<()> + 'a;
 
 /// 备份并下发订阅；`prune` 时做全量延迟复核与二次下发。任何异常都从备份回滚
 /// 三个文件，并在可能时重 PUT 旧 runtime。
 fn _apply(cfg: &Config, data: &mut Value, run: &Run, prune: bool) -> Result<()> {
+    let mut push = |runtime: &Value| push_runtime(cfg, runtime);
+    let mut set = |data: &Value| set_global(cfg, data);
+    let mut read = || global_now(cfg);
+    _apply_with(cfg, data, run, prune, &mut push, &mut set, &mut read)
+}
+
+fn _apply_with(
+    cfg: &Config,
+    data: &mut Value,
+    run: &Run,
+    prune: bool,
+    push: &mut PushHook<'_>,
+    set: &mut dyn FnMut(&Value) -> Result<()>,
+    read_global: &mut dyn Fn() -> String,
+) -> Result<()> {
     let sub_path = required_cfg_path(cfg, "clash.subscription")?;
     let profile_path = required_cfg_path(cfg, "clash.profile")?;
     let runtime_path = required_cfg_path(cfg, "clash.runtime")?;
@@ -291,66 +361,48 @@ fn _apply(cfg: &Config, data: &mut Value, run: &Run, prune: bool) -> Result<()> 
         runtime: &runtime_path,
     };
 
-    let backup_parent = if cfg.get_bool("paths.backup", false) {
-        cfg.path("paths.backup", None)?
-    } else {
+    let backup_parent = if cfg.get_str("paths.backup", "").trim().is_empty() {
         run.file("backup")
-    };
-    let backup_dir = backup_parent.join(format!("clash-verge-maint-{}", stamp()));
-    std::fs::create_dir_all(&backup_dir)?;
-
-    let mut backups: Vec<(&Path, PathBuf)> = Vec::new();
-    for src in files.all() {
-        if src.exists() {
-            let bak = backup_path(&backup_dir, src);
-            std::fs::copy(src, &bak)?;
-            backups.push((src, bak));
-        }
-    }
-    log(format!("已备份到 {}", backup_dir.display()));
-
-    let old_runtime = if runtime_path.exists() {
-        Some(load_yaml(&runtime_path)?)
     } else {
-        None
+        cfg.path("paths.backup", None)?
     };
+    let targets = vec![sub_path.clone(), profile_path.clone(), runtime_path.clone()];
+    let mut transaction = Transaction::begin(&backup_parent, &targets)?;
+    log(format!("已备份到 {}", transaction.directory().display()));
 
-    if let Err(err) = apply_online(cfg, data, &files, prune) {
+    if let Err(err) = apply_online(cfg, data, &files, prune, &transaction, push) {
         log("下发失败，回滚到备份……");
-        let mut restore_errors: Vec<String> = Vec::new();
-        for (src, bak) in &backups {
-            if let Err(error) = std::fs::copy(bak, src) {
-                restore_errors.push(format!("{}: {error}", src.display()));
+        let restore = transaction.rollback();
+        let old_runtime = files.runtime;
+        if old_runtime.exists() {
+            if let Ok(old) = load_yaml(old_runtime) {
+                let _ = push(&old);
             }
         }
-        if let Some(old) = old_runtime.as_ref().filter(|value| truthy(value)) {
-            if let Ok(text) = yaml_text(old) {
-                let payload = json!({ "payload": text });
-                let _ = net::api(
-                    cfg,
-                    "/configs?force=true",
-                    "PUT",
-                    Some(&payload),
-                    Some(Duration::from_secs(40)),
-                );
-            }
+        if let Err(restore_error) = restore {
+            return Err(err.context(format!(
+                "回滚未完全成功，保留事务清单 {}：{restore_error}",
+                transaction
+                    .directory()
+                    .join(transaction::JOURNAL_NAME)
+                    .display()
+            )));
         }
-        if restore_errors.is_empty() {
-            return Err(err);
-        }
-        return Err(err.context(format!("回滚未完全成功：{}", restore_errors.join("；"))));
+        transaction.commit()?;
+        return Err(err);
     }
 
-    if let Err(error) = set_global(cfg, data) {
+    if let Err(error) = set(data) {
         log(format!("设置 GLOBAL 失败：{error}"));
     }
     std::thread::sleep(Duration::from_secs(1));
-    log(format!("GLOBAL = {}", global_now(cfg)));
+    log(format!("GLOBAL = {}", read_global()));
     log(format!(
         "线上节点 {}，分组 {}",
         array_len(data, "proxies"),
         groups_summary(data)
     ));
+    transaction.commit()?;
     Ok(())
 }
 
@@ -360,8 +412,10 @@ fn apply_online(
     data: &mut Value,
     files: &OnlineFiles<'_>,
     prune: bool,
+    transaction: &Transaction,
+    push: &mut PushHook<'_>,
 ) -> Result<()> {
-    write_and_push(cfg, data, files, true)?;
+    write_and_push(cfg, data, files, true, transaction, push)?;
     std::thread::sleep(Duration::from_secs(2));
 
     if !prune {
@@ -400,7 +454,7 @@ fn apply_online(
         bail!("复核后订阅为空，取消下发");
     }
 
-    write_and_push(cfg, data, files, false)?;
+    write_and_push(cfg, data, files, false, transaction, push)?;
     std::thread::sleep(Duration::from_secs(1));
     Ok(())
 }
@@ -412,10 +466,11 @@ fn write_and_push(
     data: &Value,
     files: &OnlineFiles<'_>,
     reset_flags: bool,
+    transaction: &Transaction,
+    push: &mut PushHook<'_>,
 ) -> Result<()> {
-    dump_yaml(files.subscription, data)?;
-    std::fs::copy(files.subscription, files.profile)?;
-
+    // 所有 YAML 在修改任何目标前完成序列化，避免半份新配置。
+    let subscription = yaml_text(data)?;
     let mut runtime = if reset_flags {
         load_runtime(files.runtime)?
     } else {
@@ -426,8 +481,11 @@ fn write_and_push(
     if reset_flags {
         set_runtime_flags(cfg, &mut runtime)?;
     }
-    dump_yaml(files.runtime, &runtime)?;
-    push_runtime(cfg, &runtime)
+    let runtime_text = yaml_text(&runtime)?;
+    transaction.replace(files.subscription, subscription.as_bytes())?;
+    transaction.replace(files.profile, subscription.as_bytes())?;
+    transaction.replace(files.runtime, runtime_text.as_bytes())?;
+    push(&runtime)
 }
 
 /// 读取 runtime 配置；文件不存在时视为空对象（与 Python 一致）。
@@ -533,15 +591,6 @@ fn global_now(cfg: &Config) -> String {
     }
 }
 
-/// 备份目录里与源文件同名的目标路径；没有文件名（如盘符根）时与 Python
-/// `src.name == ""` 一样落到备份目录本身，随后的复制会自然失败。
-fn backup_path(backup_dir: &Path, src: &Path) -> PathBuf {
-    match src.file_name() {
-        Some(name) => backup_dir.join(name),
-        None => backup_dir.to_path_buf(),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 小工具
 // ---------------------------------------------------------------------------
@@ -621,6 +670,7 @@ fn groups_summary(data: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config;
 
     fn group(name: &str, members: &[&str]) -> Value {
         json!({ "name": name, "type": "select", "proxies": members })
@@ -651,6 +701,96 @@ mod tests {
             .iter()
             .filter_map(node_name)
             .collect()
+    }
+
+    #[test]
+    fn recovery_reloads_old_runtime_through_push_hook() {
+        let tmp = tempfile::tempdir().expect("临时目录");
+        let runtime = tmp.path().join("runtime.yaml");
+        std::fs::write(&runtime, b"mode: rule\nrules:\n  - MATCH,DIRECT\n").unwrap();
+        let mut data = config::defaults();
+        data["clash"]["runtime"] = json!(runtime.to_string_lossy());
+        let cfg = Config {
+            data,
+            source: None,
+            root: tmp.path().to_path_buf(),
+        };
+        let files = vec![transaction::RecoveredFile {
+            target: runtime.clone(),
+            backup: runtime.clone(),
+            existed: true,
+        }];
+        let mut pushed = Vec::new();
+        reload_recovered_runtime(&cfg, &files, &mut |value| {
+            pushed.push(value.clone());
+            Ok(())
+        })
+        .expect("应重新加载旧 runtime");
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0]["mode"], json!("rule"));
+    }
+
+    #[test]
+    fn apply_push_failure_restores_all_three_files() {
+        let tmp = tempfile::tempdir().expect("临时目录");
+        let subscription = tmp.path().join("subscription.yaml");
+        let profile = tmp.path().join("profile.yaml");
+        let runtime = tmp.path().join("runtime.yaml");
+        std::fs::write(&subscription, b"subscription-old").unwrap();
+        std::fs::write(&profile, b"profile-old").unwrap();
+        std::fs::write(&runtime, b"mode: rule\nrules:\n  - MATCH,DIRECT\n").unwrap();
+
+        let mut data = config::defaults();
+        data["clash"]["subscription"] = json!(subscription.to_string_lossy());
+        data["clash"]["profile"] = json!(profile.to_string_lossy());
+        data["clash"]["runtime"] = json!(runtime.to_string_lossy());
+        let cfg = Config {
+            data,
+            source: None,
+            root: tmp.path().to_path_buf(),
+        };
+        let run = Run {
+            path: tmp.path().join("run"),
+        };
+        std::fs::create_dir_all(&run.path).unwrap();
+        let mut subscription_data = json!({
+            "proxies": [node("P1", None)],
+            "proxy-groups": [group("Main", &["P1"])],
+            "rules": ["MATCH,DIRECT"],
+        });
+
+        let pushes = std::cell::Cell::new(0);
+        let mut push = |runtime: &Value| {
+            let call = pushes.get();
+            pushes.set(call + 1);
+            if call == 0 {
+                Err(anyhow!("push boom"))
+            } else {
+                assert_eq!(runtime["mode"], json!("rule"), "回滚应重新推送旧 runtime");
+                Ok(())
+            }
+        };
+        let mut set = |_: &Value| Ok(());
+        let mut read = || "AUTO".to_string();
+
+        let err = _apply_with(
+            &cfg,
+            &mut subscription_data,
+            &run,
+            false,
+            &mut push,
+            &mut set,
+            &mut read,
+        )
+        .expect_err("热加载失败必须返回错误");
+        assert!(err.to_string().contains("push boom"), "{err}");
+        assert_eq!(std::fs::read(&subscription).unwrap(), b"subscription-old");
+        assert_eq!(std::fs::read(&profile).unwrap(), b"profile-old");
+        assert_eq!(
+            std::fs::read(&runtime).unwrap(),
+            b"mode: rule\nrules:\n  - MATCH,DIRECT\n"
+        );
+        assert_eq!(pushes.get(), 2, "失败后应重新推送旧 runtime");
     }
 
     #[test]

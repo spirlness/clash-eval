@@ -1,0 +1,389 @@
+//! 电脑端下发事务：备份清单、原子落盘、失败回滚与崩溃后恢复。
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+
+use crate::util::{read_json, stamp, write_json};
+
+pub const JOURNAL_NAME: &str = "apply-journal.json";
+const VERSION: u64 = 1;
+
+#[derive(Debug)]
+struct FileBackup {
+    target: PathBuf,
+    backup: PathBuf,
+    existed: bool,
+}
+
+/// 一份已持久化的备份事务；未提交时 Drop 会回滚，已提交则保留新文件。
+#[derive(Debug)]
+pub struct Transaction {
+    directory: PathBuf,
+    journal: PathBuf,
+    files: Vec<FileBackup>,
+    committed: bool,
+}
+
+#[derive(Debug)]
+pub struct RecoveredFile {
+    pub target: PathBuf,
+    pub backup: PathBuf,
+    pub existed: bool,
+}
+
+pub fn recover_pending(
+    parent: &Path,
+    on_restored: &mut dyn FnMut(&[RecoveredFile]) -> Result<()>,
+) -> Result<()> {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Ok(());
+    };
+    let mut journals = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let journal = entry.path().join(JOURNAL_NAME);
+        if journal.exists() {
+            journals.push(journal);
+        }
+    }
+    journals.sort();
+    for journal in journals {
+        restore_journal(&journal, on_restored)?;
+    }
+    Ok(())
+}
+
+impl Transaction {
+    /// 先验证目标，再备份，最后写清单；只有清单落盘后才允许改目标。
+    pub fn begin(parent: &Path, targets: &[PathBuf]) -> Result<Self> {
+        let mut unique = std::collections::BTreeSet::new();
+        for target in targets {
+            if target.file_name().is_none() {
+                bail!("下发目标不是文件：{}", target.display());
+            }
+            if !unique.insert(target.clone()) {
+                bail!("下发目标路径重复：{}", target.display());
+            }
+        }
+        let directory = unique_directory(parent)?;
+        std::fs::create_dir_all(&directory)?;
+        let journal = directory.join(JOURNAL_NAME);
+        let mut files = Vec::new();
+        for (index, target) in targets.iter().enumerate() {
+            let existed = target.exists();
+            if existed && !target.is_file() {
+                bail!("下发目标不是普通文件：{}", target.display());
+            }
+            let backup = directory.join(format!("{index}-backup"));
+            if existed {
+                std::fs::copy(target, &backup).with_context(|| {
+                    format!("备份失败：{} -> {}", target.display(), backup.display())
+                })?;
+            }
+            files.push(FileBackup {
+                target: target.clone(),
+                backup,
+                existed,
+            });
+        }
+        let transaction = Self {
+            directory,
+            journal,
+            files,
+            committed: false,
+        };
+        transaction.write_journal()?;
+        Ok(transaction)
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// 先在同目录完整写好，再替换目标；不允许跨盘 rename。
+    pub fn replace(&self, target: &Path, contents: &[u8]) -> Result<()> {
+        if !self.files.iter().any(|file| file.target == target) {
+            bail!("文件不属于当前下发事务：{}", target.display());
+        }
+        let parent = target
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("目标缺少父目录：{}", target.display()))?;
+        std::fs::create_dir_all(parent)?;
+        let temporary = tempfile::Builder::new()
+            .prefix(".cnodes-")
+            .tempfile_in(parent)?;
+        use std::io::Write;
+        temporary.as_file().write_all(contents)?;
+        temporary.as_file().sync_all()?;
+        temporary
+            .persist(target)
+            .map_err(|err| err.error)
+            .with_context(|| format!("原子替换失败：{}", target.display()))?;
+        Ok(())
+    }
+
+    pub fn commit(&mut self) -> Result<()> {
+        write_json(&self.journal, &journal_value("committed", &self.files))?;
+        self.committed = true;
+        Ok(())
+    }
+
+    pub fn rollback(&self) -> Result<()> {
+        restore_files(&self.files)
+    }
+
+    fn write_journal(&self) -> Result<()> {
+        write_json(&self.journal, &journal_value("pending", &self.files))?;
+        Ok(())
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.rollback();
+        }
+    }
+}
+
+fn unique_directory(parent: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(parent)?;
+    let stem = format!("clash-verge-maint-{}", stamp());
+    for suffix in 0..1000 {
+        let path = if suffix == 0 {
+            parent.join(&stem)
+        } else {
+            parent.join(format!("{stem}-{suffix}"))
+        };
+        if !path.exists() {
+            return Ok(path);
+        }
+    }
+    bail!("无法分配唯一备份目录：{}", parent.display())
+}
+
+fn journal_value(state: &str, files: &[FileBackup]) -> Value {
+    json!({
+        "version": VERSION,
+        "state": state,
+        "files": files.iter().map(|file| json!({
+            "target": file.target.to_string_lossy(),
+            "backup": file.backup.to_string_lossy(),
+            "existed": file.existed,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn restore_journal(
+    path: &Path,
+    on_restored: &mut dyn FnMut(&[RecoveredFile]) -> Result<()>,
+) -> Result<()> {
+    let value = read_json(path, Value::Null)
+        .with_context(|| format!("读取下发事务失败：{}", path.display()))?;
+    if value["version"].as_u64() != Some(VERSION) {
+        bail!("不支持的下发事务版本：{}", path.display());
+    }
+    if value["state"] != "pending" {
+        return Ok(());
+    }
+    let entries = value["files"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("下发事务缺少 files：{}", path.display()))?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let target = required_path(entry, "target", path)?;
+        let backup = required_path(entry, "backup", path)?;
+        if !target.is_absolute() || !backup.is_absolute() {
+            bail!("下发事务必须使用绝对路径：{}", path.display());
+        }
+        let existed = entry["existed"]
+            .as_bool()
+            .ok_or_else(|| anyhow::anyhow!("下发事务缺少 existed：{}", path.display()))?;
+        if existed && !backup.is_file() {
+            bail!("下发事务备份缺失：{}", backup.display());
+        }
+        files.push(FileBackup {
+            target,
+            backup,
+            existed,
+        });
+    }
+    restore_files(&files).with_context(|| format!("恢复未完成下发失败：{}", path.display()))?;
+    let recovered: Vec<RecoveredFile> = files
+        .iter()
+        .map(|file| RecoveredFile {
+            target: file.target.clone(),
+            backup: file.backup.clone(),
+            existed: file.existed,
+        })
+        .collect();
+    on_restored(&recovered)
+        .with_context(|| format!("文件已恢复，但控制器重载失败：{}", path.display()))?;
+    write_json(path, &json!({"version": VERSION, "state": "restored"}))?;
+    Ok(())
+}
+
+fn required_path(entry: &Value, key: &str, journal: &Path) -> Result<PathBuf> {
+    let text = entry[key]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("下发事务缺少 {key}：{}", journal.display()))?;
+    Ok(PathBuf::from(text))
+}
+
+fn restore_files(files: &[FileBackup]) -> Result<()> {
+    let mut errors = Vec::new();
+    for file in files {
+        let result = if file.existed {
+            std::fs::copy(&file.backup, &file.target).map(|_| ())
+        } else if file.target.exists() {
+            std::fs::remove_file(&file.target)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = result {
+            errors.push(format!("{}: {error}", file.target.display()));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        bail!("回滚未完全成功：{}", errors.join("；"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crash_journal_restores_existing_and_removes_new_files() {
+        let tmp = tempfile::tempdir().expect("临时目录");
+        let parent = tmp.path().join("backups");
+        let subscription = tmp.path().join("subscription.yaml");
+        let profile = tmp.path().join("profile.yaml");
+        let runtime = tmp.path().join("runtime.yaml");
+        std::fs::write(&subscription, b"subscription-old").unwrap();
+        std::fs::write(&profile, b"profile-old").unwrap();
+
+        let transaction = Transaction::begin(
+            &parent,
+            &[subscription.clone(), profile.clone(), runtime.clone()],
+        )
+        .expect("创建事务");
+        transaction
+            .replace(&subscription, b"subscription-new")
+            .unwrap();
+        transaction.replace(&profile, b"profile-new").unwrap();
+        transaction.replace(&runtime, b"runtime-new").unwrap();
+        // 模拟进程被直接终止：Drop 不执行，只剩持久化清单。
+        std::mem::forget(transaction);
+
+        recover_pending(&parent, &mut |_| Ok(())).expect("下次启动应恢复未完成事务");
+        assert_eq!(std::fs::read(&subscription).unwrap(), b"subscription-old");
+        assert_eq!(std::fs::read(&profile).unwrap(), b"profile-old");
+        assert!(!runtime.exists(), "原本不存在的文件必须被删除");
+    }
+
+    #[test]
+    fn commit_keeps_new_files_and_retires_journal() {
+        let tmp = tempfile::tempdir().expect("临时目录");
+        let parent = tmp.path().join("backups");
+        let target = tmp.path().join("subscription.yaml");
+        std::fs::write(&target, b"old").unwrap();
+
+        let mut transaction =
+            Transaction::begin(&parent, std::slice::from_ref(&target)).expect("创建事务");
+        let directory = transaction.directory().to_path_buf();
+        transaction.replace(&target, b"new").unwrap();
+        transaction.commit().expect("提交事务");
+        drop(transaction);
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        recover_pending(&parent, &mut |_| Ok(())).expect("已提交事务不应再次恢复");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let journal = directory.join(JOURNAL_NAME);
+        let value = read_json(&journal, Value::Null).unwrap();
+        assert_eq!(value["state"], "committed");
+    }
+
+    #[test]
+    fn same_basename_targets_get_distinct_backups() {
+        let tmp = tempfile::tempdir().expect("临时目录");
+        let parent = tmp.path().join("backups");
+        let first = tmp.path().join("a/subscription.yaml");
+        let second = tmp.path().join("b/subscription.yaml");
+        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+
+        let transaction =
+            Transaction::begin(&parent, &[first.clone(), second.clone()]).expect("创建事务");
+        let backups: std::collections::BTreeSet<_> = std::fs::read_dir(transaction.directory())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().contains("backup"))
+            .collect();
+        assert_eq!(backups.len(), 2, "同名文件必须使用不同备份名");
+        transaction.rollback().expect("回滚");
+    }
+
+    #[test]
+    fn recovery_retries_controller_reload_before_retiring_journal() {
+        let tmp = tempfile::tempdir().expect("临时目录");
+        let parent = tmp.path().join("backups");
+        let subscription = tmp.path().join("subscription.yaml");
+        let runtime = tmp.path().join("runtime.yaml");
+        std::fs::write(&subscription, b"old-sub").unwrap();
+        std::fs::write(&runtime, b"old-runtime").unwrap();
+
+        let transaction =
+            Transaction::begin(&parent, &[subscription.clone(), runtime.clone()]).unwrap();
+        let directory = transaction.directory().to_path_buf();
+        transaction.replace(&subscription, b"new-sub").unwrap();
+        transaction.replace(&runtime, b"new-runtime").unwrap();
+        std::mem::forget(transaction);
+
+        let err = recover_pending(&parent, &mut |_| bail!("controller down"))
+            .expect_err("控制器重载失败时恢复不能算完成");
+        assert!(err.to_string().contains("控制器重载失败"), "{err}");
+        let journal = directory.join(JOURNAL_NAME);
+        assert_eq!(
+            read_json(&journal, Value::Null).unwrap()["state"],
+            "pending",
+            "控制器未恢复前必须保留事务供下次重试"
+        );
+
+        let mut reloaded = Vec::new();
+        recover_pending(&parent, &mut |files| {
+            reloaded = files
+                .iter()
+                .map(|file| (file.target.clone(), file.existed))
+                .collect();
+            Ok(())
+        })
+        .expect("控制器恢复后应完成事务");
+        assert_eq!(reloaded.len(), 2);
+        assert!(reloaded.iter().all(|(_, existed)| *existed));
+        assert_eq!(
+            read_json(&journal, Value::Null).unwrap()["state"],
+            "restored"
+        );
+    }
+
+    #[test]
+    fn duplicate_targets_are_rejected_before_backup() {
+        let tmp = tempfile::tempdir().expect("临时目录");
+        let target = tmp.path().join("subscription.yaml");
+        std::fs::write(&target, b"old").unwrap();
+        let err = Transaction::begin(&tmp.path().join("backups"), &[target.clone(), target])
+            .expect_err("重复目标必须拒绝");
+        assert!(err.to_string().contains("重复"), "{err}");
+    }
+}
