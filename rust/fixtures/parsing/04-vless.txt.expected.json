@@ -1,0 +1,51 @@
+[
+ {
+  "type": "vless",
+  "server": "vl.example.com",
+  "port": 443,
+  "uuid": "44444444-4444-4444-8444-444444444444",
+  "name": "Reality Node+1",
+  "network": "tcp",
+  "tls": true,
+  "servername": "sni.example.com",
+  "client-fingerprint": "chrome",
+  "flow": "xtls-rprx-vision",
+  "reality-opts": {
+   "public-key": "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+   "short-id": "ab12"
+  },
+  "_src": "src:fixture"
+ },
+ {
+  "type": "vless",
+  "server": "vl-ws.example.com",
+  "port": 8443,
+  "uuid": "55555555-5555-4555-8555-555555555555",
+  "name": "VLESS+Plus Name",
+  "network": "ws",
+  "tls": true,
+  "servername": "ws.example.com",
+  "ws-opts": {
+   "path": "/path?ed=2048",
+   "headers": {
+    "Host": "ws.example.com"
+   }
+  },
+  "skip-cert-verify": true,
+  "_src": "src:fixture"
+ },
+ {
+  "type": "vless",
+  "server": "2001:db8::5",
+  "port": 443,
+  "uuid": "66666666-6666-4666-8666-666666666666",
+  "name": "grpc",
+  "network": "grpc",
+  "tls": true,
+  "grpc-opts": {
+   "grpc-service-name": "svc"
+  },
+  "skip-cert-verify": true,
+  "_src": "src:fixture"
+ }
+]

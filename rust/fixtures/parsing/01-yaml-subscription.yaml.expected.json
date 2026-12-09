@@ -1,0 +1,51 @@
+[
+ {
+  "name": "yaml-vless",
+  "type": "vless",
+  "server": "edge.example.com",
+  "port": 443,
+  "uuid": "77777777-7777-4777-8777-777777777777",
+  "tls": true,
+  "servername": "sni.example.com",
+  "flow": "xtls-rprx-vision",
+  "client-fingerprint": "chrome",
+  "reality-opts": {
+   "public-key": "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+   "short-id": "AB12"
+  },
+  "skip-cert-verify": "true",
+  "udp": true,
+  "_src": "src:fixture"
+ },
+ {
+  "name": "yaml-vmess",
+  "type": "vmess",
+  "server": "vm.example.net",
+  "port": "8443",
+  "uuid": "88888888-8888-4888-8888-888888888888",
+  "alterId": 0,
+  "cipher": "auto",
+  "network": "ws",
+  "ws-opts": {
+   "path": "/yaml",
+   "headers": {
+    "Host": "cdn.example.org"
+   }
+  },
+  "skip-cert-verify": false,
+  "_src": "src:fixture"
+ },
+ {
+  "name": "yaml-ss",
+  "type": "ss",
+  "server": "ss.example.org",
+  "port": 8388,
+  "cipher": "aes-128-gcm",
+  "password": "pass123",
+  "plugin": "obfs",
+  "plugin-opts": {
+   "mode": "tls"
+  },
+  "_src": "src:fixture"
+ }
+]

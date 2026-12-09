@@ -1,0 +1,32 @@
+[
+ {
+  "type": "hysteria2",
+  "server": "hy.example.com",
+  "port": 8443,
+  "password": "letmein",
+  "name": "HY2 Node",
+  "sni": "hy.example.com",
+  "obfs": "salamander",
+  "obfs-password": "obfs pass",
+  "skip-cert-verify": true,
+  "_src": "src:fixture"
+ },
+ {
+  "type": "hysteria2",
+  "server": "hy2.example.com",
+  "port": 443,
+  "password": "pw2",
+  "name": "hy2-default-port",
+  "skip-cert-verify": true,
+  "_src": "src:fixture"
+ },
+ {
+  "type": "hysteria2",
+  "server": "hy3.example.com",
+  "port": 443,
+  "password": "pw3",
+  "name": "hy3-fallback",
+  "skip-cert-verify": true,
+  "_src": "src:fixture"
+ }
+]

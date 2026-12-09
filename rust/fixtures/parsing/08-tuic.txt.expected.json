@@ -1,0 +1,30 @@
+[
+ {
+  "type": "tuic",
+  "server": "tu.example.com",
+  "port": 443,
+  "uuid": "uuid-pass",
+  "password": "secret",
+  "name": "TUIC One",
+  "sni": "tu.example.com",
+  "alpn": [
+   "h3",
+   "h2"
+  ],
+  "skip-cert-verify": true,
+  "_src": "src:fixture"
+ },
+ {
+  "type": "tuic",
+  "server": "tu2.example.com",
+  "port": 8443,
+  "uuid": "user",
+  "password": "with:colon",
+  "name": "TUIC+Two",
+  "alpn": [
+   "h2"
+  ],
+  "skip-cert-verify": true,
+  "_src": "src:fixture"
+ }
+]

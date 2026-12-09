@@ -1,0 +1,32 @@
+[
+ {
+  "type": "trojan",
+  "server": "tr.example.com",
+  "port": 443,
+  "password": "p@ss:word",
+  "name": "Trojan WS",
+  "sni": "tr.example.com",
+  "network": "ws",
+  "skip-cert-verify": true,
+  "ws-opts": {
+   "path": "/tr",
+   "headers": {
+    "Host": "tr.example.com"
+   }
+  },
+  "_src": "src:fixture"
+ },
+ {
+  "type": "trojan",
+  "server": "tr2.example.com",
+  "port": 8443,
+  "password": "plainpass",
+  "name": "Trojan+GRPC",
+  "sni": "g.example.com",
+  "network": "grpc",
+  "grpc-opts": {
+   "grpc-service-name": "tg"
+  },
+  "_src": "src:fixture"
+ }
+]

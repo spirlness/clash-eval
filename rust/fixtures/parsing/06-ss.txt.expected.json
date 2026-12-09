@@ -1,0 +1,32 @@
+[
+ {
+  "type": "ss",
+  "server": "ss.example.com",
+  "port": 8388,
+  "cipher": "aes-256-gcm",
+  "password": "password",
+  "name": "SS Node",
+  "udp": true,
+  "_src": "src:fixture"
+ },
+ {
+  "type": "ss",
+  "server": "ss2.example.com",
+  "port": 8443,
+  "cipher": "chacha20-ietf-poly1305",
+  "password": "p@ss",
+  "name": "Legacy SS",
+  "udp": true,
+  "_src": "src:fixture"
+ },
+ {
+  "type": "ss",
+  "server": "ss3.example.com",
+  "port": 443,
+  "cipher": "2022-blake3-aes-256-gcm",
+  "password": "topsecret",
+  "name": "SS2022+Query",
+  "udp": true,
+  "_src": "src:fixture"
+ }
+]

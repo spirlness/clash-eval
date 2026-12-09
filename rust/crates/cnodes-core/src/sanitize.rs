@@ -1,10 +1,169 @@
 //! 节点清洗：把订阅里的脏字段修正成 mihomo 内核能接受的形式。
 //!
-//! 由 U1 实现。
+//! 与 Python `cnodes/sanitize.py` 逐条规则对齐；无法修复时返回 `None`。
+//! 布尔判定复用 `util::nbool`，网络白名单与 base64 解码复用 `parsing` 中的实现，
+//! 避免两份规则漂移。
 
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde_json::Value;
+
+use crate::parsing::{b64decode_binascii, network_ok, py_int};
 use crate::types::Node;
+use crate::util::{nbool, truthy, value_string};
+
+fn uuid_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+            .expect("内置 UUID 正则必须合法")
+    })
+}
 
 /// 返回清洗后的副本；无法修复则返回 `None`。
-pub fn clean_node(_node: &Node) -> Option<Node> {
-    unimplemented!()
+pub fn clean_node(node: &Node) -> Option<Node> {
+    let mut clean = Node::new();
+    for (key, value) in node {
+        if key.starts_with('_') || key == "dialer-proxy" {
+            continue;
+        }
+        clean.insert(key.clone(), value.clone());
+    }
+
+    let kind = clean
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    match kind.as_str() {
+        "vless" => {
+            if !uuid_ok(&clean) {
+                return None;
+            }
+            let keep_flow = clean
+                .get("flow")
+                .map(|value| value.as_str() == Some("xtls-rprx-vision"))
+                .unwrap_or(false);
+            if nbool(&clean, "flow") && !keep_flow {
+                clean.remove("flow");
+            }
+            if nbool(&clean, "reality-opts") {
+                let (public_key, short_id) = reality_fields(&clean)?;
+                if b64_urlsafe_len(&public_key) != Some(32) {
+                    return None;
+                }
+                let short_id = if short_id_ok(&short_id) {
+                    short_id
+                } else {
+                    String::new()
+                };
+                let opts = clean
+                    .get_mut("reality-opts")
+                    .and_then(Value::as_object_mut)?;
+                opts.insert("short-id".into(), Value::String(short_id));
+                opts.insert("public-key".into(), Value::String(public_key));
+            }
+            if !network_ok(&clean) {
+                return None;
+            }
+        }
+        "vmess" => {
+            if !uuid_ok(&clean) {
+                return None;
+            }
+            if !network_ok(&clean) {
+                return None;
+            }
+            let alter_id = match clean.get("alterId") {
+                Some(value) if truthy(value) => py_int(value).unwrap_or(0),
+                _ => 0,
+            };
+            clean.insert("alterId".into(), Value::from(alter_id));
+            if !nbool(&clean, "cipher") {
+                clean.insert("cipher".into(), Value::String("auto".into()));
+            }
+        }
+        "trojan" => {
+            if !nbool(&clean, "password") {
+                return None;
+            }
+            if !network_ok(&clean) {
+                return None;
+            }
+        }
+        "ss" => {
+            if !nbool(&clean, "password") || !nbool(&clean, "cipher") {
+                return None;
+            }
+        }
+        "hysteria2" => {
+            if !nbool(&clean, "password") {
+                return None;
+            }
+            if nbool(&clean, "obfs") && !nbool(&clean, "obfs-password") {
+                clean.remove("obfs");
+                clean.remove("obfs-password");
+            }
+        }
+        "tuic" => {
+            if !uuid_ok(&clean) || !nbool(&clean, "password") {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(clean)
+}
+
+/// Python `UUID_RE.match(str(node.get("uuid", "")))` 的完全匹配版本。
+fn uuid_ok(node: &Node) -> bool {
+    let raw = match node.get("uuid") {
+        Some(value) => value_string(value),
+        None => String::new(),
+    };
+    uuid_re().is_match(&raw)
+}
+
+/// 读取并规范化 `reality-opts` 的 `public-key`/`short-id` 原始值。
+fn reality_fields(node: &Node) -> Option<(String, String)> {
+    let opts = node.get("reality-opts").and_then(Value::as_object)?;
+    let public_key = opts
+        .get("public-key")
+        .filter(|value| truthy(value))
+        .map(value_string)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let short_id = opts
+        .get("short-id")
+        .filter(|value| truthy(value))
+        .map(value_string)
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    Some((public_key, short_id))
+}
+
+/// Python `SHORT_ID_RE.fullmatch`：空串或不超过 8 组两位十六进制。
+fn short_id_ok(text: &str) -> bool {
+    text.len() <= 16 && text.len() % 2 == 0 && text.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// 近似 Python `base64.urlsafe_b64decode`：解码成功时返回字节数。
+fn b64_urlsafe_len(text: &str) -> Option<usize> {
+    let mut padded: String = text
+        .chars()
+        .map(|ch| match ch {
+            '-' => '+',
+            '_' => '/',
+            other => other,
+        })
+        .collect();
+    padded.extend(std::iter::repeat_n(
+        '=',
+        (4 - padded.chars().count() % 4) % 4,
+    ));
+    b64decode_binascii(&padded).ok().map(|bytes| bytes.len())
 }

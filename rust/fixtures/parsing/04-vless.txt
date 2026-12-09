@@ -1,0 +1,3 @@
+vless://44444444-4444-4444-8444-444444444444@vl.example.com:443?security=reality&sni=sni.example.com&fp=chrome&pbk=abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG&sid=ab12&flow=xtls-rprx-vision&type=tcp#Reality%20Node%2B1
+vless://55555555-5555-4555-8555-555555555555@vl-ws.example.com:8443?type=ws&security=tls&path=%2Fpath%3Fed%3D2048&host=ws.example.com&sni=ws.example.com&allowInsecure=1#VLESS+Plus%20Name
+vless://66666666-6666-4666-8666-666666666666@[2001:db8::5]:443?type=grpc&security=tls&serviceName=svc&insecure=true#grpc
