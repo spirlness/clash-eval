@@ -1,0 +1,93 @@
+[
+ {
+  "type": "vmess",
+  "server": "vm-in.example.com",
+  "port": 8443,
+  "uuid": "11111111-1111-4111-8111-111111111111",
+  "alterId": 0,
+  "cipher": "auto",
+  "name": "vmess-ws",
+  "network": "ws",
+  "tls": true,
+  "servername": "sni.example.com",
+  "client-fingerprint": "chrome",
+  "ws-opts": {
+   "path": "/ws?ed=2048",
+   "headers": {
+    "Host": "cdn.example.com"
+   }
+  },
+  "_src": "src:fixture"
+ },
+ {
+  "type": "vless",
+  "server": "vl.example.com",
+  "port": 443,
+  "uuid": "44444444-4444-4444-8444-444444444444",
+  "name": "Reality Node+1",
+  "network": "tcp",
+  "tls": true,
+  "servername": "sni.example.com",
+  "client-fingerprint": "chrome",
+  "flow": "xtls-rprx-vision",
+  "reality-opts": {
+   "public-key": "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+   "short-id": "ab12"
+  },
+  "_src": "src:fixture"
+ },
+ {
+  "type": "trojan",
+  "server": "tr.example.com",
+  "port": 443,
+  "password": "p@ss:word",
+  "name": "Trojan WS",
+  "sni": "tr.example.com",
+  "network": "ws",
+  "skip-cert-verify": true,
+  "ws-opts": {
+   "path": "/tr",
+   "headers": {
+    "Host": "tr.example.com"
+   }
+  },
+  "_src": "src:fixture"
+ },
+ {
+  "type": "ss",
+  "server": "ss.example.com",
+  "port": 8388,
+  "cipher": "aes-256-gcm",
+  "password": "password",
+  "name": "SS Node",
+  "udp": true,
+  "_src": "src:fixture"
+ },
+ {
+  "type": "hysteria2",
+  "server": "hy.example.com",
+  "port": 8443,
+  "password": "letmein",
+  "name": "HY2 Node",
+  "sni": "hy.example.com",
+  "obfs": "salamander",
+  "obfs-password": "obfs pass",
+  "skip-cert-verify": true,
+  "_src": "src:fixture"
+ },
+ {
+  "type": "tuic",
+  "server": "tu.example.com",
+  "port": 443,
+  "uuid": "uuid-pass",
+  "password": "secret",
+  "name": "TUIC One",
+  "sni": "tu.example.com",
+  "alpn": [
+   "h3",
+   "h2"
+  ],
+  "skip-cert-verify": true,
+  "_src": "src:fixture"
+ }
+]

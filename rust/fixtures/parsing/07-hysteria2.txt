@@ -1,0 +1,3 @@
+hysteria2://letmein@hy.example.com:8443?sni=hy.example.com&obfs=salamander&obfs-password=obfs%20pass&insecure=1#HY2%20Node
+hy2://pw2@hy2.example.com?insecure=true&allowInsecure=true#hy2-default-port
+hy2://pw3@hy3.example.com:443?allowInsecure=true#hy3-fallback

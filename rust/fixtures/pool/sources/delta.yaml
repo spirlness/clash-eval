@@ -1,0 +1,27 @@
+proxies:
+  - name: delta-vmess-same-endpoint
+    type: vmess
+    server: vm.example.net
+    port: 8443
+    uuid: 44444444-4444-4444-8444-444444444444
+    alterId: 0
+    cipher: auto
+    network: tcp
+  - name: delta-vless-insecure
+    type: vless
+    server: 1.1.1.1
+    port: 443
+    uuid: 55555555-5555-4555-8555-555555555555
+    tls: true
+    skip-cert-verify: true
+  - name: delta-hy2-no-obfs-password
+    type: hysteria2
+    server: 2606:4700::1
+    port: 8443
+    password: hy-pass
+    obfs: salamander
+  - name: delta-localhost
+    type: trojan
+    server: localhost
+    port: 443
+    password: x

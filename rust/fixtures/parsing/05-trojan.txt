@@ -1,0 +1,2 @@
+trojan://p%40ss%3Aword@tr.example.com:443?sni=tr.example.com&type=ws&path=%2Ftr&host=tr.example.com&allowInsecure=true#Trojan%20WS
+trojan://plainpass@tr2.example.com:8443?type=grpc&serviceName=tg&sni=g.example.com#Trojan+GRPC
