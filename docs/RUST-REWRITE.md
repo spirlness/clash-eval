@@ -102,6 +102,13 @@ rust/
 7. 不执行 `--apply`；`git status` 无 `data/`、`output/`、`config/settings.yaml`。
 8. 性能目标：解析 49k 条 < 2s；dry-run < 1s；扫描/验证不慢于 Python（网络为主）。
 
+## 实施状态（2026-12-09）
+
+`rust/` 已完成全部 10 个工作单元并合入 `worktree/wt-20261209-170056-19792`；
+验收 1–8 的结果见 `rust/README.md` 的「验收记录」。Python `cnodes/` 仍是线上入口，
+`cnodes.cmd` 未切换；是否把该分支合入 `main`、是否把入口指向 Rust 二进制、以及
+任何 `--apply` 直接写入线上，均由人工单独决定。
+
 ## /batch 工作流拆分
 
 - **F0 foundation（必须先合并）**：workspace、`types.rs`、`config.rs`、`state.rs`、

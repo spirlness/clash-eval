@@ -110,6 +110,21 @@ build-pc 分组名称），集成 parity 见 F4 的端到端测试。
 `mihomo -t` 相关测试需要 `Country.mmdb`；缺失时测试会从
 `F:/Documents/clash-eval/coretest/Country.mmdb` 只读复制到临时目录。
 
+## 验收记录（2026-12-09）
+
+| 验收项 | 结果 |
+| --- | --- |
+| `cargo fmt --check` / `clippy -D warnings` / `test --workspace` | 全绿（library 30 + 各集成测试） |
+| 解析 fixture（`fixtures/parsing/` 8 组、六协议 25 节点） | 与 Python `parse_text/parse_file` 输出逐值相等 |
+| `pool`（`fixtures/pool/sources/`，5 文件 14 条目） | stats（files/raw/valid/unique/base/new/union）、类型分布、端点集合与 Python 完全一致 |
+| `build-phone`（`fixtures/build-phone/`，6 条） | 6 条 URI 逐字节一致；`shadowrocket-nodes.txt`/`shadowrocket-sub.txt` 落盘字节一致；PNG 可解码 |
+| `build-pc` dry-run（`fixtures/select/`） | 22 节点 / 6 分组，proxies 与 proxy-groups 深度相等；两份预览均通过 `mihomo -t` |
+| `serve --port 59193` | 订阅与首页 200、订阅字节与文件一致、路径穿越 404；59192（线上服务）未被占用 |
+| 解析性能（49,000 条，release，含去重与落盘） | ≈1.3s（同机 Python ≈2.5s） |
+| `build-pc` dry-run 耗时（release，含 `mihomo -t`） | ≈0.37s |
+
+`--apply` 全程未执行；`git status` 不含 `data/`、`output/`、`config/settings.yaml`。
+
 ## 迁移状态
 
 - Python 版 `cnodes/` 仍是线上入口（`cnodes.cmd`）。
