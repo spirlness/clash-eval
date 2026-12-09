@@ -1,53 +1,213 @@
 //! 网络与 Clash 控制面：TUN 开关、控制探测、TCP 探测、HTTP 抓取。
 //!
-//! 所有对控制器的请求都必须**直连**（绕过系统代理）。
-//! 由 U3 实现。
+//! 所有对控制器的请求都必须**直连**（绕过系统代理），与 Python `net.DIRECT`
+//! 打开器一致；抓取订阅源时按 `network.fetch_proxy_first` 决定先代理还是先直连。
 
-use std::time::Duration;
+use std::net::{SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
-use serde_json::Value;
+use anyhow::{anyhow, Result};
+use reqwest::blocking::{Client, ClientBuilder};
+use reqwest::{Method, Proxy};
+use serde_json::{json, Value};
 
 use crate::types::{Config, Node};
+use crate::util;
+
+/// 订阅源下载使用的 User-Agent（与 Python `net.UA` 一致）。
+const UA: &str = "clash-eval/1.0";
+
+/// 控制器请求的默认超时（Python `api` 的默认参数）。
+const DEFAULT_API_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn controller_url(cfg: &Config, path: &str) -> String {
+    let base = cfg.get_str("clash.controller", "http://127.0.0.1:9097");
+    format!("{}{}", base.trim_end_matches('/'), path)
+}
+
+/// 直连客户端：显式禁用系统/环境代理，与 Python `net.DIRECT` 对齐。
+fn direct_builder() -> ClientBuilder {
+    Client::builder().no_proxy()
+}
 
 /// 调用 Clash 控制器 API，返回响应文本。
 pub fn api(
-    _cfg: &Config,
-    _path: &str,
-    _method: &str,
-    _body: Option<&Value>,
-    _timeout: Option<Duration>,
+    cfg: &Config,
+    path: &str,
+    method: &str,
+    body: Option<&Value>,
+    timeout: Option<Duration>,
 ) -> Result<String> {
-    unimplemented!()
+    let client = direct_builder()
+        .timeout(timeout.unwrap_or(DEFAULT_API_TIMEOUT))
+        .build()?;
+    let mut request = client
+        .request(
+            Method::from_bytes(method.as_bytes())?,
+            controller_url(cfg, path),
+        )
+        .header(
+            "Authorization",
+            format!("Bearer {}", cfg.get_str("clash.secret", "")),
+        );
+    if let Some(body) = body {
+        request = request
+            .header("Content-Type", "application/json")
+            .body(serde_json::to_vec(body)?);
+    }
+    let response = request.send()?.error_for_status()?;
+    Ok(response.text()?)
 }
 
-/// 读取 TUN 当前状态；控制器不可达时返回 `None`。
-pub fn tun_state(_cfg: &Config) -> Option<bool> {
-    unimplemented!()
+/// 读取 TUN 当前状态；控制器不可达或响应异常时返回 `None`。
+pub fn tun_state(cfg: &Config) -> Option<bool> {
+    let text = api(cfg, "/configs", "GET", None, Some(Duration::from_secs(5))).ok()?;
+    let parsed: Value = serde_json::from_str(&text).ok()?;
+    let object = parsed.as_object()?;
+    let enable = match object.get("tun") {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(tun)) => tun.get("enable").map(util::truthy).unwrap_or(false),
+        // Python: `(tun or {}).get(...)`；falsy 非 dict 被 `or {}` 吞掉，
+        // truthy 非 dict 则在 `.get` 上抛异常，等价于 None。
+        Some(other) => {
+            if util::truthy(other) {
+                return None;
+            }
+            false
+        }
+    };
+    Some(enable)
 }
 
 /// 设置 TUN 开关。
-pub fn set_tun(_cfg: &Config, _enable: bool) -> Result<bool> {
-    unimplemented!()
+pub fn set_tun(cfg: &Config, enable: bool) -> Result<bool> {
+    let body = json!({"tun": {"enable": enable}});
+    api(
+        cfg,
+        "/configs",
+        "PATCH",
+        Some(&body),
+        Some(Duration::from_secs(10)),
+    )?;
+    Ok(enable)
 }
 
 /// 按读到的原状态恢复 TUN；失败只记日志。
-pub fn restore_tun(_cfg: &Config, _state: Option<bool>) {
-    unimplemented!()
+pub fn restore_tun(cfg: &Config, state: Option<bool>) {
+    let Some(state) = state else {
+        return;
+    };
+    match set_tun(cfg, state) {
+        Ok(_) => util::log(format!("TUN 已恢复为 {}", if state { "开" } else { "关" })),
+        Err(err) => util::log(format!("!! TUN 恢复失败（请手动检查）：{err}")),
+    }
+}
+
+/// 拆分 `host:port`（从右侧找冒号，和 Python `rsplit(":", 1)` 一致）。
+fn split_host_port(target: &str) -> Option<(&str, u16)> {
+    let (host, port) = target.rsplit_once(':')?;
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, port.parse::<u16>().ok()?))
+}
+
+fn non_zero(timeout: Duration) -> Duration {
+    // `TcpStream::connect_timeout` 不接受零时长。
+    timeout.max(Duration::from_millis(1))
 }
 
 /// 控制探测：连接目标并返回耗时（毫秒，失败也返回耗时）。
-pub fn control_probe(_target: &str, _timeout: Duration) -> f64 {
-    unimplemented!()
+pub fn control_probe(target: &str, timeout: Duration) -> f64 {
+    let start = Instant::now();
+    if let Some((host, port)) = split_host_port(target) {
+        if let Ok(mut addresses) = (host, port).to_socket_addrs() {
+            // Python 默认 socket 是 AF_INET，只会尝试解析出的 IPv4 地址。
+            if let Some(address) = addresses.find(|addr| addr.is_ipv4()) {
+                let _ = TcpStream::connect_timeout(&address, non_zero(timeout));
+            }
+        }
+    }
+    start.elapsed().as_secs_f64() * 1000.0
 }
 
 /// TCP 探测：解析 IPv4，连接两次取最小延迟；全部失败返回 `None`。
 /// 返回 `(ip, best_ms)`。
-pub fn tcp_probe(_node: &Node, _timeout: Duration) -> Option<(String, i64)> {
-    unimplemented!()
+pub fn tcp_probe(node: &Node, timeout: Duration) -> Option<(String, i64)> {
+    let host = node
+        .get("server")
+        .map(util::value_string)
+        .unwrap_or_default();
+    let port = u16::try_from(node.get("port").and_then(util::value_i64)?).ok()?;
+    if host.is_empty() {
+        return None;
+    }
+    let ip = (host.as_str(), port)
+        .to_socket_addrs()
+        .ok()?
+        .find_map(|address| match address {
+            SocketAddr::V4(v4) => Some(*v4.ip()),
+            SocketAddr::V6(_) => None,
+        })?;
+    let target = SocketAddr::V4(SocketAddrV4::new(ip, port));
+    let timeout = non_zero(timeout);
+    let mut best: Option<i64> = None;
+    for _ in 0..2 {
+        let start = Instant::now();
+        if TcpStream::connect_timeout(&target, timeout).is_ok() {
+            // Python 用 `int()` 截断毫秒。
+            let ms = (start.elapsed().as_secs_f64() * 1000.0) as i64;
+            best = Some(best.map_or(ms, |current| current.min(ms)));
+        }
+    }
+    best.map(|ms| (ip.to_string(), ms))
 }
 
-/// 抓取 URL：优先走本机代理，失败后直连。
-pub fn fetch(_url: &str, _cfg: &Config, _timeout: Option<Duration>) -> Result<Vec<u8>> {
-    unimplemented!()
+/// 抓取 URL：按配置决定先走本机代理还是先直连，全部失败返回错误。
+pub fn fetch(url: &str, cfg: &Config, timeout: Option<Duration>) -> Result<Vec<u8>> {
+    let timeout = match timeout {
+        Some(value) if !value.is_zero() => value,
+        _ => {
+            // Python: `timeout or int(cfg.get("fetch.timeout", 30))`
+            Duration::from_secs(cfg.get_i64("fetch.timeout", 30).max(0) as u64)
+        }
+    };
+    let proxy = cfg
+        .get("network.proxy")
+        .filter(|value| util::truthy(value))
+        .map(util::value_string);
+    let proxy_first = cfg.get_bool("network.fetch_proxy_first", true);
+    // 与 Python 一致：没有代理时两种顺序都退化成（可能重复的）直连尝试。
+    let order: Vec<Option<String>> = if proxy_first && proxy.is_some() {
+        vec![proxy.clone(), None]
+    } else {
+        vec![None, proxy.clone()]
+    };
+
+    let mut errors = Vec::new();
+    for entry in order {
+        let label = if entry.is_some() { "proxy" } else { "direct" };
+        match fetch_once(url, entry.as_deref(), timeout) {
+            Ok(bytes) => return Ok(bytes),
+            Err(_) => errors.push(format!("{label}:Reqwest")),
+        }
+    }
+    Err(anyhow!(errors.join(" / ")))
+}
+
+fn fetch_once(url: &str, proxy: Option<&str>, timeout: Duration) -> Result<Vec<u8>> {
+    let builder = match proxy {
+        // `.proxy()` 会自动关闭系统代理；显式代理优先且不叠加环境代理。
+        Some(proxy) => Client::builder().proxy(Proxy::all(proxy)?),
+        None => direct_builder(),
+    };
+    // 关闭自动 gzip：Python 的 fetch 返回服务器原始字节，由 sources 判断 magic。
+    let client = builder.gzip(false).timeout(timeout).build()?;
+    let response = client
+        .get(url)
+        .header("User-Agent", UA)
+        .header("Accept", "*/*")
+        .send()?
+        .error_for_status()?;
+    Ok(response.bytes()?.to_vec())
 }
