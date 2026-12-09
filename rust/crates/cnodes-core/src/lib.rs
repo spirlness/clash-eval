@@ -1,6 +1,6 @@
 //! cnodes-core：与 Python `cnodes` 包对等的核心库。
 //!
-//! 模块划分与 `docs/RUST-REWRITE.md` 的建议布局一致；所有共享类型在
+//! 模块划分与 `docs/ARCHITECTURE.md` 的分层一致；所有共享类型在
 //! [`types`] 中定义，配置与运行目录分别见 [`config`] 和 [`state`]。
 //! 对等实现的约定：
 //!

@@ -1,7 +1,7 @@
 //! `build_pc::build` 的黑盒测试。
 //!
-//! 覆盖失败路径与 dry-run（`select::compose_pc` + `core::fix_subscription` 已就绪，
-//! `docs/RUST-REWRITE.md` 验收 5）：dry-run 用例会真实调用本机 `mihomo -t` 校验预览。
+//! 覆盖失败路径与 dry-run（`select::compose_pc` + `core::fix_subscription` 已就绪）：
+//! dry-run 用例会真实调用本机 `mihomo -t` 校验预览。
 //!
 //! 测试只写临时目录；不读 `config/settings.yaml`，不碰 `data/`、`output/`，更不执行
 //! `--apply`。

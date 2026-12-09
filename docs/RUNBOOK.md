@@ -2,34 +2,42 @@
 
 ## 日常节奏
 
-免费节点寿命通常以天计。建议：
+免费节点寿命通常以天计：
 
-- **每天一次**：`fetch → pool → scan → verify → build-phone`，确认手机端始终有
-  可用节点。
-- **每 1–3 天**：在 verify 结果满意时 `build-pc --apply`，替换电脑端。
+- **每天**：`fetch → pool → scan → verify → build-phone`（或 `maintain`），确认手机端可用。
+- **每 1–3 天**：verify 结果满意时 `build-pc --apply`（或 `maintain --apply`）替换电脑端。
 - **每周**：看一眼 `status` 与 `data/runs` 体积，清理过旧运行目录。
 
-## 一次完整维护
+## 完整维护
+
+分步（推荐：先看结果再下发）：
 
 ```powershell
-cd F:\Documents\clash-eval
 .\cnodes.cmd fetch
 .\cnodes.cmd pool
 .\cnodes.cmd scan
 .\cnodes.cmd verify
 .\cnodes.cmd build-phone
-.\cnodes.cmd build-pc              # 先看预览
+.\cnodes.cmd build-pc              # dry-run 预览
 .\cnodes.cmd build-pc --apply      # 确认后下发
 ```
 
-每步都会打印运行目录。中断后可从下一步继续，默认使用最近一次运行目录；
-需要复现旧结果时加 `--run 20261209-1430`。
+一键：
 
-`scan` 需要 Clash 控制器可用来关闭 TUN；`verify` 同理。两者结束都会恢复 TUN
-的原始状态。`build-pc --apply` 需要 Clash Verge 正在运行（热加载走 9097）。
+```powershell
+.\cnodes.cmd maintain              # 手机产物更新；电脑端 dry-run
+.\cnodes.cmd maintain --apply      # 连电脑端一起下发
+```
 
-一次完整扫描的参考耗时：TCP 约 1–3 分钟（取决于候选量），握手+复测 5–15 分钟，
-出口查询约每节点 1.4 秒，真实流量验证约每节点 5–8 秒。
+`scan` 需要 Clash 控制器可用（关闭 TUN），`verify` 同理，结束都会按**原状态**恢复。
+`build-pc --apply` 需要 Clash Verge 正在运行（热加载走控制器）。
+
+参考耗时（随配置与网络变化）：TCP 1–3 分钟；握手 + 复测 5–15 分钟；出口查询
+约 1–2 秒/节点；真实流量验证 5–8 秒/节点。
+
+按国家扫描：先 `.\cnodes.cmd geo --country HK`，再 `.\cnodes.cmd scan --country HK`。
+
+复现旧结果：读取型命令加 `--run <名称>`；`fetch` / `maintain` 总是新建运行目录。
 
 ## 只更新手机端
 
@@ -38,33 +46,33 @@ cd F:\Documents\clash-eval
 .\cnodes.cmd build-phone
 ```
 
-`build-phone` 直接写 `output/shadowrocket/`，不需要重启服务；手机刷新订阅即可。
-生成前会清掉旧的 `NN-*.png` 与 `00-subscription.png`，其他文件不动。
+直接写 `output/shadowrocket/`，无需重启服务；手机刷新订阅即可。生成前会清掉旧的
+二维码 PNG，其他文件不动。
 
-## 下发电脑端与回滚
-
-下发：
+## 下发与回滚
 
 ```powershell
 .\cnodes.cmd build-pc --apply
 ```
 
-它会依次：备份 → 写订阅与 profile → 热加载 → 全量延迟复核 → 剔除失败 →
-再次热加载 → 把 GLOBAL 指向 `⚡ 自动优选`。
+依次：备份 → 写订阅与 profile → 热加载 → 全量延迟复核 → 剔除失败 → 再次热加载 →
+GLOBAL 指向自动优选组。
 
-备份目录：`C:\Users\Administrator\.claude\backups\clash-verge-maint-<时间戳>\`，
-包含订阅、profile、runtime 三个文件。
+**备份位置**：`paths.backup` 配置的目录；未配置（默认空）时为
+`data/runs/<run>/backup/clash-verge-maint-<时间戳>/`。以 `--apply` 日志的
+「已备份到 …」为准，其中包含订阅、profile、runtime 三个文件。
 
 回滚（任选其一）：
 
-1. 在 Clash Verge 里重新导入/切换配置（最直观）。
-2. 手动覆盖三个文件后重启 Clash Verge：
+1. 在 Clash Verge 里重新导入 / 切换配置（最直观）。
+2. 用备份覆盖三个文件后重启 Clash Verge。三个目标路径见 `config/settings.yaml` 的
+   `clash.subscription` / `clash.profile` / `clash.runtime`：
 
 ```powershell
-$bk = "C:\Users\Administrator\.claude\backups\clash-verge-maint-20261209-160000"
-copy "$bk\clash-free-selected-20261207.yaml" "C:\Users\Administrator\ClashSubscriptions\free-selected-20261207\clash-free-selected-20261207.yaml"
-copy "$bk\RgXZpmUhRPwd.yaml" "C:\Users\Administrator\AppData\Roaming\io.github.clash-verge-rev.clash-verge-rev\profiles\RgXZpmUhRPwd.yaml"
-copy "$bk\clash-verge.yaml" "C:\Users\Administrator\AppData\Roaming\io.github.clash-verge-rev.clash-verge-rev\clash-verge.yaml"
+$bk = "<备份目录>"
+copy "$bk\<订阅文件名>"    "<clash.subscription>"
+copy "$bk\<profile 文件名>" "<clash.profile>"
+copy "$bk\<runtime 文件名>" "<clash.runtime>"
 ```
 
 ## 订阅 HTTP 服务
@@ -73,106 +81,111 @@ copy "$bk\clash-verge.yaml" "C:\Users\Administrator\AppData\Roaming\io.github.cl
 .\cnodes.cmd serve
 ```
 
-订阅服务已在运行时，先停掉旧进程（任务管理器或原终端 Ctrl-C），否则端口会被占用。
-默认服务 `output/shadowrocket/`、监听 `0.0.0.0:59192`，启动后会打印：
+默认服务 `output/shadowrocket/`、监听 `0.0.0.0:phone.port`（默认 59192），启动后打印
+订阅地址与二维码页。注意：`--port` / `--bind` **只改变监听地址**；订阅 URL 与二维码
+始终由 `phone.port` / `phone.host` 决定，`status` 也只探测 `phone.port`。`--port`
+与 `phone.port` 不一致时，监听端口与扫码地址对不上，手机无法订阅。
 
-- 订阅地址：`http://<局域网IP>:59192/shadowrocket-sub.txt`
-- 二维码页：`http://<局域网IP>:59192/index.html`
-
-检查端口：
+端口被占用时先停旧进程（原终端 Ctrl-C 或任务管理器）。检查端口（以 `phone.port` 为准）：
 
 ```powershell
-netstat -ano | findstr 59192
+netstat -ano | findstr 59192    # 端口以 phone.port 为准
 ```
 
 ## 常见故障
 
-### 扫描后网络异常 / 怀疑 TUN 没恢复
+### TUN 没有恢复
 
-先看状态：
-
-```powershell
-.\cnodes.cmd status
-```
-
-`tun=False` 但你需要 TUN 时，在 Clash Verge 界面打开「TUN 模式」即可。
-流水线的 `finally` 会按原状态恢复；只有进程被强杀（任务管理器结束进程、断电）
-才可能留下中间状态。
+`status` 查看 `tun`。`tun=False` 但需要 TUN 时，在 Clash Verge 界面打开即可。
+流水线的 RAII guard 与 Ctrl-C 兜底会按原状态恢复；只有进程被强杀（任务管理器、
+断电）才可能留下中间状态。`scan` 被中断时临时内核不会自动关闭，之后检查
+9099 / 7893 是否被占用。
 
 ### 控制器 401 / 不可达
 
-- 401：`config/settings.yaml` 的 `clash.secret` 与 Clash Verge 的
-  「外部控制器」密钥不一致。
+- 401：`config/settings.yaml` 的 `clash.secret` 与 Clash Verge 的外部控制器密钥不一致。
 - 不可达：Clash Verge 没启动，或 `clash.controller` 端口不是 9097。
-
-```powershell
-.\cnodes.cmd status
-```
 
 ### 二维码页打不开 / 手机导入失败
 
-按顺序排查：
-
-1. `status` 看端口是否监听、订阅 URL 里的 IP 是否是当前局域网 IP。
+1. `status` 看端口是否监听、订阅 URL 里的 IP 是否为当前局域网 IP。
 2. 手机与电脑是否同一 Wi-Fi；Windows 防火墙是否放行 `cnodes.exe`。
-3. 电脑 IP 是否变化。本项目已在路由器上把电脑 MAC 绑定到 `192.168.0.100`；
-   若换了路由器/网卡，需要重新绑定，或把 `phone.host` 改成固定 IP。
+3. 电脑 IP 是否变化。本项目在路由器上把电脑 MAC 绑定到固定 IP；换路由器 / 网卡后
+   需重新绑定，或把 `phone.host` 改成固定 IP。
 4. 重新生成产物：`.\cnodes.cmd build-phone`，再扫新二维码。
 
 ### 电脑端大量节点失败
 
-1. `status` 看 `mode` 是否 global、TUN 是否符合预期、GLOBAL 指向哪个组。
-2. 免费节点集体失效是常态，重新跑 `scan → verify → build-pc --apply`。
-3. 若只剩底座可用，说明当天直连质量差；手机端仍可用底座节点。
+1. `status` 看 `mode`、`find-process-mode`、`tun`、`GLOBAL` 指向。`--apply` 之后
+   `mode=global`、`find-process-mode=off` 是正常状态。
+2. 免费节点集体失效是常态，重跑 `scan → verify → build-pc --apply`。
+3. 若只剩底座可用，说明当天直连质量差；手机端仍可用其中的
+   vless / vmess / trojan / ss / hysteria2 底座节点（tuic 不进手机端）。
 
 ### 内核拒绝某节点
 
-`scan`/`verify` 会打印 `剔除 #N ...`，`build-pc` 会打印
-`剔除内核拒绝节点 <名称>`。这是正常的兜底，不需要手工修；若某类节点被大量
-拒绝，检查 `sanitize.rs` 是否缺少该协议的字段规则。
+`scan` / `verify` 打印「内核剔除 N 条」，`build-pc` 打印「剔除内核拒绝节点 <名称>」、
+「内核校验再剔除 N 条」与「剔除失效」。这是正常兜底；若某类节点被大量拒绝，检查
+`sanitize.rs` 是否缺少该协议的字段规则。
 
 ### 磁盘占用
 
-`data/runs` 每次约 20–40MB（源文件为主），`legacy/newscan` 约 137MB。
-确认不再需要后可整体删除旧运行目录：
+`data/runs` 每次约 20–40MB（源文件为主）。旧目录可删（把 `20261201` 换成要保留的
+起始日期）：
 
 ```powershell
 Get-ChildItem data\runs | Where-Object { $_.Name -lt "20261201" } | Remove-Item -Recurse
 ```
 
-`legacy/` 只用于追溯，确认无误后可整体移走或删除。
+`legacy/` 只用于追溯，确认后即可整体删除。
 
-## 改配置
+## 配置键
 
-编辑 `config/settings.yaml` 后直接生效，无需重启：
+`config/settings.yaml` 深合并内置默认值；相对路径相对仓库根。
 
-- 地区与配额：`pc.regions`、`pc.direct_per_region`、`phone.regions`、
-  `phone.max_per_region`
-- 底座数量与阈值：`pc.max_bases`、`pc.base_max_ms`
-- 真实验证门槛：`verify.require`（默认三站全过）
-- 并发与超时：`scan.*`、`fetch.*`
-- 订阅端口/固定 IP：`phone.port`、`phone.host`
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `paths.data` / `paths.output` / `paths.coretest` | `data` / `output/shadowrocket` / `coretest` | 运行目录、产物目录、临时内核工作目录 |
+| `paths.backup` | 空 | 备份根目录；空时随 run 落到 `<run>/backup/` |
+| `clash.exe` | `C:\Program Files\Clash Verge\verge-mihomo.exe` | mihomo 可执行文件（`-t` 校验与临时内核都用它） |
+| `clash.controller` / `clash.secret` | `http://127.0.0.1:9097` / 空 | 控制器地址与密钥 |
+| `clash.subscription` / `clash.profile` / `clash.runtime` | 空 | 线上订阅、profile、runtime 路径 |
+| `clash.test_url` | `https://www.gstatic.com/generate_204` | 分组健康检查与 `--apply` 复核 URL |
+| `clash.tun` | `true` | `--apply` 时写入 runtime 的 `tun.enable`（会覆盖当前开关） |
+| `temp_core.port` / `temp_core.mixed_port` / `temp_core.secret` | `9099` / `7893` / `x` | 临时内核端口（须与线上隔离） |
+| `network.proxy` / `network.fetch_proxy_first` | `http://127.0.0.1:7897` / `true` | 下载代理与失败回退直连 |
+| `network.control_target` / `network.control_min_ms` | `1.2.3.4:443` / `1500` | 控制探测目标与阈值 |
+| `fetch.workers` / `fetch.timeout` | `6` / `30` | 源下载并发与超时 |
+| `scan.tcp_workers` / `scan.tcp_timeout` | `200` / `2.2` | TCP 探测并发与超时 |
+| `scan.handshake_workers` / `scan.refine_workers` | `80` / `24` | 握手与复测并发 |
+| `scan.delay_timeout` / `scan.refine_rounds` | `6000` / `2` | 单轮延迟超时与复测轮数 |
+| `verify.max_ms` / `verify.top_extra` | `4000` / `14` | `max_ms` 是地区样本延迟上限；`top_extra` 额外抽样数（UDP 与最快补充不受 `max_ms` 限制） |
+| `verify.require` | `{gstatic: 204, google: 204, cf: 200}` | 门槛；可写 github，写入即参与判定；未知键直接报错 |
+| `pc.max_bases` / `pc.base_max_ms` / `pc.keep_base_max_ms` | `4` / `3500` / `800` | 底座数量、新增阈值、旧底座保留阈值 |
+| `pc.direct_max_ms` / `pc.direct_per_region` / `pc.regions` | `4000` / `3` / `US,JP,HK,NL,RO,DE` | 新增直连阈值、数量、地区 |
+| `pc.group_regions` | `US,JP,HK` | 地区自动组（整体替换；空列表回退默认） |
+| `pc.group_main` / `pc.group_auto` / `pc.group_base` | `🚀 精选节点` / `⚡ 自动优选` / `🧱 链路底座` | 分组名 |
+| `phone.port` / `phone.host` / `phone.max_per_region` | `59192` / `auto` / `2` | 订阅服务端口与配额 |
+| `phone.regions` / `phone.extra_regions` | `HK,US,JP` / `SG,NL,DE,GB,CH,CA,FR,SE,FI` | 主地区与补充地区（extra 复用 `max_per_region`） |
+| `phone.title` | `Shadowrocket 节点二维码` | 手机页标题 |
 
 改完跑一次 `.\cnodes.cmd build-pc`（dry-run）确认配置仍能通过 `-t`。
 
 ## 从零重建
 
-1. 安装 Rust 1.85+ 工具链与 Clash Verge（自带 mihomo 内核），然后构建：
-   `cargo build --release --manifest-path rust\Cargo.toml`。
+1. 安装 Rust 1.85+ 与 Clash Verge；构建（见 README）。
 2. 把 `coretest/Country.mmdb` 放好（可从 Clash Verge 安装目录复制）。
-3. 复制 `config/settings.example.yaml` 为 `config/settings.yaml`，填：
-   - `clash.exe`、`clash.controller`、`clash.secret`
-   - `clash.subscription`（线上订阅文件）
-   - `clash.profile`、`clash.runtime`（Clash Verge 的 profile 与运行时配置）
-   - `paths.backup`
+3. 复制 `config/settings.example.yaml` 为 `config/settings.yaml`，填写 `clash.*` 与
+   `paths.*`（`paths.backup` 可选）。
 4. `.\cnodes.cmd status` 应能看到订阅、控制器、手机端三块信息。
 5. `.\cnodes.cmd fetch` 开始第一次抓取。
 
 ## 维护检查清单
 
 - [ ] `status` 三块都正常（订阅可读、控制器可达、端口监听）
-- [ ] `verify` 通过数 ≥ 手机配额总和（默认 6）
+- [ ] `verify` 通过数 ≥ 本次 `build-phone` 实际生成条数（默认配置上限 8）
 - [ ] `build-phone` 输出的节点均来自 `verified.json` 的 `_https_ok`
-- [ ] `build-pc` 预览的节点数、分组数与预期一致
-- [ ] `--apply` 后 `status` 的 `GLOBAL` 指向 `⚡ 自动优选`
-- [ ] 备份目录存在且包含三个文件
+- [ ] `build-pc` 预览的节点数与分组符合预期
+- [ ] `--apply` 后 `status` 的 `GLOBAL` 指向自动优选组、`mode=global`、
+      `find-process-mode=off`（以配置值为准）
+- [ ] 日志「已备份到」的目录存在且包含三个文件
