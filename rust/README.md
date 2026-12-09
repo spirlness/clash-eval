@@ -76,6 +76,9 @@ rust/
 
 - JSON 缩进用 2 空格（Python 用 1 空格）；YAML 文本格式不要求逐字节一致，
   只要求语义一致且通过 `mihomo -t`。
+- YAML 输出对字符串复现 PyYAML 的 YAML 1.1 引号规则（`off`/`yes`/`1_000`/日期等
+  加单引号），保证 Python 版读回时仍是字符串而不是布尔/数字——否则
+  `find-process-mode: off` 会被读成 `false`，mihomo 报 `invalid find process mode`。
 - 手机端文本产物（`shadowrocket-nodes.txt` / `shadowrocket-sub.txt` / `index.html`）
   按 Python `Path.write_text` 的文本模式语义落盘：Windows 上 `\n` 翻译为 CRLF，
   因此与 Python 产物**逐字节一致**（`util::write_text`）。
@@ -119,6 +122,7 @@ build-pc 分组名称），集成 parity 见 F4 的端到端测试。
 | `pool`（`fixtures/pool/sources/`，5 文件 14 条目） | stats（files/raw/valid/unique/base/new/union）、类型分布、端点集合与 Python 完全一致 |
 | `build-phone`（`fixtures/build-phone/`，6 条） | 6 条 URI 逐字节一致；`shadowrocket-nodes.txt`/`shadowrocket-sub.txt` 落盘字节一致；PNG 可解码 |
 | `build-pc` dry-run（`fixtures/select/`） | 22 节点 / 6 分组，proxies 与 proxy-groups 深度相等；两份预览均通过 `mihomo -t` |
+| 真实运行目录 dry-run（`data/runs/20261209-1430`） | 36 节点 / 6 分组，proxies、proxy-groups 与全部顶层键和 Python 预览一致；`find-process-mode: 'off'` 经 PyYAML 回写后 `mihomo -t` 通过 |
 | `serve --port 59193` | 订阅与首页 200、订阅字节与文件一致、路径穿越 404；59192（线上服务）未被占用 |
 | 解析性能（49,000 条，release，含去重与落盘） | ≈1.3s（同机 Python ≈2.5s） |
 | `build-pc` dry-run 耗时（release，含 `mihomo -t`） | ≈0.37s |
