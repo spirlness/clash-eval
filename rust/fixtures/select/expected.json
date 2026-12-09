@@ -1,0 +1,567 @@
+{
+  "phone": [
+    {
+      "label": "🇭🇰 HK 01 ss 0.1s",
+      "cc": "HK",
+      "server": "hk1.example.com",
+      "port": 443,
+      "type": "ss"
+    },
+    {
+      "label": "🇭🇰 HK 02 trojan 0.2s",
+      "cc": "HK",
+      "server": "hk3.example.com",
+      "port": 443,
+      "type": "trojan"
+    },
+    {
+      "label": "🇺🇸 US 01 vless 0.1s",
+      "cc": "US",
+      "server": "us1.example.com",
+      "port": 443,
+      "type": "vless"
+    },
+    {
+      "label": "🇺🇸 US 02 vmess 0.2s",
+      "cc": "US",
+      "server": "us2.example.com",
+      "port": 443,
+      "type": "vmess"
+    },
+    {
+      "label": "🇯🇵 JP 01 hysteria2 0.1s",
+      "cc": "JP",
+      "server": "jp1.example.com",
+      "port": 443,
+      "type": "hysteria2"
+    },
+    {
+      "label": "🇯🇵 JP 02 ss 0.1s",
+      "cc": "JP",
+      "server": "jp2.example.com",
+      "port": 443,
+      "type": "ss"
+    },
+    {
+      "label": "🇸🇬 SG 01 vless 0.2s",
+      "cc": "SG",
+      "server": "sg1.example.com",
+      "port": 443,
+      "type": "vless"
+    },
+    {
+      "label": "🇸🇬 SG 02 vmess 0.2s",
+      "cc": "SG",
+      "server": "sg2.example.com",
+      "port": 443,
+      "type": "vmess"
+    }
+  ],
+  "pc": {
+    "data": {
+      "mixed-port": 7890,
+      "allow-lan": false,
+      "mode": "rule",
+      "log-level": "info",
+      "proxies": [
+        {
+          "name": "BASE0-hysteria2",
+          "type": "hysteria2",
+          "server": "old1.example.com",
+          "port": 443,
+          "password": "fixture-old1",
+          "sni": "old1.example.com"
+        },
+        {
+          "type": "hysteria2",
+          "server": "hk1.example.com",
+          "port": 443,
+          "password": "fixture-hk1",
+          "sni": "hk1.example.com",
+          "name": "BASE1-hysteria2"
+        },
+        {
+          "type": "hysteria2",
+          "server": "jp1.example.com",
+          "port": 443,
+          "password": "fixture-jp1",
+          "sni": "jp1.example.com",
+          "name": "BASE2-hysteria2"
+        },
+        {
+          "type": "tuic",
+          "server": "base2.example.com",
+          "port": 443,
+          "uuid": "11111111-1111-4111-8111-111111111111",
+          "password": "fixture-base2",
+          "name": "BASE0-tuic"
+        },
+        {
+          "name": "HK01-vless-direct-0.80s",
+          "type": "vless",
+          "server": "hist-hk.example.com",
+          "port": 443,
+          "uuid": "11111111-1111-4111-8111-111111111111",
+          "network": "tcp"
+        },
+        {
+          "name": "NL01-tuic-direct-0.20s",
+          "type": "tuic",
+          "server": "base2.example.com",
+          "port": 443,
+          "uuid": "11111111-1111-4111-8111-111111111111",
+          "password": "fixture-base2"
+        },
+        {
+          "name": "TW01-vless-manual",
+          "type": "vless",
+          "server": "tw1.example.com",
+          "port": 443,
+          "uuid": "11111111-1111-4111-8111-111111111111",
+          "network": "tcp"
+        },
+        {
+          "type": "vless",
+          "server": "us1.example.com",
+          "port": 443,
+          "uuid": "11111111-1111-4111-8111-111111111111",
+          "network": "tcp",
+          "name": "US01-vless-direct-0.11s"
+        },
+        {
+          "type": "vmess",
+          "server": "us2.example.com",
+          "port": 443,
+          "uuid": "22222222-2222-4222-8222-222222222222",
+          "alterId": 0,
+          "cipher": "auto",
+          "name": "US02-vmess-direct-0.18s"
+        },
+        {
+          "type": "trojan",
+          "server": "us3.example.com",
+          "port": 443,
+          "password": "fixture-us3",
+          "name": "US03-trojan-direct-0.19s"
+        },
+        {
+          "type": "ss",
+          "server": "jp2.example.com",
+          "port": 443,
+          "cipher": "aes-128-gcm",
+          "password": "fixture-jp2",
+          "name": "JP01-ss-direct-0.15s"
+        },
+        {
+          "type": "trojan",
+          "server": "hk3.example.com",
+          "port": 443,
+          "password": "fixture-hk3",
+          "name": "HK02-trojan-direct-0.16s"
+        },
+        {
+          "type": "vmess",
+          "server": "hk4.example.com",
+          "port": 8443,
+          "uuid": "22222222-2222-4222-8222-222222222222",
+          "alterId": 0,
+          "cipher": "auto",
+          "name": "HK03-vmess-direct-0.50s"
+        },
+        {
+          "type": "vless",
+          "server": "hk2.example.com",
+          "port": 443,
+          "uuid": "11111111-1111-4111-8111-111111111111",
+          "network": "tcp",
+          "name": "HK04-vless-direct-1.25s"
+        },
+        {
+          "type": "tuic",
+          "server": "nl1.example.com",
+          "port": 443,
+          "uuid": "11111111-1111-4111-8111-111111111111",
+          "password": "fixture-nl1",
+          "name": "NL02-tuic-direct-0.40s"
+        },
+        {
+          "type": "vless",
+          "server": "nl2.example.com",
+          "port": 443,
+          "uuid": "11111111-1111-4111-8111-111111111111",
+          "network": "tcp",
+          "name": "NL03-vless-direct-0.60s"
+        },
+        {
+          "type": "ss",
+          "server": "nl3.example.com",
+          "port": 443,
+          "cipher": "aes-128-gcm",
+          "password": "fixture-nl3",
+          "name": "NL04-ss-direct-3.60s"
+        },
+        {
+          "type": "vmess",
+          "server": "ro1.example.com",
+          "port": 443,
+          "uuid": "22222222-2222-4222-8222-222222222222",
+          "alterId": 0,
+          "cipher": "auto",
+          "name": "RO01-vmess-direct-0.70s"
+        },
+        {
+          "type": "trojan",
+          "server": "old2.example.com",
+          "port": 443,
+          "password": "fixture-old2",
+          "name": "RO02-trojan-direct-1.50s"
+        },
+        {
+          "type": "tuic",
+          "server": "base1.example.com",
+          "port": 8443,
+          "uuid": "11111111-1111-4111-8111-111111111111",
+          "password": "fixture-base1",
+          "name": "DE01-tuic-direct-0.21s"
+        },
+        {
+          "type": "vless",
+          "server": "de1.example.com",
+          "port": 443,
+          "uuid": "11111111-1111-4111-8111-111111111111",
+          "network": "tcp",
+          "name": "DE02-vless-direct-0.22s"
+        },
+        {
+          "type": "wireguard",
+          "server": "de3.example.com",
+          "port": 443,
+          "private_key": "fixture-de3",
+          "address": [
+            "10.9.0.2/32"
+          ],
+          "name": "DE03-wireguard-direct-0.23s"
+        },
+        {
+          "name": "HK01-vless-chain-0.80s",
+          "type": "vless",
+          "server": "chain.example.com",
+          "port": 443,
+          "uuid": "11111111-1111-4111-8111-111111111111",
+          "network": "tcp",
+          "dialer-proxy": "🧱 链路底座"
+        }
+      ],
+      "proxy-groups": [
+        {
+          "name": "🚀 精选节点",
+          "type": "select",
+          "proxies": [
+            "⚡ 自动优选",
+            "🇺🇸 US自动",
+            "🇯🇵 JP自动",
+            "🇭🇰 HK自动",
+            "HK01-vless-direct-0.80s",
+            "NL01-tuic-direct-0.20s",
+            "TW01-vless-manual",
+            "US01-vless-direct-0.11s",
+            "US02-vmess-direct-0.18s",
+            "US03-trojan-direct-0.19s",
+            "JP01-ss-direct-0.15s",
+            "HK02-trojan-direct-0.16s",
+            "HK03-vmess-direct-0.50s",
+            "HK04-vless-direct-1.25s",
+            "NL02-tuic-direct-0.40s",
+            "NL03-vless-direct-0.60s",
+            "NL04-ss-direct-3.60s",
+            "RO01-vmess-direct-0.70s",
+            "RO02-trojan-direct-1.50s",
+            "DE01-tuic-direct-0.21s",
+            "DE02-vless-direct-0.22s",
+            "DE03-wireguard-direct-0.23s",
+            "HK01-vless-chain-0.80s",
+            "BASE0-hysteria2",
+            "BASE1-hysteria2",
+            "BASE2-hysteria2",
+            "BASE0-tuic",
+            "DIRECT"
+          ]
+        },
+        {
+          "name": "⚡ 自动优选",
+          "type": "url-test",
+          "proxies": [
+            "BASE0-hysteria2",
+            "BASE1-hysteria2",
+            "BASE2-hysteria2",
+            "BASE0-tuic",
+            "HK01-vless-direct-0.80s",
+            "NL01-tuic-direct-0.20s",
+            "TW01-vless-manual",
+            "US01-vless-direct-0.11s",
+            "US02-vmess-direct-0.18s",
+            "US03-trojan-direct-0.19s",
+            "JP01-ss-direct-0.15s",
+            "HK02-trojan-direct-0.16s",
+            "HK03-vmess-direct-0.50s",
+            "HK04-vless-direct-1.25s",
+            "NL02-tuic-direct-0.40s",
+            "NL03-vless-direct-0.60s",
+            "NL04-ss-direct-3.60s",
+            "RO01-vmess-direct-0.70s",
+            "RO02-trojan-direct-1.50s",
+            "DE01-tuic-direct-0.21s",
+            "DE02-vless-direct-0.22s",
+            "DE03-wireguard-direct-0.23s",
+            "HK01-vless-chain-0.80s"
+          ],
+          "url": "https://www.gstatic.com/generate_204",
+          "interval": 300,
+          "tolerance": 200
+        },
+        {
+          "name": "🇺🇸 US自动",
+          "type": "url-test",
+          "proxies": [
+            "US01-vless-direct-0.11s",
+            "US02-vmess-direct-0.18s",
+            "US03-trojan-direct-0.19s"
+          ],
+          "url": "https://www.gstatic.com/generate_204",
+          "interval": 300,
+          "tolerance": 200
+        },
+        {
+          "name": "🇯🇵 JP自动",
+          "type": "url-test",
+          "proxies": [
+            "JP01-ss-direct-0.15s"
+          ],
+          "url": "https://www.gstatic.com/generate_204",
+          "interval": 300,
+          "tolerance": 200
+        },
+        {
+          "name": "🇭🇰 HK自动",
+          "type": "url-test",
+          "proxies": [
+            "HK01-vless-direct-0.80s",
+            "HK02-trojan-direct-0.16s",
+            "HK03-vmess-direct-0.50s",
+            "HK04-vless-direct-1.25s",
+            "HK01-vless-chain-0.80s"
+          ],
+          "url": "https://www.gstatic.com/generate_204",
+          "interval": 300,
+          "tolerance": 200
+        },
+        {
+          "name": "🧱 链路底座",
+          "type": "url-test",
+          "proxies": [
+            "BASE0-hysteria2",
+            "BASE1-hysteria2",
+            "BASE2-hysteria2",
+            "BASE0-tuic"
+          ],
+          "url": "https://www.gstatic.com/generate_204",
+          "interval": 120,
+          "tolerance": 150
+        }
+      ],
+      "rules": [
+        "MATCH,DIRECT"
+      ]
+    },
+    "proxies": [
+      "BASE0-hysteria2",
+      "BASE1-hysteria2",
+      "BASE2-hysteria2",
+      "BASE0-tuic",
+      "HK01-vless-direct-0.80s",
+      "NL01-tuic-direct-0.20s",
+      "TW01-vless-manual",
+      "US01-vless-direct-0.11s",
+      "US02-vmess-direct-0.18s",
+      "US03-trojan-direct-0.19s",
+      "JP01-ss-direct-0.15s",
+      "HK02-trojan-direct-0.16s",
+      "HK03-vmess-direct-0.50s",
+      "HK04-vless-direct-1.25s",
+      "NL02-tuic-direct-0.40s",
+      "NL03-vless-direct-0.60s",
+      "NL04-ss-direct-3.60s",
+      "RO01-vmess-direct-0.70s",
+      "RO02-trojan-direct-1.50s",
+      "DE01-tuic-direct-0.21s",
+      "DE02-vless-direct-0.22s",
+      "DE03-wireguard-direct-0.23s",
+      "HK01-vless-chain-0.80s"
+    ],
+    "groups": [
+      {
+        "name": "🚀 精选节点",
+        "type": "select",
+        "proxies": [
+          "⚡ 自动优选",
+          "🇺🇸 US自动",
+          "🇯🇵 JP自动",
+          "🇭🇰 HK自动",
+          "HK01-vless-direct-0.80s",
+          "NL01-tuic-direct-0.20s",
+          "TW01-vless-manual",
+          "US01-vless-direct-0.11s",
+          "US02-vmess-direct-0.18s",
+          "US03-trojan-direct-0.19s",
+          "JP01-ss-direct-0.15s",
+          "HK02-trojan-direct-0.16s",
+          "HK03-vmess-direct-0.50s",
+          "HK04-vless-direct-1.25s",
+          "NL02-tuic-direct-0.40s",
+          "NL03-vless-direct-0.60s",
+          "NL04-ss-direct-3.60s",
+          "RO01-vmess-direct-0.70s",
+          "RO02-trojan-direct-1.50s",
+          "DE01-tuic-direct-0.21s",
+          "DE02-vless-direct-0.22s",
+          "DE03-wireguard-direct-0.23s",
+          "HK01-vless-chain-0.80s",
+          "BASE0-hysteria2",
+          "BASE1-hysteria2",
+          "BASE2-hysteria2",
+          "BASE0-tuic",
+          "DIRECT"
+        ]
+      },
+      {
+        "name": "⚡ 自动优选",
+        "type": "url-test",
+        "proxies": [
+          "BASE0-hysteria2",
+          "BASE1-hysteria2",
+          "BASE2-hysteria2",
+          "BASE0-tuic",
+          "HK01-vless-direct-0.80s",
+          "NL01-tuic-direct-0.20s",
+          "TW01-vless-manual",
+          "US01-vless-direct-0.11s",
+          "US02-vmess-direct-0.18s",
+          "US03-trojan-direct-0.19s",
+          "JP01-ss-direct-0.15s",
+          "HK02-trojan-direct-0.16s",
+          "HK03-vmess-direct-0.50s",
+          "HK04-vless-direct-1.25s",
+          "NL02-tuic-direct-0.40s",
+          "NL03-vless-direct-0.60s",
+          "NL04-ss-direct-3.60s",
+          "RO01-vmess-direct-0.70s",
+          "RO02-trojan-direct-1.50s",
+          "DE01-tuic-direct-0.21s",
+          "DE02-vless-direct-0.22s",
+          "DE03-wireguard-direct-0.23s",
+          "HK01-vless-chain-0.80s"
+        ],
+        "url": "https://www.gstatic.com/generate_204",
+        "interval": 300,
+        "tolerance": 200
+      },
+      {
+        "name": "🇺🇸 US自动",
+        "type": "url-test",
+        "proxies": [
+          "US01-vless-direct-0.11s",
+          "US02-vmess-direct-0.18s",
+          "US03-trojan-direct-0.19s"
+        ],
+        "url": "https://www.gstatic.com/generate_204",
+        "interval": 300,
+        "tolerance": 200
+      },
+      {
+        "name": "🇯🇵 JP自动",
+        "type": "url-test",
+        "proxies": [
+          "JP01-ss-direct-0.15s"
+        ],
+        "url": "https://www.gstatic.com/generate_204",
+        "interval": 300,
+        "tolerance": 200
+      },
+      {
+        "name": "🇭🇰 HK自动",
+        "type": "url-test",
+        "proxies": [
+          "HK01-vless-direct-0.80s",
+          "HK02-trojan-direct-0.16s",
+          "HK03-vmess-direct-0.50s",
+          "HK04-vless-direct-1.25s",
+          "HK01-vless-chain-0.80s"
+        ],
+        "url": "https://www.gstatic.com/generate_204",
+        "interval": 300,
+        "tolerance": 200
+      },
+      {
+        "name": "🧱 链路底座",
+        "type": "url-test",
+        "proxies": [
+          "BASE0-hysteria2",
+          "BASE1-hysteria2",
+          "BASE2-hysteria2",
+          "BASE0-tuic"
+        ],
+        "url": "https://www.gstatic.com/generate_204",
+        "interval": 120,
+        "tolerance": 150
+      }
+    ],
+    "info": {
+      "surv": 28,
+      "bases": [
+        "BASE0-hysteria2",
+        "BASE1-hysteria2",
+        "BASE2-hysteria2",
+        "BASE0-tuic"
+      ],
+      "new_bases": [
+        "BASE1-hysteria2",
+        "BASE2-hysteria2",
+        "BASE0-tuic"
+      ],
+      "dropped": [
+        "BASE7-trojan",
+        "BASE8-ss",
+        "US09-vmess-direct-9.99s"
+      ],
+      "new_direct": [
+        "US01-vless-direct-0.11s",
+        "US02-vmess-direct-0.18s",
+        "US03-trojan-direct-0.19s",
+        "JP01-ss-direct-0.15s",
+        "HK02-trojan-direct-0.16s",
+        "HK03-vmess-direct-0.50s",
+        "HK04-vless-direct-1.25s",
+        "NL02-tuic-direct-0.40s",
+        "NL03-vless-direct-0.60s",
+        "NL04-ss-direct-3.60s",
+        "RO01-vmess-direct-0.70s",
+        "RO02-trojan-direct-1.50s",
+        "DE01-tuic-direct-0.21s",
+        "DE02-vless-direct-0.22s",
+        "DE03-wireguard-direct-0.23s"
+      ],
+      "counts": {
+        "HK": 6,
+        "US": 4,
+        "JP": 2,
+        "SG": 2,
+        "NL": 5,
+        "DE": 4,
+        "RO": 3,
+        "TW": 2
+      },
+      "total": 23
+    }
+  },
+  "summary": "HK:7, US:6, NL:5, DE:4, RO:3, JP:2, SG:2, TW:2"
+}

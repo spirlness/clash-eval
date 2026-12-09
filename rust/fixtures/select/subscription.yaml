@@ -1,0 +1,61 @@
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+proxies:
+- name: BASE0-hysteria2
+  type: hysteria2
+  server: old1.example.com
+  port: 443
+  password: fixture-old1
+  sni: old1.example.com
+- name: BASE7-trojan
+  type: trojan
+  server: old2.example.com
+  port: 443
+  password: fixture-old2
+- name: BASE8-ss
+  type: ss
+  server: dead.example.com
+  port: 443
+  cipher: aes-128-gcm
+  password: fixture-dead
+- name: HK01-vless-direct-0.80s
+  type: vless
+  server: hist-hk.example.com
+  port: 443
+  uuid: 11111111-1111-4111-8111-111111111111
+  network: tcp
+- name: NL01-tuic-direct-0.20s
+  type: tuic
+  server: base2.example.com
+  port: 443
+  uuid: 11111111-1111-4111-8111-111111111111
+  password: fixture-base2
+- name: TW01-vless-manual
+  type: vless
+  server: tw1.example.com
+  port: 443
+  uuid: 11111111-1111-4111-8111-111111111111
+  network: tcp
+- name: US09-vmess-direct-9.99s
+  type: vmess
+  server: dead-direct.example.com
+  port: 443
+  uuid: 22222222-2222-4222-8222-222222222222
+  alterId: 0
+  cipher: auto
+- name: HK01-vless-chain-0.80s
+  type: vless
+  server: chain.example.com
+  port: 443
+  uuid: 11111111-1111-4111-8111-111111111111
+  network: tcp
+  dialer-proxy: 🧱 链路底座
+proxy-groups:
+- name: 🪦 stale-group
+  type: select
+  proxies:
+  - BASE7-trojan
+rules:
+- MATCH,DIRECT

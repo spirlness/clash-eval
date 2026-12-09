@@ -1,0 +1,556 @@
+[
+  {
+    "type": "hysteria2",
+    "server": "hk1.example.com",
+    "port": 443,
+    "password": "fixture-hk1",
+    "sni": "hk1.example.com",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 120,
+    "_exit": "HK",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "vless",
+    "server": "hk2.example.com",
+    "port": 443,
+    "uuid": "11111111-1111-4111-8111-111111111111",
+    "network": "tcp",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 1250,
+    "_exit": "HK",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "trojan",
+    "server": "hk3.example.com",
+    "port": 443,
+    "password": "fixture-hk3",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 160,
+    "_exit": "HK",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "vmess",
+    "server": "hk4.example.com",
+    "port": 8443,
+    "uuid": "22222222-2222-4222-8222-222222222222",
+    "alterId": 0,
+    "cipher": "auto",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 500,
+    "_exit": "HK",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "ss",
+    "server": "hk1.example.com",
+    "port": 443,
+    "cipher": "aes-128-gcm",
+    "password": "fixture-hk1-ss",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 90,
+    "_exit": "HK",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "vless",
+    "server": "us1.example.com",
+    "port": 443,
+    "uuid": "11111111-1111-4111-8111-111111111111",
+    "network": "tcp",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 110,
+    "_exit": "US",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "vmess",
+    "server": "us2.example.com",
+    "port": 443,
+    "uuid": "22222222-2222-4222-8222-222222222222",
+    "alterId": 0,
+    "cipher": "auto",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 180,
+    "_exit": "US",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "trojan",
+    "server": "us3.example.com",
+    "port": 443,
+    "password": "fixture-us3",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 190,
+    "_exit": "US",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "vless",
+    "server": "us4.example.com",
+    "port": 443,
+    "uuid": "11111111-1111-4111-8111-111111111111",
+    "network": "tcp",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 50,
+    "_exit": "US",
+    "_https_ok": false,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "vless",
+    "server": "us5.example.com",
+    "port": 443,
+    "uuid": "11111111-1111-4111-8111-111111111111",
+    "network": "tcp",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 0,
+    "_exit": "US",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "hysteria2",
+    "server": "jp1.example.com",
+    "port": 443,
+    "password": "fixture-jp1",
+    "sni": "jp1.example.com",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 130,
+    "_exit": "JP",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "ss",
+    "server": "jp2.example.com",
+    "port": 443,
+    "cipher": "aes-128-gcm",
+    "password": "fixture-jp2",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 150,
+    "_exit": "JP",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "vless",
+    "server": "sg1.example.com",
+    "port": 443,
+    "uuid": "11111111-1111-4111-8111-111111111111",
+    "network": "tcp",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 170,
+    "_exit": "SG",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "vmess",
+    "server": "sg2.example.com",
+    "port": 443,
+    "uuid": "22222222-2222-4222-8222-222222222222",
+    "alterId": 0,
+    "cipher": "auto",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 175,
+    "_exit": "SG",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "tuic",
+    "server": "nl1.example.com",
+    "port": 443,
+    "uuid": "11111111-1111-4111-8111-111111111111",
+    "password": "fixture-nl1",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 400,
+    "_exit": "NL",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "vless",
+    "server": "nl2.example.com",
+    "port": 443,
+    "uuid": "11111111-1111-4111-8111-111111111111",
+    "network": "tcp",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 600,
+    "_exit": "NL",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "ss",
+    "server": "nl3.example.com",
+    "port": 443,
+    "cipher": "aes-128-gcm",
+    "password": "fixture-nl3",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 3600,
+    "_exit": "NL",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "vless",
+    "server": "nl4.example.com",
+    "port": 443,
+    "uuid": "11111111-1111-4111-8111-111111111111",
+    "network": "tcp",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 4100,
+    "_exit": "NL",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "tuic",
+    "server": "base2.example.com",
+    "port": 443,
+    "uuid": "11111111-1111-4111-8111-111111111111",
+    "password": "fixture-base2",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 200,
+    "_exit": "NL",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "tuic",
+    "server": "base1.example.com",
+    "port": 8443,
+    "uuid": "11111111-1111-4111-8111-111111111111",
+    "password": "fixture-base1",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 210,
+    "_exit": "DE",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "vless",
+    "server": "de1.example.com",
+    "port": 443,
+    "uuid": "11111111-1111-4111-8111-111111111111",
+    "network": "tcp",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 220,
+    "_exit": "DE",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "trojan",
+    "server": "de2.example.com",
+    "port": 443,
+    "password": "fixture-de2",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 240,
+    "_exit": "DE",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "wireguard",
+    "server": "de3.example.com",
+    "port": 443,
+    "private_key": "fixture-de3",
+    "address": [
+      "10.9.0.2/32"
+    ],
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 225,
+    "_exit": "DE",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "vmess",
+    "server": "ro1.example.com",
+    "port": 443,
+    "uuid": "22222222-2222-4222-8222-222222222222",
+    "alterId": 0,
+    "cipher": "auto",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 700,
+    "_exit": "RO",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "hysteria2",
+    "server": "ro2.example.com",
+    "port": 443,
+    "password": "fixture-ro2",
+    "sni": "ro2.example.com",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 4500,
+    "_exit": "RO",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "hysteria2",
+    "server": "old1.example.com",
+    "port": 443,
+    "password": "fixture-old1",
+    "sni": "old1.example.com",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 500,
+    "_exit": "US",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "trojan",
+    "server": "old2.example.com",
+    "port": 443,
+    "password": "fixture-old2",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 1500,
+    "_exit": "RO",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "vless",
+    "server": "hist-hk.example.com",
+    "port": 443,
+    "uuid": "11111111-1111-4111-8111-111111111111",
+    "network": "tcp",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 700,
+    "_exit": "HK",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "vless",
+    "server": "tw1.example.com",
+    "port": 443,
+    "uuid": "11111111-1111-4111-8111-111111111111",
+    "network": "tcp",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 900,
+    "_exit": "TW",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "hysteria2",
+    "server": "old1.example.com",
+    "port": 8443,
+    "password": "fixture-old1-extra",
+    "sni": "old1.example.com",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 180,
+    "_exit": "TW",
+    "_https_ok": true,
+    "_https": {
+      "gstatic": 204,
+      "google": 204,
+      "cf": 200
+    }
+  },
+  {
+    "type": "vless",
+    "server": "ghost.example.com",
+    "port": 443,
+    "uuid": "11111111-1111-4111-8111-111111111111",
+    "network": "tcp",
+    "_src": "fixture",
+    "_why": "https",
+    "_tcp_ms": 30,
+    "_best": 100,
+    "_exit": "HK"
+  }
+]
