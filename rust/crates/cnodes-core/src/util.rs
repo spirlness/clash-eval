@@ -1,0 +1,296 @@
+//! 通用小工具：日志、JSON/YAML 读写、时间戳、节点键。
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+use anyhow::{bail, Result};
+use serde_json::{Map, Value};
+
+use crate::types::Node;
+
+static LOG_FILE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn log_file() -> &'static Mutex<Option<PathBuf>> {
+    LOG_FILE.get_or_init(|| Mutex::new(None))
+}
+
+/// 设置日志文件；传 `None` 关闭文件日志。
+pub fn set_log(path: Option<&Path>) {
+    let chosen = path.map(|p| p.to_path_buf());
+    if let Some(p) = &chosen {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    *log_file().lock().unwrap_or_else(|e| e.into_inner()) = chosen;
+}
+
+/// 打印一行带时间戳的日志，并追加到日志文件。
+pub fn log(msg: impl AsRef<str>) {
+    let line = format!(
+        "[{}] {}",
+        chrono::Local::now().format("%H:%M:%S"),
+        msg.as_ref()
+    );
+    println!("{line}");
+    let _ = std::io::stdout().flush();
+    let guard = log_file().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(path) = guard.as_ref() {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
+pub fn now_tag() -> String {
+    chrono::Local::now().format("%Y%m%d-%H%M").to_string()
+}
+
+pub fn stamp() -> String {
+    chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
+}
+
+pub fn today() -> String {
+    chrono::Local::now().format("%Y%m%d").to_string()
+}
+
+/// 读取 JSON；文件不存在时返回 `default`，解析失败时报错（与 Python 一致）。
+pub fn read_json(path: &Path, default: Value) -> Result<Value> {
+    if !path.exists() {
+        return Ok(default);
+    }
+    let text = std::fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// 原子写入 JSON（先写 `.tmp` 再替换）。
+pub fn write_json(path: &Path, obj: &Value) -> Result<PathBuf> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = tmp_path(path);
+    let text = serde_json::to_string_pretty(obj)?;
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(path.to_path_buf())
+}
+
+/// 读取 YAML 并转换成 JSON 值。
+pub fn load_yaml(path: &Path) -> Result<Value> {
+    let text = std::fs::read_to_string(path)?;
+    let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text)?;
+    yaml_to_json(value)
+}
+
+/// 原子写入 YAML。
+pub fn dump_yaml(path: &Path, obj: &Value) -> Result<PathBuf> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = tmp_path(path);
+    std::fs::write(&tmp, yaml_text(obj)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(path.to_path_buf())
+}
+
+/// YAML 文本（保留键顺序、UTF-8）。
+pub fn yaml_text(obj: &Value) -> Result<String> {
+    Ok(serde_yaml_ng::to_string(obj)?)
+}
+
+fn tmp_path(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.tmp", path.display()))
+}
+
+fn yaml_to_json(value: serde_yaml_ng::Value) -> Result<Value> {
+    use serde_yaml_ng::Value as Y;
+    Ok(match value {
+        Y::Null => Value::Null,
+        Y::Bool(b) => Value::Bool(b),
+        Y::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Value::from(i)
+            } else if let Some(u) = n.as_u64() {
+                Value::from(u)
+            } else if let Some(f) = n.as_f64() {
+                Value::from(f)
+            } else {
+                Value::Null
+            }
+        }
+        Y::String(s) => Value::String(s),
+        Y::Sequence(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(yaml_to_json(item)?);
+            }
+            Value::Array(out)
+        }
+        Y::Mapping(mapping) => {
+            let mut out: Map<String, Value> = Map::new();
+            for (key, item) in mapping {
+                let key = match key {
+                    Y::String(s) => s,
+                    Y::Number(n) => n.to_string(),
+                    Y::Bool(b) => b.to_string(),
+                    Y::Null => "null".to_string(),
+                    other => bail!("不支持的 YAML 键类型：{other:?}"),
+                };
+                out.insert(key, yaml_to_json(item)?);
+            }
+            Value::Object(out)
+        }
+        Y::Tagged(tagged) => yaml_to_json(tagged.value)?,
+    })
+}
+
+/// 端点键：`(server.lower(), port)`。
+pub fn endpoint_key(node: &Node) -> (String, i64) {
+    (
+        node.get("server")
+            .map(value_string)
+            .unwrap_or_default()
+            .to_lowercase(),
+        node.get("port").and_then(value_i64).unwrap_or(0),
+    )
+}
+
+/// 凭据键：`(type, server.lower(), port, uuid or password)`。
+pub fn identity_key(node: &Node) -> (String, String, i64, String) {
+    let credential = ["uuid", "password"]
+        .iter()
+        .find_map(|key| node.get(*key).filter(|v| truthy(v)).map(value_string))
+        .unwrap_or_default();
+    (
+        node.get("type").map(value_string).unwrap_or_default(),
+        node.get("server")
+            .map(value_string)
+            .unwrap_or_default()
+            .to_lowercase(),
+        node.get("port").and_then(value_i64).unwrap_or(0),
+        credential,
+    )
+}
+
+/// 去掉 `_` 前缀的流水线元数据。
+pub fn strip_meta(node: &Node) -> Node {
+    node.iter()
+        .filter(|(key, _)| !key.starts_with('_'))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// Python 真值语义（与 `config::truthy` 相同）。
+pub fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+/// 把 JSON 标量转成字符串，近似 Python 的 `str()`。
+pub fn value_string(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Null => "None".to_string(),
+        Value::Bool(b) => {
+            if *b {
+                "True".to_string()
+            } else {
+                "False".to_string()
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+/// 把 JSON 值转成整数，近似 Python 的 `int()`。
+pub fn value_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .or_else(|| s.trim().parse::<f64>().ok().map(|f| f as i64)),
+        Value::Bool(b) => Some(if *b { 1 } else { 0 }),
+        _ => None,
+    }
+}
+
+/// 把 JSON 值转成浮点数。
+pub fn value_f64(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 节点字段快捷读取（与 Python `p.get(...)` 对齐）
+// ---------------------------------------------------------------------------
+
+pub fn nstr<'a>(node: &'a Node, key: &str) -> Option<&'a str> {
+    match node.get(key) {
+        Some(Value::String(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+pub fn nstr_or(node: &Node, key: &str, default: &str) -> String {
+    nstr(node, key).unwrap_or(default).to_string()
+}
+
+pub fn ni64(node: &Node, key: &str) -> Option<i64> {
+    node.get(key).and_then(value_i64)
+}
+
+pub fn ni64_or(node: &Node, key: &str, default: i64) -> i64 {
+    ni64(node, key).unwrap_or(default)
+}
+
+pub fn nf64_or(node: &Node, key: &str, default: f64) -> f64 {
+    node.get(key).and_then(value_f64).unwrap_or(default)
+}
+
+pub fn nbool(node: &Node, key: &str) -> bool {
+    node.get(key).map(truthy).unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// 杂项
+// ---------------------------------------------------------------------------
+
+pub fn chunks<T>(items: &[T], size: usize) -> impl Iterator<Item = &[T]> {
+    items.chunks(size.max(1))
+}
+
+pub fn human_bytes(n: u64) -> String {
+    let mut value = n as f64;
+    for unit in ["B", "KB", "MB", "GB"] {
+        if value < 1024.0 || unit == "GB" {
+            return format!("{value:.1}{unit}");
+        }
+        value /= 1024.0;
+    }
+    format!("{value:.1}GB")
+}
+
+pub fn sleep_until(deadline: Instant) {
+    let now = Instant::now();
+    if deadline > now {
+        std::thread::sleep(deadline - now);
+    }
+}

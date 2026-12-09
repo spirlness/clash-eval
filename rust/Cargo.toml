@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = ["crates/cnodes-core", "crates/cnodes-cli"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+ipnet = "2"
+percent-encoding = "2"
+qrcode = "0.14"
+rayon = "1"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
+tiny_http = "0.12"
+url = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+lto = "thin"
