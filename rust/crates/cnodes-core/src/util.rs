@@ -6,6 +6,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use anyhow::{bail, Result};
+use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::types::Node;
@@ -114,8 +115,107 @@ pub fn dump_yaml(path: &Path, obj: &Value) -> Result<PathBuf> {
 }
 
 /// YAML 文本（保留键顺序、UTF-8）。
+///
+/// serde_yaml_ng 按 YAML 1.2 决定标量引号：字符串 `off`/`yes`/`1_000` 会被写成
+/// 裸标量，而 PyYAML（YAML 1.1）会把它们解析成布尔/数字。Python 版仍是线上入口，
+/// 下一天构建会重新读回订阅；若读到 `find-process-mode: false`，mihomo 会直接报
+/// `invalid find process mode`。因此这里对**字符串**节点复现 PyYAML 的引号规则：
+///
+/// 1. 先把会歧义的字符串换成唯一占位符（布尔/数字等非字符串标量不受影响）；
+/// 2. 序列化后再把占位符替换成单引号标量。
 pub fn yaml_text(obj: &Value) -> Result<String> {
-    Ok(serde_yaml_ng::to_string(obj)?)
+    let mut prepared = obj.clone();
+    let nonce = format!(
+        "cnodesq{}{:x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let mut quotes: Vec<(String, String)> = Vec::new();
+    quote_ambiguous_strings(&mut prepared, &nonce, &mut quotes);
+
+    let mut text = serde_yaml_ng::to_string(&prepared)?;
+    for (token, quoted) in quotes {
+        if text.matches(&token).count() != 1 {
+            bail!("YAML 引号占位符冲突：{token}");
+        }
+        text = text.replace(&token, &quoted);
+    }
+    Ok(text)
+}
+
+/// 递归把 YAML 1.1 会解析成非字符串的字符串值/键替换成占位符。
+fn quote_ambiguous_strings(value: &mut Value, nonce: &str, quotes: &mut Vec<(String, String)>) {
+    match value {
+        Value::String(text) => {
+            if yaml11_ambiguous(text) {
+                *text = push_quote(nonce, quotes, text);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                quote_ambiguous_strings(item, nonce, quotes);
+            }
+        }
+        Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (key, mut item) in old {
+                quote_ambiguous_strings(&mut item, nonce, quotes);
+                let key = if yaml11_ambiguous(&key) {
+                    push_quote(nonce, quotes, &key)
+                } else {
+                    key
+                };
+                map.insert(key, item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 登记一处替换，返回占位符文本。
+fn push_quote(nonce: &str, quotes: &mut Vec<(String, String)>, text: &str) -> String {
+    let token = format!("{nonce}_{}", quotes.len());
+    quotes.push((token.clone(), format!("'{}'", text.replace('\'', "''"))));
+    token
+}
+
+/// 字符串若会被 PyYAML（YAML 1.1）解析成布尔/数字/日期/空值，返回 true。
+fn yaml11_ambiguous(text: &str) -> bool {
+    static INT_RE: OnceLock<Regex> = OnceLock::new();
+    static FLOAT_RE: OnceLock<Regex> = OnceLock::new();
+    static DATE_RE: OnceLock<Regex> = OnceLock::new();
+
+    let lower = text.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "" | "y" | "yes" | "n" | "no" | "true" | "false" | "on" | "off" | "~" | "null"
+    ) {
+        return true;
+    }
+    let int_re = INT_RE.get_or_init(|| {
+        Regex::new(
+            r"^[-+]?(0b[01_]+|0[0-7_]+|0x[0-9a-fA-F_]+|0|[1-9][0-9_]*|[1-9][0-9_]*(:[0-5]?[0-9])+)$",
+        )
+        .expect("内置整数正则必须合法")
+    });
+    let float_re = FLOAT_RE.get_or_init(|| {
+        Regex::new(
+            r"^[-+]?((\.[0-9]+|[0-9][0-9_]*\.[0-9_]*)([eE][-+]?[0-9]+)?|[0-9][0-9_]*(:[0-5]?[0-9])+\.[0-9_]*)$",
+        )
+        .expect("内置浮点正则必须合法")
+    });
+    let special_float = matches!(lower.as_str(), ".inf" | "+.inf" | "-.inf" | ".nan");
+    // PyYAML 的时间戳：2001-12-15 或 2001-12-15 2:59:43.10 -5
+    let date_re = DATE_RE.get_or_init(|| {
+        Regex::new(
+            r"^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(([Tt]|[ \t]+)[0-9]{1,2}:[0-9]{2}:[0-9]{2}.*)?$",
+        )
+        .expect("内置日期正则必须合法")
+    });
+    special_float || int_re.is_match(text) || float_re.is_match(text) || date_re.is_match(text)
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
@@ -306,5 +406,56 @@ pub fn sleep_until(deadline: Instant) {
     let now = Instant::now();
     if deadline > now {
         std::thread::sleep(deadline - now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn roundtrip(value: &Value) -> Value {
+        let text = yaml_text(value).expect("生成 YAML");
+        let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).expect("YAML 可解析");
+        yaml_to_json(parsed).expect("转 JSON")
+    }
+
+    #[test]
+    fn quotes_yaml11_ambiguous_strings_but_not_scalars() {
+        let value = json!({
+            "find-process-mode": "off",
+            "port": 443,
+            "enabled": true,
+            "name": "443",
+            "empty": "",
+            "date": "2026-12-09",
+            "items": ["on", "plain"],
+        });
+        let text = yaml_text(&value).expect("生成 YAML");
+        assert!(text.contains("find-process-mode: 'off'"), "{text}");
+        assert!(text.contains("port: 443"), "{text}");
+        assert!(text.contains("enabled: true"), "{text}");
+        assert!(text.contains("name: '443'"), "{text}");
+        assert!(text.contains("empty: ''"), "{text}");
+        assert!(text.contains("date: '2026-12-09'"), "{text}");
+        assert!(text.contains("- 'on'"), "{text}");
+        assert!(text.contains("- plain"), "{text}");
+        assert_eq!(roundtrip(&value), value);
+    }
+
+    #[test]
+    fn quotes_ambiguous_keys_and_keeps_order() {
+        let value = json!({"off": 1, "z": 2, "a": 3});
+        let text = yaml_text(&value).expect("生成 YAML");
+        assert!(text.contains("'off': 1"), "{text}");
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(lines[0].starts_with("'off':"), "{text}");
+        assert!(lines[1].starts_with("z:"), "{text}");
+        assert!(lines[2].starts_with("a:"), "{text}");
+        assert_eq!(roundtrip(&value), value);
     }
 }
