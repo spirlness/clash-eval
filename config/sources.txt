@@ -72,3 +72,8 @@ learnli_us	https://github.com/learnLi/free-nodes/releases/latest/download/list.m
 freeharbor	https://raw.githubusercontent.com/Leechuihui/FreeHarbor/main/sub/all.txt
 snakem982	https://raw.githubusercontent.com/snakem982/proxypool/main/source/clash-meta-2.yaml
 radarhub	https://radarhub.top/clash.yaml
+
+# proxypool 类项目（预聚合/预筛选节点）只作为候选源：仍须重新 scan/verify，不直接下发。
+# 下面补两个项目的 URI 产物，与上面的 Clash YAML 互为补充；重复端点由 pool 去重。
+snakem982_uri	https://raw.githubusercontent.com/snakem982/proxypool/main/source/v2ray-2.txt
+yy1588_uri	https://raw.githubusercontent.com/yy1588133/proxy-pool/main/v2ray.txt

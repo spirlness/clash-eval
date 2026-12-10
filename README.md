@@ -84,6 +84,10 @@ verified.json                 只有 _https_ok=true 才允许下发
 在 `config/settings.yaml` 设置 `subs_check.enabled: true` 与 `subs_check.exe` 后，
 `maintain` 会自动执行；手动只跑这一步用 `.\cnodes.cmd subs-check --run <run>`。
 
+所有源（包括 proxypool / 聚合项目）都只是**候选源**：它们自己的“可用”结论不参与
+下发，必须重新 `pool → scan → verify`。各项目的入口、边界与新增源的方法见
+[docs/SOURCES.md](docs/SOURCES.md)。
+
 ## 目录结构
 
 ```
@@ -108,6 +112,7 @@ clash-eval/
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：分层、模块边界、数据契约、选点策略、不变量
 - [docs/RUNBOOK.md](docs/RUNBOOK.md)：日常运维、下发与回滚、排障、配置键
+- [docs/SOURCES.md](docs/SOURCES.md)：候选源与 proxypool 类项目、新增源的方法
 - [rust/README.md](rust/README.md)：实现说明与设计决策
 
 ## 注意

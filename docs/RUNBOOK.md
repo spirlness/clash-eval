@@ -67,6 +67,13 @@
 - 它默认监听 `127.0.0.1:18199`；若端口被另一个 subs-check 占用，本阶段会失败但不影响维护。
 - 它自己的测活标准比本项目宽松（单站 HTTPS 2xx），只作为候选预筛。
 
+### 候选源（含 proxypool 类项目）
+
+`config/sources.txt` 里的一切都只是候选源：公开订阅、聚合项目、proxypool 的
+预筛选产物都一样，最终能否下发只看本项目的 `scan` / `verify`（`_https_ok`）。
+proxypool 类项目的入口、YAML/URI 并行拉取的方式、以及为什么 HTTP 代理 IP 池
+（如 `jhao104/proxy_pool`）不能作为节点源，见 [SOURCES.md](SOURCES.md)。
+
 ## 只更新手机端
 
 ```powershell

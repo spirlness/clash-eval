@@ -235,7 +235,8 @@ Ctrl-C 时先终止 subs-check 再恢复；它不启动临时内核，也不碰�
 
 - 新协议：`parsing::TYPES`、URI 解析、`parsing::is_valid` 必填字段、`sanitize::clean_node`、
   `build_phone::builder_for`、`select::PHONE_TYPES` 与 `select::BASE_RANK` 全部同步。
-- 新源：追加到 `config/sources.txt`，无需改代码。
+- 新源：追加到 `config/sources.txt`，无需改代码。所有源（含 proxypool / 聚合项目）
+  只提供候选，必须重新 `pool → scan → verify`；入口清单与边界见 [SOURCES.md](SOURCES.md)。
 - 宽口径候选：`subs_check.enabled` 打开后，`maintain` 在 fetch 与 pool 之间运行
   `subscheck::run`；它按项目不变量关闭/恢复 TUN，输出只进本轮目录。新增其它外部
   发现器时沿用这个边界：只产出候选文件，不参与 verify/apply。
