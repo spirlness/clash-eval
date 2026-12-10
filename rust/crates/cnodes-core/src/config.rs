@@ -49,20 +49,6 @@ const DEFAULTS_JSON: &str = r#"{
     "workers": 6,
     "timeout": 30
   },
-  "subs_check": {
-    "enabled": false,
-    "exe": "",
-    "workdir": "",
-    "timeout_seconds": 900,
-    "concurrent": 50,
-    "success_limit": 300,
-    "node_types": ["ss", "vmess", "vless", "trojan", "hysteria2", "tuic"],
-    "check_timeout_ms": 5000,
-    "alive_test_url": "https://www.gstatic.com/generate_204",
-    "listen_port": 18199,
-    "sub_urls_concurrent": 20,
-    "sub_urls_retry": 1
-  },
   "scan": {
     "tcp_workers": 200,
     "tcp_timeout": 2.2,

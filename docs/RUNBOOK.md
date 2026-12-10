@@ -5,7 +5,6 @@
 免费节点寿命通常以天计：
 
 - **每天**：`fetch → pool → scan → verify → build-phone`（或 `maintain`），确认手机端可用。
-  启用 `subs_check` 后，`maintain` 会在 fetch 之后多跑一步宽口径候选发现。
 - **每 1–3 天**：verify 结果满意时 `build-pc --apply`（或 `maintain --apply`）替换电脑端。
 - **每周**：看一眼 `status` 与 `data/runs` 体积，清理过旧运行目录。
 
@@ -37,35 +36,11 @@
 `build-pc --apply` 需要 Clash Verge 正在运行（热加载走控制器）。
 
 参考耗时（随配置与网络变化）：TCP 1–3 分钟；握手 + 复测 5–15 分钟；出口查询
-约 1–2 秒/节点；真实流量验证 5–8 秒/节点。启用 subs-check 时额外 2–8 分钟
-（`success_limit` 达到后提前停止，最长受 `timeout_seconds` 约束）。
+约 1–2 秒/节点；真实流量验证 5–8 秒/节点。
 
 按国家扫描：先 `.\cnodes.cmd geo --country HK`，再 `.\cnodes.cmd scan --country HK`。
 
 复现旧结果：读取型命令加 `--run <名称>`；`fetch` / `maintain` 总是新建运行目录。
-
-### 宽口径候选（可选 subs-check）
-
-`subs-check` 是第三方候选发现器：它按同一批源做一遍全量测活，把存活节点写回
-本轮 `<run>/sources/subs-check.yaml`。本项目仍会用 `scan` / `verify` 重新验证，
-所以它的结果只增加候选，不直接影响下发。
-
-```powershell
-# config/settings.yaml: subs_check.enabled: true, subs_check.exe: data/external/subs-check/subs-check.exe
-.\cnodes.cmd subs-check --run <run>   # 只补候选；之后照常 pool/scan/verify
-.\cnodes.cmd maintain                # 自动：fetch → subs-check → pool → ...
-```
-
-运行前会读取 TUN 原状态并关闭，控制探测通过后才启动；结束、报错或 Ctrl-C 都会
-按原状态恢复。订阅下载复用 `network.proxy`，节点测活由 subs-check 自建直连客户端。
-输出与缓存只写 `<run>/subs-check/`，不接触线上订阅。该阶段失败只记 `warning`，维护
-继续使用已下载的原始源。
-
-注意：
-
-- subs-check 必须单独下载到 `data/external/subs-check/`（不入库）；升级时替换 exe 即可。
-- 它默认监听 `127.0.0.1:18199`；若端口被另一个 subs-check 占用，本阶段会失败但不影响维护。
-- 它自己的测活标准比本项目宽松（单站 HTTPS 2xx），只作为候选预筛。
 
 ### 候选源（含 proxypool 类项目）
 
@@ -198,18 +173,6 @@ netstat -ano | findstr "9099 7893"
 关闭自己遗留的实例，或修改 `settings.yaml` 的 `temp_core.port` / `mixed_port`。
 端口预检在启动前完成，避免误用残留内核。
 
-### subs-check 阶段失败
-
-`summary.json` 里 `subs_check` 为 `warning` 时维护本身仍会继续，查看：
-
-- `<run>/logs/subs-check.log`：配置、源数量、检测结果与报错；
-- `<run>/subs-check/config.yaml`：本轮生成的配置（含 `sub-urls` 与 `output-dir`）；
-- 端口 18199 是否已被另一个 subs-check 占用：`netstat -ano | findstr 18199`；
-- `subs_check.exe` 路径是否仍存在，以及 `subs_check.timeout_seconds` 是否过短。
-
-该阶段失败不会阻断 pool/scan/verify；修复后单独跑 `.\cnodes.cmd subs-check --run <run>`
-即可补齐候选。
-
 ### 控制器 401 / 不可达
 
 - 401：`config/settings.yaml` 的 `clash.secret` 与 Clash Verge 的外部控制器密钥不一致。
@@ -265,14 +228,6 @@ Get-ChildItem data\runs | Where-Object { $_.Name -lt "20261201" } | Remove-Item 
 | `network.proxy` / `network.fetch_proxy_first` | `http://127.0.0.1:7897` / `true` | 下载代理与失败回退直连 |
 | `network.control_target` / `network.control_min_ms` | `1.2.3.4:443` / `1500` | 控制探测目标与阈值 |
 | `fetch.workers` / `fetch.timeout` | `6` / `30` | 源下载并发与超时 |
-| `subs_check.enabled` | `false` | 是否在 `maintain` 中运行 subs-check 宽口径候选 |
-| `subs_check.exe` / `subs_check.workdir` | 空 | subs-check 可执行文件；`workdir` 为空时用 exe 所在目录 |
-| `subs_check.timeout_seconds` / `concurrent` | `900` / `50` | 子进程总超时与测活并发 |
-| `subs_check.success_limit` | `300` | 找到多少存活节点后停止（0 为不限制；控制单轮时长与候选量） |
-| `subs_check.node_types` | `ss,vmess,vless,trojan,hysteria2,tuic` | 只让 subs-check 测这些协议；`http`/`anytls`/`wireguard` 本项目不支持，直接排除 |
-| `subs_check.sub_urls_concurrent` / `sub_urls_retry` | `20` / `1` | 订阅下载并发与重试次数 |
-| `subs_check.check_timeout_ms` / `alive_test_url` | `5000` / `https://www.gstatic.com/generate_204` | 单节点测活超时与测活 URL |
-| `subs_check.listen_port` | `18199` | subs-check 本地 HTTP 端口（仅绑定 127.0.0.1） |
 | `scan.tcp_workers` / `scan.tcp_timeout` | `200` / `2.2` | TCP 探测并发与超时 |
 | `scan.handshake_workers` / `scan.refine_workers` | `80` / `24` | 握手与复测并发 |
 | `scan.delay_timeout` / `scan.refine_rounds` | `6000` / `2` | 单轮延迟超时与复测轮数 |
@@ -296,16 +251,13 @@ Get-ChildItem data\runs | Where-Object { $_.Name -lt "20261201" } | Remove-Item 
 3. 复制 `config/settings.example.yaml` 为 `config/settings.yaml`，填写 `clash.*` 与
    `paths.*`（`paths.backup` 可选）。
 4. `.\cnodes.cmd status` 应能看到订阅、控制器、手机端三块信息。
-5. 可选：把 `subs-check.exe` 放到 `data/external/subs-check/`，在 `settings.yaml`
-   打开 `subs_check.enabled`；不启用不影响主流程。
-6. `.\cnodes.cmd fetch` 开始第一次抓取。
+5. `.\cnodes.cmd fetch` 开始第一次抓取。
 
 ## 维护检查清单
 
 - [ ] `status` 三块都正常（订阅可读、控制器可达、端口监听）
 - [ ] `status --check` 退出码为 0（无人值守场景）
 - [ ] 最新运行存在 `summary.json`，`status`、`failed_stage` 与日志一致
-- [ ] 启用 subs-check 时，`summary.json` 的 `subs_check` 阶段为 `success`（`warning` 不阻断维护，但应查明原因）
 - [ ] `ops status` 中两个任务均为 `Ready`（安装过计划任务时）
 - [ ] `verify` 通过数 ≥ 本次 `build-phone` 实际生成条数（默认配置上限 8）
 - [ ] `build-phone` 输出的节点均来自 `verified.json` 的 `_https_ok`
