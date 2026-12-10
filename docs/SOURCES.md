@@ -31,9 +31,11 @@ proxypool 类项目即使已经做过测活，也只当作**预筛选建议**，
   `verified.json` 的 `_https_ok` 为准。
 - 不直接下发：`build-pc` / `build-phone` 不读取 proxypool 的结论，只读本项目的
   扫描/验证结果。
-- **HTTP 代理 IP 池不是节点源**：`jhao104/proxy_pool`、`Python3WebSpider/ProxyPool`
-  等产出的是 HTTP 代理 `IP:port`，不是 Clash/mihomo 节点；本项目不支持也不下发
-  `http` 明文代理，不要把它们加入 `config/sources.txt`。
+- **HTTP 代理 IP 池不是本项目的节点源**：`jhao104/proxy_pool`、`Python3WebSpider/ProxyPool`
+  等产出的是 HTTP 代理 `IP:port`，由自己的 Web UI/API 发布，没有订阅文件。Clash/mihomo
+  本身支持 `type: http`，但本项目的 `parsing::TYPES`、`sanitize`、`select` 与
+  `build-phone::builder_for` 都不含该类型，写进清单只会在 `pool` 被静默过滤；且这类
+  代理寿命以分钟计、多为无主明文代理，不适合作为下发节点，不要加入 `config/sources.txt`。
 - 只读上游：不在本项目里运行 proxypool 服务，也不依赖其 Web UI/API；只拉取其
   公开产物文件。
 
