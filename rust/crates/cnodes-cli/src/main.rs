@@ -6,11 +6,11 @@ use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use cnodes_core::types::{
     BuildPcArgs, BuildPhoneArgs, Config, FetchArgs, GeoArgs, MaintainArgs, PoolArgs, ScanArgs,
-    ServeArgs, StatusArgs, VerifyArgs,
+    ServeArgs, StatusArgs, SubsCheckArgs, VerifyArgs,
 };
 use cnodes_core::{
     build_pc, build_phone, config as config_mod, geo, ops, pool, scan, scheduler, server,
-    sources as sources_mod, state, status, util, verify,
+    sources as sources_mod, state, status, subscheck, util, verify,
 };
 
 #[derive(Debug, Parser)]
@@ -60,6 +60,12 @@ enum Command {
         /// 统计并提示该国家候选数，如 HK
         #[arg(long)]
         country: Option<String>,
+    },
+    /// 运行 subs-check 宽口径候选发现，并把结果写入运行目录 sources/
+    SubsCheck {
+        /// 运行目录名（默认最近一次；使用其中的 sources.txt）
+        #[arg(long)]
+        run: Option<String>,
     },
     /// 直连扫描（TCP + 握手 + 出口）
     Scan {
@@ -194,6 +200,7 @@ fn dispatch(cfg: &Config, command: Command, config_path: Option<&std::path::Path
         ),
         Command::Pool { run, dir, base } => cmd_pool(cfg, PoolArgs { run, dir, base }),
         Command::Geo { run, country } => cmd_geo(cfg, GeoArgs { run, country }),
+        Command::SubsCheck { run } => cmd_subscheck(cfg, SubsCheckArgs { run }),
         Command::Scan {
             run,
             country,
@@ -306,6 +313,27 @@ fn cmd_geo(cfg: &Config, args: GeoArgs) -> Result<()> {
     Ok(())
 }
 
+fn cmd_subscheck(cfg: &Config, args: SubsCheckArgs) -> Result<()> {
+    let run = state::get_run(cfg, args.run.as_deref())?;
+    std::fs::create_dir_all(run.logs())?;
+    util::set_log(Some(&run.log_path("subscheck")));
+    let copied = run.file("sources.txt");
+    let src_file = if copied.exists() {
+        copied
+    } else {
+        sources_file(cfg, None)
+    };
+    let items = sources_mod::load_sources(&src_file);
+    let info = subscheck::run(cfg, &run, &items)?;
+    if info.enabled {
+        util::log(format!(
+            "subs-check 完成：输出 {} 条，基础校验通过 {} 条",
+            info.nodes, info.supported
+        ));
+    }
+    Ok(())
+}
+
 fn cmd_scan(cfg: &Config, args: ScanArgs) -> Result<()> {
     let run = state::get_run(cfg, args.run.as_deref())?;
     util::set_log(Some(&run.log_path("scan")));
@@ -357,7 +385,7 @@ fn cmd_maintain(cfg: &Config, args: MaintainArgs) -> Result<()> {
             Ok(sources_mod::load_sources(&src_file))
         })?;
 
-        util::log(format!("[1/6] 下载 {} 个源", items.len()));
+        util::log(format!("[1/7] 下载 {} 个源", items.len()));
         let fetched = summary.stage(&run, "fetch", || {
             sources_mod::fetch_all(cfg, &items, &run.file("sources"), None)
         })?;
@@ -365,17 +393,24 @@ fn cmd_maintain(cfg: &Config, args: MaintainArgs) -> Result<()> {
         summary.counts.fetched_fail = fetched.fail;
         summary.counts.fetched_bytes = fetched.bytes;
 
-        util::log("[2/6] 解析候选池");
+        util::log("[2/7] 宽口径候选（subs-check）");
+        if let Some(info) =
+            summary.stage_best_effort(&run, "subs_check", || subscheck::run(cfg, &run, &items))
+        {
+            summary.counts.subs_check_nodes = info.supported;
+        }
+
+        util::log("[3/7] 解析候选池");
         let pool_info =
             summary.stage(&run, "pool", || pool::run(cfg, &run, &PoolArgs::default()))?;
         summary.counts.pool_new = pool_info.new;
         summary.counts.pool_union = pool_info.union;
 
-        util::log("[3/6] 直连扫描");
+        util::log("[4/7] 直连扫描");
         let scanned = summary.stage(&run, "scan", || scan::run(cfg, &run, &ScanArgs::default()))?;
         summary.counts.scanned = scanned.len();
 
-        util::log("[4/6] 真实流量验证");
+        util::log("[5/7] 真实流量验证");
         let verified = summary.stage(&run, "verify", || {
             verify::run(cfg, &run, &VerifyArgs::default())
         })?;
@@ -385,13 +420,13 @@ fn cmd_maintain(cfg: &Config, args: MaintainArgs) -> Result<()> {
             .filter(|node| util::nbool(node, "_https_ok"))
             .count();
 
-        util::log("[5/6] 手机端产物");
+        util::log("[6/7] 手机端产物");
         let phone = summary.stage(&run, "phone", || {
             build_phone::build(cfg, &run, &BuildPhoneArgs::default())
         })?;
         summary.counts.phone_nodes = phone.len();
 
-        util::log("[6/6] 电脑订阅");
+        util::log("[7/7] 电脑订阅");
         summary.stage(&run, "pc", || {
             build_pc::build(
                 cfg,

@@ -51,6 +51,11 @@ pub struct GeoArgs {
 }
 
 #[derive(Debug, Default, Clone)]
+pub struct SubsCheckArgs {
+    pub run: Option<String>,
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct ScanArgs {
     pub run: Option<String>,
     pub country: Option<String>,

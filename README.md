@@ -27,13 +27,14 @@ copy config\settings.example.yaml config\settings.yaml    # 仅首次；填写 c
 | `fetch` | 下载全部源到 `<run>/sources/` | `--sources` `--workers` |
 | `pool` | 解析源并合并候选池 | `--dir` `--base` |
 | `geo` | 标注服务器国别（按国家扫描前使用） | `--country` |
+| `subs-check` | 运行外部 subs-check，把存活候选并入本轮 `sources/` | `--run` |
 | `scan` | TCP → 握手 → 复测 → 出口 | `--country` `--all` `--no-sub` `--limit` |
 | `verify` | 三站真实流量验证 | `--limit` |
 | `build-pc` | 构建电脑订阅（默认 dry-run） | `--apply` `--no-prune` |
 | `build-phone` | 生成手机端产物 | `--out` |
 | `serve` | 启动订阅 HTTP 服务 | `--port` `--bind` `--dir` |
 | `status` | 只读汇总：运行目录、订阅、控制器、服务、健康 | `--check`（异常时非零退出） |
-| `maintain` | 依次执行 fetch→pool→scan→verify→phone→pc | `--sources` `--apply` |
+| `maintain` | 依次执行 fetch→subs-check→pool→scan→verify→phone→pc | `--sources` `--apply` |
 | `ops install` | 安装每日维护与登录启动服务任务 | `--apply` `--daily-at 03:17` |
 | `ops status` / `ops uninstall` | 查看 / 卸载本工具的计划任务 | — |
 
@@ -41,8 +42,9 @@ copy config\settings.example.yaml config\settings.yaml    # 仅首次；填写 c
 决定；`cnodes.cmd` 使用的二进制可用 `CNODES_EXE` 覆盖。完整参数以 `cnodes --help` 为准。
 
 `--run` 分两类：`fetch` / `maintain` 每次**新建**运行目录（`--run` 只用于命名，重名
-自动追加 `-2` / `-3`）；`pool` / `geo` / `scan` / `verify` / `build-pc` / `build-phone`
-**默认取最近一次**，`--run` 可复现旧结果；`serve` / `status` / `ops` 不接受 `--run`。
+自动追加 `-2` / `-3`）；`pool` / `geo` / `subs-check` / `scan` / `verify` / `build-pc` /
+`build-phone` **默认取最近一次**，`--run` 可复现旧结果；`serve` / `status` / `ops` 不接受
+`--run`。
 
 每次 `maintain` 结束都会写 `<run>/summary.json`；`status` 据此判断维护是否过期、
 最近是否失败、电脑订阅是否随成功维护下发。`status --check` 在任一项异常时返回
@@ -58,6 +60,9 @@ config/sources.txt
       │ fetch
       ▼
 <run>/sources/                原始 yaml / base64 / URI
+      │ subs-check（可选）   TUN 关闭 → 同批源宽口径测活 → 只导入存活候选
+      ▼
+<run>/sources/subs-check.yaml
       │ pool
       ▼
 pool.json（全量）  new.json（相对 base 的新端点）
@@ -74,6 +79,11 @@ verified.json                 只有 _https_ok=true 才允许下发
 `select` 不是独立阶段，是 `build-pc` / `build-phone` 内部调用的纯策略模块。
 `geo → scan --country` 为可选旁路，按服务器国别缩小扫描范围。
 
+`subs-check` 是可选的外部宽口径候选发现器：它只负责从同一批源里多找存活节点，
+结果写回 `<run>/sources/` 后仍由本项目的 `scan` / `verify` 复核；不参与下发决策。
+在 `config/settings.yaml` 设置 `subs_check.enabled: true` 与 `subs_check.exe` 后，
+`maintain` 会自动执行；手动只跑这一步用 `.\cnodes.cmd subs-check --run <run>`。
+
 ## 目录结构
 
 ```
@@ -84,7 +94,7 @@ clash-eval/
 │   ├── settings.yaml   # 本机配置（含密钥，不入库）
 │   ├── settings.example.yaml
 │   └── sources.txt     # 源清单：名称<TAB>URL
-├── data/               # runs/<时间戳>/、pools/base.json
+├── data/               # runs/<时间戳>/、pools/base.json、external/（外部工具）
 ├── output/shadowrocket/# 手机端产物（HTTP 服务根目录）
 ├── coretest/           # 临时内核工作目录（Country.mmdb）
 ├── docs/               # 架构、运维文档

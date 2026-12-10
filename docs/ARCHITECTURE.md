@@ -11,9 +11,9 @@
 ## 分层
 
 ```
-CLI（cnodes-cli/src/main.rs：11 个子命令 + 全局 --config）
+CLI（cnodes-cli/src/main.rs：12 个子命令 + 全局 --config）
  │
- ├─ 编排：scan  verify  build_pc  build_phone  pool  geo  maintain  ops  scheduler
+ ├─ 编排：scan  verify  build_pc  build_phone  pool  geo  subscheck  maintain  ops  scheduler
  ├─ 领域：parsing  sanitize  select（纯策略，不碰网络与文件）
  └─ 基础：config  state  util  sources  net  core  interrupt  status  server  types
 ```
@@ -29,6 +29,7 @@ CLI（cnodes-cli/src/main.rs：11 个子命令 + 全局 --config）
 | `parsing` | YAML / base64 / URI → 统一 node dict | 不判连通性 |
 | `sanitize` | 修正 reality short-id、uuid、ss cipher 等 | 不测延迟 |
 | `pool` | 解析当天源，与 `base.json` 对比，产出全量池与新增 | 不测网络 |
+| `subscheck` | 可选：运行外部 subs-check，把存活候选写回 `sources/` | 不验证、不下发、不改线上 |
 | `geo` | DNS 解析 + ip-api 批量国别标注 | 不判可用 |
 | `net` | TUN 开关、控制探测、TCP 探测、HTTP 抓取 | 不管策略 |
 | `core` | 临时内核配置、`-t` 逐条剔除、启动、delay API | 不选节点 |
@@ -78,6 +79,9 @@ mihomo `proxies` 字段 + 下划线元数据（下发前剥离）：
 ```
 sources/                        原始源文件
 sources.txt                     本次源清单快照
+subs-check/config.yaml          本轮生成的 subs-check 配置
+subs-check/output/all.yaml      subs-check 存活节点（随后复制到 sources/）
+sources/subs-check.yaml         导入候选池的存活节点
 pool.json / new.json            全量池 / 相对 base 的新端点
 pool-stats.json                 解析统计
 dns-cache.json / ip-geo.json / pool-geo.json   geo 缓存与标注（可选）
@@ -111,6 +115,10 @@ control_probe(network.control_target)   # 耗时 < network.control_min_ms → �
 
 `scan` 与 `verify` 的 Ctrl-C 回调都会先恢复 TUN，再关闭临时内核；中断后
 9099/7893 不应残留监听。
+
+`subscheck` 复用同一套 TUN 约定：先读原状态，关闭后做控制探测，子进程结束/报错/
+Ctrl-C 时先终止 subs-check 再恢复；它不启动临时内核，也不碰线上 9097。子进程输出
+只写本轮 `sources/`，失败不阻断后续阶段。
 
 ### 临时内核
 
@@ -228,5 +236,8 @@ control_probe(network.control_target)   # 耗时 < network.control_min_ms → �
 - 新协议：`parsing::TYPES`、URI 解析、`parsing::is_valid` 必填字段、`sanitize::clean_node`、
   `build_phone::builder_for`、`select::PHONE_TYPES` 与 `select::BASE_RANK` 全部同步。
 - 新源：追加到 `config/sources.txt`，无需改代码。
+- 宽口径候选：`subs_check.enabled` 打开后，`maintain` 在 fetch 与 pool 之间运行
+  `subscheck::run`；它按项目不变量关闭/恢复 TUN，输出只进本轮目录。新增其它外部
+  发现器时沿用这个边界：只产出候选文件，不参与 verify/apply。
 - 地区 / 配额 / 阈值：改 `config/settings.yaml`（键表见 RUNBOOK）。
 - 验证站点：先改 `verify.rs` 的 CHECKS，再改 `verify.require`。

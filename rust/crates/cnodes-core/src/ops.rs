@@ -16,12 +16,14 @@ pub const SUMMARY_FILE: &str = "summary.json";
 const VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SummaryCounts {
     pub fetched_ok: usize,
     pub fetched_fail: usize,
     pub fetched_bytes: u64,
     pub pool_new: usize,
     pub pool_union: usize,
+    pub subs_check_nodes: usize,
     pub scanned: usize,
     pub verified: usize,
     pub https_ok: usize,
@@ -106,6 +108,43 @@ impl RunSummary {
                 self.failed_stage = Some(name.to_string());
                 self.finish(run, "failed", Some(format!("{err:#}")), false);
                 Err(err)
+            }
+        }
+    }
+
+    /// 执行一个可选阶段：失败只记为 warning，不改变整体 success/failed。
+    ///
+    /// 用于 subs-check 这类「有更好、没有也能继续」的候选增强阶段。
+    pub fn stage_best_effort<T>(
+        &mut self,
+        run: &Run,
+        name: &str,
+        action: impl FnOnce() -> Result<T>,
+    ) -> Option<T> {
+        let started = Instant::now();
+        match action() {
+            Ok(value) => {
+                self.stages.push(StageRecord {
+                    name: name.to_string(),
+                    status: "success".to_string(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    error: None,
+                });
+                Some(value)
+            }
+            Err(err) => {
+                let error = format!("{err:#}");
+                self.stages.push(StageRecord {
+                    name: name.to_string(),
+                    status: "warning".to_string(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    error: Some(error.clone()),
+                });
+                crate::util::log(format!(
+                    "!! 可选阶段 {name} 失败（运行 {}，继续）：{error}",
+                    run.name()
+                ));
+                None
             }
         }
     }
@@ -343,6 +382,55 @@ mod tests {
         assert_eq!(summary.stages.len(), 1);
         assert_eq!(summary.stages[0].status, "failed");
         assert!(summary.finished_at.is_some());
+    }
+
+    #[test]
+    fn best_effort_stage_warns_without_failing_summary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run = Run {
+            path: tmp.path().to_path_buf(),
+        };
+        let mut summary = RunSummary::new(&run, false);
+        let value = summary.stage_best_effort(&run, "subs_check", || -> Result<usize> {
+            bail!("subs-check boom")
+        });
+        assert!(value.is_none());
+        assert_eq!(summary.status, "running");
+        assert!(summary.failed_stage.is_none());
+        assert_eq!(summary.stages.len(), 1);
+        assert_eq!(summary.stages[0].status, "warning");
+        assert!(summary.stages[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("subs-check boom"));
+    }
+
+    #[test]
+    fn old_summary_without_new_counts_still_loads() {
+        let json = r#"{
+            "version": 1,
+            "run": "20260101-1200",
+            "status": "success",
+            "apply": false,
+            "pc_applied": false,
+            "started_at": "2026-01-01T12:00:00+08:00",
+            "duration_ms": 1,
+            "stages": [],
+            "counts": {
+                "fetched_ok": 1,
+                "fetched_fail": 0,
+                "fetched_bytes": 10,
+                "pool_new": 1,
+                "pool_union": 2,
+                "scanned": 1,
+                "verified": 1,
+                "https_ok": 1,
+                "phone_nodes": 1
+            }
+        }"#;
+        let summary: RunSummary = serde_json::from_str(json).expect("旧摘要应能反序列化");
+        assert_eq!(summary.counts.subs_check_nodes, 0);
     }
 
     #[test]
