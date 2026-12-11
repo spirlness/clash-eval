@@ -58,6 +58,7 @@ const DEFAULTS_JSON: &str = r#"{
     "tcp_timeout": 2.2,
     "handshake_workers": 80,
     "refine_workers": 24,
+    "exit_workers": 2,
     "delay_timeout": 6000,
     "refine_rounds": 2
   },

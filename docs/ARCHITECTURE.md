@@ -94,7 +94,7 @@ summary.json                   maintain 的阶段、耗时、计数与最终状�
 pc-preview.yaml                 电脑订阅预览
 work/check-pc.yaml              build-pc 的 -t 临时配置
 backup/                         paths.backup 为空时 --apply 的备份与事务清单
-logs/                           各命令日志（scan/verify 共用 temp-core.log，后写覆盖）
+logs/                           各命令日志（scan/verify 共用 temp-core.log；第二个出口内核写 temp-core-exit.log）
 ```
 
 `data/pools/base.json` 是冻结的历史基线。`new.json` 比较完整连接身份，包括凭据和
@@ -141,6 +141,12 @@ Windows CLI 对 `scan`、`verify`、`build-pc` 和 `maintain` 使用同一个跨
 
 ### 出口探测
 
+`scan` 默认让两个临时内核分担出口探测。第二个内核只加载握手通过的连接配置，
+使用独立的回环端口和临时数据目录。每个内核内部串行切换自己的 GLOBAL，任务按空闲
+顺序领取，`scan.json` 仍按延迟排序。`scan.exit_workers: 1` 使用单内核；第二个内核
+启动失败或拒绝配置时也使用单内核完成该轮。第二个内核切换节点失败时，主内核接手
+该节点和剩余待测节点。
+
 逐节点 PUT `/proxies/GLOBAL` 切换后，经混合端口请求 Cloudflare trace。**客户端必须
 禁用连接复用**（`pool_max_idle_per_host(0)`）：mihomo 的 GLOBAL 只对新建连接生效，
 复用隧道会让后续节点沿用第一个节点的出口——这曾导致全部节点被误标为同一地区
@@ -152,7 +158,8 @@ Windows CLI 对 `scan`、`verify`、`build-pc` 和 `maintain` 使用同一个跨
 端点的其他配置。延后节点保持待测状态。`--all` 扫描全池并跳过预算。
 
 TCP 探测和缓存按端点复用。每份已选连接配置独立参与协议握手、出口探测及 HTTPS
-抽样。验证使用唯一的临时节点名，结果回写对应原配置。
+抽样。验证使用唯一的临时节点名，结果回写对应原配置。同一节点的 HTTPS 站点可并发
+检查，全部请求结束后才切换到下一个节点。
 
 ## 电脑订阅
 

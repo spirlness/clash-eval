@@ -136,6 +136,29 @@ pub fn control_probe(target: &str, timeout: Duration) -> f64 {
 /// TCP 探测：解析 IPv4，连接两次取最小延迟；全部失败返回 `None`。
 /// 返回 `(ip, best_ms)`。
 pub fn tcp_probe(node: &Node, timeout: Duration) -> Option<(String, i64)> {
+    tcp_probe_timed(node, timeout).connected
+}
+
+pub(crate) struct TcpProbe {
+    pub connected: Option<(String, i64)>,
+    pub resolve_time: Duration,
+    pub connect_time: Duration,
+}
+
+pub(crate) fn tcp_probe_timed(node: &Node, timeout: Duration) -> TcpProbe {
+    let started = Instant::now();
+    let target = resolve_tcp_target(node);
+    let resolve_time = started.elapsed();
+    let started = Instant::now();
+    let connected = target.and_then(|target| connect_twice(target, timeout));
+    TcpProbe {
+        connected,
+        resolve_time,
+        connect_time: started.elapsed(),
+    }
+}
+
+fn resolve_tcp_target(node: &Node) -> Option<SocketAddrV4> {
     let host = node
         .get("server")
         .map(util::value_string)
@@ -151,18 +174,21 @@ pub fn tcp_probe(node: &Node, timeout: Duration) -> Option<(String, i64)> {
             SocketAddr::V4(v4) => Some(*v4.ip()),
             SocketAddr::V6(_) => None,
         })?;
-    let target = SocketAddr::V4(SocketAddrV4::new(ip, port));
+    Some(SocketAddrV4::new(ip, port))
+}
+
+fn connect_twice(target: SocketAddrV4, timeout: Duration) -> Option<(String, i64)> {
     let timeout = non_zero(timeout);
     let mut best: Option<i64> = None;
     for _ in 0..2 {
         let start = Instant::now();
-        if TcpStream::connect_timeout(&target, timeout).is_ok() {
+        if TcpStream::connect_timeout(&SocketAddr::V4(target), timeout).is_ok() {
             // Python 用 `int()` 截断毫秒。
             let ms = (start.elapsed().as_secs_f64() * 1000.0) as i64;
             best = Some(best.map_or(ms, |current| current.min(ms)));
         }
     }
-    best.map(|ms| (ip.to_string(), ms))
+    best.map(|ms| (target.ip().to_string(), ms))
 }
 
 /// 抓取 URL：按配置决定先走本机代理还是先直连，全部失败返回错误。

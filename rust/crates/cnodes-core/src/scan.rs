@@ -384,31 +384,54 @@ fn save_tcp_cache(path: &Path, rows: &[TcpRow]) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 /// 临时内核与 Ctrl-C 回调共享；中断时先恢复 TUN，再关闭内核。
+#[derive(Default)]
 struct CoreGuard {
-    core: Arc<Mutex<Option<TempCore>>>,
+    cores: Arc<[Mutex<Option<TempCore>>; 2]>,
 }
 
 impl CoreGuard {
-    fn get(&self) -> Result<std::sync::MutexGuard<'_, Option<TempCore>>> {
-        let guard = self.core.lock().unwrap_or_else(|err| err.into_inner());
+    fn get(&self, lane: usize) -> Result<std::sync::MutexGuard<'_, Option<TempCore>>> {
+        let guard = self.cores[lane]
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         if guard.is_none() {
             bail!("临时内核未就绪或已被中断关闭");
         }
         Ok(guard)
     }
+
+    fn start(
+        &self,
+        lane: usize,
+        tun: &crate::tun::TunGuard,
+        create: impl FnOnce() -> Result<TempCore>,
+    ) -> Result<()> {
+        let mut slot = self.cores[lane]
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        tun.ensure_active()?;
+        let mut core = create()?;
+        core.prepare_while(|| tun.ensure_active())?;
+        tun.ensure_active()?;
+        core.start()?;
+        slot.replace(core);
+        Ok(())
+    }
 }
 
 impl Drop for CoreGuard {
     fn drop(&mut self) {
-        close_shared_core(&self.core);
+        close_shared_cores(self.cores.as_ref());
         std::thread::sleep(Duration::from_millis(400));
     }
 }
 
-fn close_shared_core(shared: &Arc<Mutex<Option<TempCore>>>) {
-    let core = shared.lock().unwrap_or_else(|err| err.into_inner()).take();
-    if let Some(mut core) = core {
-        core.close();
+fn close_shared_cores(cores: &[Mutex<Option<TempCore>>]) {
+    for slot in cores {
+        let mut slot = slot.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(mut core) = slot.take() {
+            core.close();
+        }
     }
 }
 
@@ -649,20 +672,27 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
     log(format!("清洗后 TCP {} + UDP {}", tcp_c.len(), udp_c.len()));
 
     let tun = Arc::new(crate::tun::TunGuard::new(cfg)?);
-    let shared_core = Arc::new(Mutex::new(None));
+    let core_guard = CoreGuard::default();
     let interrupt_tun = Arc::clone(&tun);
-    let interrupt_core = Arc::clone(&shared_core);
+    let interrupt_cores = Arc::clone(&core_guard.cores);
     let _interrupt_clear = interrupt::ClearGuard;
     if !interrupt::set_handler(move || {
         interrupt_tun.restore_or_log();
-        close_shared_core(&interrupt_core);
+        close_shared_cores(interrupt_cores.as_ref());
     }) {
         bail!("无法注册 Ctrl-C 清理处理器");
     }
-    let core_guard = CoreGuard { core: shared_core };
+    let tun_started = Instant::now();
     let result = scan_with_tun(cfg, run_dir, &tcp_c, &udp_c, &core_guard, &tun);
     drop(core_guard);
-    tun.finish(result)
+    let result = tun.finish(result);
+    if result.is_ok() {
+        log(format!(
+            "扫描 TUN 操作窗口 {:.1}s",
+            tun_started.elapsed().as_secs_f64()
+        ));
+    }
+    result
 }
 
 fn scan_with_tun(
@@ -702,25 +732,35 @@ fn scan_with_tun(
     let started = Instant::now();
     let tcp_workers = cfg.get_i64("scan.tcp_workers", 200).max(1) as usize;
     let tcp_timeout = Duration::from_secs_f64(cfg.get_f64("scan.tcp_timeout", 2.2).max(0.001));
-    let fresh: HashMap<String, (String, i64)> = if todo.is_empty() {
-        HashMap::new()
+    let probes: Vec<(&str, net::TcpProbe)> = if todo.is_empty() {
+        Vec::new()
     } else {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(tcp_workers.min(todo.len()))
             .build()?;
         pool.install(|| {
             todo.par_iter()
-                .filter_map(|(key, node)| {
-                    net::tcp_probe(node, tcp_timeout).map(|result| (key.clone(), result))
-                })
+                .map(|(key, node)| (key.as_str(), net::tcp_probe_timed(node, tcp_timeout)))
                 .collect()
         })
     };
+    let resolve_time: Duration = probes.iter().map(|(_, probe)| probe.resolve_time).sum();
+    let connect_time: Duration = probes.iter().map(|(_, probe)| probe.connect_time).sum();
+    let fresh: HashMap<_, _> = probes
+        .into_iter()
+        .filter_map(|(key, probe)| probe.connected.map(|result| (key.to_owned(), result)))
+        .collect();
     log(format!(
         "TCP 开放 {}/{}，用时 {:.0}s",
         fresh.len(),
         todo.len(),
         started.elapsed().as_secs_f64()
+    ));
+    log(format!(
+        "TCP 工作线程累计：解析 {:.1}s，建连 {:.1}s，缓存端点 {}",
+        resolve_time.as_secs_f64(),
+        connect_time.as_secs_f64(),
+        cache.len(),
     ));
 
     let mut rows = build_rows(tcp_c, &fresh, &cache);
@@ -762,39 +802,36 @@ fn scan_with_tun(
     }
 
     // --- 临时内核握手 -------------------------------------------------------
-    let core = TempCore::new(
-        cfg,
-        nodes,
-        "scan",
-        &run_dir.path,
-        &run_dir.log_path("temp-core"),
-        true,
-    )?;
-    if !core.dropped().is_empty() {
-        let shown: Vec<&str> = core.dropped().iter().take(12).map(String::as_str).collect();
-        log(format!(
-            "内核剔除 {} 条：{}",
-            core.dropped().len(),
-            shown.join(", ")
-        ));
-    }
-    {
-        let mut slot = core_guard
-            .core
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        tun.ensure_active()?;
-        slot.insert(core).start()?;
-    }
-    if let Some(pid) = core_guard.get()?.as_ref().and_then(TempCore::pid) {
-        log(format!("临时内核 PID {pid}"));
-    }
-    let core_nodes = core_guard
-        .get()?
-        .as_ref()
-        .expect("已检查内核")
-        .nodes()
-        .to_vec();
+    let launch_started = Instant::now();
+    core_guard.start(0, tun, || {
+        TempCore::new(
+            cfg,
+            nodes,
+            "scan",
+            &run_dir.path,
+            &run_dir.log_path("temp-core"),
+            false,
+        )
+    })?;
+    let core_nodes = {
+        let slot = core_guard.get(0)?;
+        let core = slot.as_ref().expect("已检查内核");
+        if !core.dropped().is_empty() {
+            let shown: Vec<&str> = core.dropped().iter().take(12).map(String::as_str).collect();
+            log(format!(
+                "内核剔除 {} 条：{}",
+                core.dropped().len(),
+                shown.join(", ")
+            ));
+        }
+        if let Some(pid) = core.pid() {
+            log(format!(
+                "临时内核 PID {pid}，校验及启动用时 {:.2}s",
+                launch_started.elapsed().as_secs_f64()
+            ));
+        }
+        core.nodes().to_vec()
+    };
 
     let delay_timeout = cfg.get_i64("scan.delay_timeout", 6000).max(0) as u64;
     let started = Instant::now();
@@ -803,7 +840,7 @@ fn scan_with_tun(
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(handshake_workers.min(core_nodes.len()).max(1))
             .build()?;
-        let core = core_guard.get()?;
+        let core = core_guard.get(0)?;
         let core = core.as_ref().expect("已检查内核");
         pool.install(|| {
             core_nodes
@@ -839,6 +876,7 @@ fn scan_with_tun(
     // --- 复测 ---------------------------------------------------------------
     let rounds = cfg.get_i64("scan.refine_rounds", 2).max(0) as usize;
     let refine_workers = cfg.get_i64("scan.refine_workers", 24).max(1) as usize;
+    let refine_started = Instant::now();
     let mut res: Vec<DelaySample> = if rounds == 0 || surv.is_empty() {
         surv.into_iter()
             .map(|(node, ms)| DelaySample {
@@ -851,7 +889,7 @@ fn scan_with_tun(
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(refine_workers.min(surv.len()))
             .build()?;
-        let core = core_guard.get()?;
+        let core = core_guard.get(0)?;
         let core = core.as_ref().expect("已检查内核");
         pool.install(|| {
             surv.par_iter()
@@ -870,6 +908,10 @@ fn scan_with_tun(
                 .collect()
         })
     };
+    log(format!(
+        "握手复测用时 {:.1}s",
+        refine_started.elapsed().as_secs_f64()
+    ));
     // 稳定排序：可用节点按最优延迟升序，失败（<=0）排最后。
     res.sort_by_key(|sample| (sample.best <= 0, sample.best));
 
@@ -924,66 +966,10 @@ fn scan_with_tun(
 
     // --- 逐节点切 GLOBAL 并探测真实出口 -------------------------------------
     let exit_started = Instant::now();
-    let mixed_port = cfg.get_i64("temp_core.mixed_port", 7893);
-    let proxy = format!("http://127.0.0.1:{mixed_port}");
-    // 禁止连接复用：mihomo 的 GLOBAL 只在建立代理连接时生效，复用旧连接会让
-    // 后续节点沿用第一个节点的出口（与 verify::build_proxy_client 同理）。
-    let client = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .proxy(reqwest::Proxy::all(&proxy)?)
-        .timeout(Duration::from_secs(12))
-        .pool_max_idle_per_host(0)
-        .build()?;
-
     ok.sort_by_key(|node| util::ni64_or(node, "_best", i64::MAX));
-    for node in ok.iter_mut() {
-        let name = node_name(node);
-        let kind = nstr(node, "type").unwrap_or_default().to_string();
-        let server = server_string(node);
-        let port = util::ni64_or(node, "port", 0);
-        let best = util::ni64_or(node, "_best", 0);
-        let switched = core_guard
-            .get()?
-            .as_ref()
-            .expect("已检查内核")
-            .api(
-                "/proxies/GLOBAL",
-                "PUT",
-                Some(&json!({ "name": name })),
-                None,
-            )
-            .and_then(|_| {
-                std::thread::sleep(Duration::from_millis(300));
-                probe_exit(&client)
-            });
-        match switched {
-            Ok(exit) => {
-                node.insert("_exit".to_string(), exit.exit);
-                if let Some(city) = exit.city {
-                    node.insert("_exit_city".to_string(), city);
-                }
-                node.insert("_exit_ip".to_string(), exit.ip);
-                node.insert("_isp".to_string(), exit.isp);
-                log(format!(
-                    "  E {best:>5}ms {kind:<9} {server}:{port} -> {} {}",
-                    node.get("_exit").map(value_string).unwrap_or_default(),
-                    node.get("_exit_ip").map(value_string).unwrap_or_default(),
-                ));
-            }
-            Err(err) => {
-                node.insert("_exit".to_string(), Value::Null);
-                log(format!(
-                    "  E {best:>5}ms {kind:<9} {server}:{port} -> 失败 {err}"
-                ));
-            }
-        }
-        std::thread::sleep(Duration::from_millis(150));
-    }
-
-    write_json(
-        &run_dir.file("scan.json"),
-        &Value::Array(ok.iter().cloned().map(Value::Object).collect()),
-    )?;
+    probe_exits(cfg, run_dir, core_guard, tun, &mut ok)?;
+    tun.ensure_active()?;
+    write_json(&run_dir.file("scan.json"), &ok)?;
     log(format!(
         "出口探测完成：{} 条，用时 {:.1}s",
         ok.len(),
@@ -998,6 +984,131 @@ fn scan_with_tun(
         counter_repr(ok.iter().map(|node| node.get("_why")))
     ));
     Ok(ok)
+}
+
+fn exit_client(mixed_port: i64) -> Result<reqwest::blocking::Client> {
+    // GLOBAL 在建立代理连接时生效，每个节点的探测都使用新连接。
+    Ok(reqwest::blocking::Client::builder()
+        .no_proxy()
+        .proxy(reqwest::Proxy::all(format!(
+            "http://127.0.0.1:{mixed_port}"
+        ))?)
+        .timeout(Duration::from_secs(12))
+        .pool_max_idle_per_host(0)
+        .build()?)
+}
+
+fn probe_exits(
+    cfg: &Config,
+    run: &Run,
+    cores: &CoreGuard,
+    tun: &crate::tun::TunGuard,
+    nodes: &mut [Node],
+) -> Result<()> {
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    let primary = exit_client(cfg.get_i64("temp_core.mixed_port", 7893))?;
+    let secondary = if nodes.len() > 1 && cfg.get_i64("scan.exit_workers", 2) >= 2 {
+        let profiles = nodes.iter().map(util::strip_meta).collect();
+        let started = cores.start(1, tun, || TempCore::isolated(cfg, profiles, run));
+        match started.and_then(|()| {
+            let slot = cores.get(1)?;
+            let core = slot.as_ref().expect("已检查内核");
+            if !core.dropped().is_empty() {
+                bail!("第二个临时内核拒绝了 {} 条配置", core.dropped().len());
+            }
+            exit_client(core.mixed_port())
+        }) {
+            Ok(client) => Some(client),
+            Err(err) => {
+                tun.ensure_active()?;
+                close_shared_cores(&cores.cores[1..]);
+                log(format!("出口并发内核不可用，使用单内核：{err:#}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    log(format!(
+        "出口探测开始：{} 条，{} 个临时内核",
+        nodes.len(),
+        1 + usize::from(secondary.is_some())
+    ));
+
+    // 每个内核串行切换自己的 GLOBAL。两个工作线程按完成速度领取下一个节点，
+    // 原地更新节点，产物顺序仍由调用端的延迟排序决定。
+    let pending = Mutex::new(nodes.iter_mut().rev().collect::<Vec<_>>());
+    let work = |lane, client: &reqwest::blocking::Client| -> Result<()> {
+        loop {
+            tun.ensure_active()?;
+            let next = pending.lock().unwrap_or_else(|err| err.into_inner()).pop();
+            let Some(node) = next else { return Ok(()) };
+            let switched = cores.get(lane)?.as_ref().expect("已检查内核").api(
+                "/proxies/GLOBAL",
+                "PUT",
+                Some(&json!({ "name": node_name(node) })),
+                None,
+            );
+            match (lane, switched) {
+                (1, Err(err)) => {
+                    log(format!("出口并发内核切换失败，剩余节点交由主内核：{err:#}"));
+                    pending
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .push(node);
+                    close_shared_cores(&cores.cores[1..]);
+                    return Ok(());
+                }
+                (_, switched) => probe_node_exit(client, node, switched),
+            }
+        }
+    };
+    if let Some(secondary) = secondary {
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| work(1, &secondary));
+            let first = work(0, &primary);
+            first.and(second.join().expect("出口探测线程异常终止"))
+        })?;
+        // 第二个内核在首个工作线程结束后仍可能退回一个尚未探测的节点。
+        work(0, &primary)
+    } else {
+        work(0, &primary)
+    }
+}
+
+fn probe_node_exit(client: &reqwest::blocking::Client, node: &mut Node, switched: Result<String>) {
+    let kind = nstr(node, "type").unwrap_or_default().to_string();
+    let server = server_string(node);
+    let port = util::ni64_or(node, "port", 0);
+    let best = util::ni64_or(node, "_best", 0);
+    let result = switched.and_then(|_| {
+        std::thread::sleep(Duration::from_millis(300));
+        probe_exit(client)
+    });
+    match result {
+        Ok(exit) => {
+            node.insert("_exit".to_string(), exit.exit);
+            if let Some(city) = exit.city {
+                node.insert("_exit_city".to_string(), city);
+            }
+            node.insert("_exit_ip".to_string(), exit.ip);
+            node.insert("_isp".to_string(), exit.isp);
+            log(format!(
+                "  E {best:>5}ms {kind:<9} {server}:{port} -> {} {}",
+                node.get("_exit").map(value_string).unwrap_or_default(),
+                node.get("_exit_ip").map(value_string).unwrap_or_default(),
+            ));
+        }
+        Err(err) => {
+            node.insert("_exit".to_string(), Value::Null);
+            log(format!(
+                "  E {best:>5}ms {kind:<9} {server}:{port} -> 失败 {err}"
+            ));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(150));
 }
 
 // ---------------------------------------------------------------------------

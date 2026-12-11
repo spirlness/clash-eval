@@ -6,8 +6,8 @@
 //! 与 `cnodes/verify.py` 对等：
 //!
 //! - [`select`] 按「地区 → UDP → 最快样本」的顺序抽样，按端点去重；
-//! - [`run`] 读 `scan.json`，关 TUN、起临时内核、逐节点切换 GLOBAL 并请求
-//!   按 `verify.require` 请求站点，全部匹配才写 `_https_ok=true`；
+//! - [`run`] 读 `scan.json`，关 TUN、起临时内核、逐节点切换 GLOBAL，
+//!   并发请求该节点的检查站点，全部必需站点匹配才写 `_https_ok=true`；
 //! - TUN 用 RAII guard + Ctrl-C 兜底恢复，二者共享一次性状态；
 //! - `_https` 结构为 `{key: [status, ms]}`，异常为 `[0, "ErrorName"]`。
 
@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 
 use crate::core::TempCore;
@@ -205,18 +206,21 @@ pub fn run(cfg: &Config, run: &Run, args: &VerifyArgs) -> Result<Vec<Node>> {
         bail!("无法注册 Ctrl-C 清理处理器");
     }
 
+    let tun_started = Instant::now();
     let outcome = verify_selected(cfg, run, &mut sel, &state, &plan);
 
     // 与 Python `finally` 同序：先停内核，再恢复 TUN（guard 在函数结束时执行）。
-    let core = {
-        let mut slot = state.core.lock().unwrap_or_else(|err| err.into_inner());
-        slot.take()
-    };
-    if let Some(mut core) = core {
-        core.close();
+    if state.close_core() {
         std::thread::sleep(Duration::from_millis(400));
     }
-    state.tun.finish(outcome.map(|()| sel))
+    let result = state.tun.finish(outcome.map(|()| sel));
+    if result.is_ok() {
+        util::log(format!(
+            "验证 TUN 操作窗口 {:.1}s",
+            tun_started.elapsed().as_secs_f64()
+        ));
+    }
+    result
 }
 
 /// 解析 `scan.json`：必须是节点对象数组。
@@ -264,32 +268,44 @@ fn verify_selected(
         work.push(clean);
     }
 
-    let core = TempCore::new(
-        cfg,
-        work,
-        "verify",
-        &run.path,
-        &run.log_path("temp-core"),
-        true,
-    )?;
-    if !core.dropped().is_empty() {
-        util::log(format!("内核剔除 {} 条", core.dropped().len()));
-    }
-    let alive: HashSet<String> = core
-        .nodes()
-        .iter()
-        .map(|node| util::nstr_or(node, "name", ""))
-        .collect();
-
-    // 先交给共享状态，确保后续任何失败（含 Ctrl-C）都能停掉内核。
-    {
+    let launch_started = Instant::now();
+    let alive: HashSet<String> = {
         let mut slot = state.core.lock().unwrap_or_else(|err| err.into_inner());
         state.tun.ensure_active()?;
-        slot.insert(core).start()?;
-    }
+        let mut core = TempCore::new(
+            cfg,
+            work,
+            "verify",
+            &run.path,
+            &run.log_path("temp-core"),
+            false,
+        )?;
+        core.prepare_while(|| state.tun.ensure_active())?;
+        if !core.dropped().is_empty() {
+            util::log(format!("内核剔除 {} 条", core.dropped().len()));
+        }
+        let alive = core
+            .nodes()
+            .iter()
+            .map(|node| util::nstr_or(node, "name", ""))
+            .collect();
+        state.tun.ensure_active()?;
+        core.start()?;
+        slot.replace(core);
+        alive
+    };
+    util::log(format!(
+        "临时内核校验及启动用时 {:.2}s",
+        launch_started.elapsed().as_secs_f64()
+    ));
 
     let mixed_port = cfg.get_i64("temp_core.mixed_port", 7893);
     let client = build_proxy_client(mixed_port)?;
+    let check_workers = rayon::ThreadPoolBuilder::new()
+        .num_threads(plan.sites.len())
+        .build()
+        .context("无法创建 HTTPS 检查线程池")?;
+    let checks_started = Instant::now();
     for (idx, name) in names.iter().enumerate() {
         if !alive.contains(name) {
             sel[idx].insert("_https_ok".to_string(), Value::Bool(false));
@@ -305,7 +321,8 @@ fn verify_selected(
         put_global(state, name)?;
         std::thread::sleep(Duration::from_millis(300));
 
-        let res = run_checks(&plan.sites, |url| check_once(&client, url));
+        // 等本节点的所有请求返回后才允许下一次 GLOBAL 切换。
+        let res = check_workers.install(|| run_checks(&plan.sites, |url| check_once(&client, url)));
         let good = https_ok(&res, plan.require);
 
         util::log(format!(
@@ -329,9 +346,15 @@ fn verify_selected(
         sel[idx].insert("_https".to_string(), Value::Object(res));
     }
 
-    util::write_json(&run.file("verified.json"), &serde_json::to_value(&*sel)?)?;
+    state.tun.ensure_active()?;
+    util::write_json(&run.file("verified.json"), &sel)?;
     let ok = sel.iter().filter(|node| util::https_verified(node)).count();
     util::log(format!("真实流量通过 {ok}/{}", sel.len()));
+    util::log(format!(
+        "HTTPS 检查用时 {:.1}s（每节点最多 {} 个并行请求）",
+        checks_started.elapsed().as_secs_f64(),
+        plan.sites.len(),
+    ));
     Ok(())
 }
 
@@ -348,27 +371,23 @@ fn put_global(state: &InterruptState, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// 依次请求已选站点，返回 `_https` 结构。
+/// 并发请求已选站点，按检查计划顺序返回 `_https` 结构。
 fn run_checks(
     sites: &[Check],
-    mut check: impl FnMut(&str) -> std::result::Result<u16, String>,
+    check: impl Fn(&str) -> std::result::Result<u16, String> + Sync,
 ) -> Map<String, Value> {
-    let mut res: Map<String, Value> = Map::new();
-    for (index, &(key, url)) in sites.iter().enumerate() {
-        if index > 0 {
-            std::thread::sleep(Duration::from_millis(120));
-        }
-        let start = Instant::now();
-        let entry = match check(url) {
-            Ok(status) => Value::Array(vec![
-                Value::from(status),
-                Value::from(start.elapsed().as_millis() as u64),
-            ]),
-            Err(name) => Value::Array(vec![Value::from(0), Value::String(name)]),
-        };
-        res.insert(key.to_string(), entry);
-    }
-    res
+    let entries: Vec<_> = sites
+        .par_iter()
+        .map(|&(key, url)| {
+            let start = Instant::now();
+            let entry = match check(url) {
+                Ok(status) => json!([status, start.elapsed().as_millis() as u64]),
+                Err(name) => json!([0, name]),
+            };
+            (key.to_string(), entry)
+        })
+        .collect();
+    entries.into_iter().collect()
 }
 
 /// 单次 HTTPS 请求；成功返回状态码，失败返回 Python 风格的异常名。
@@ -444,19 +463,25 @@ struct InterruptState {
     core: Mutex<Option<TempCore>>,
 }
 
+impl InterruptState {
+    fn close_core(&self) -> bool {
+        let mut slot = self.core.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(mut core) = slot.take() {
+            core.close();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// 注册当前验证的中断清理：先恢复 TUN（最关键），再停掉临时内核。
 ///
 /// 返回 `false` 表示进程级处理器注册失败，调用方在关闭 TUN 前中止。
 fn install_ctrl_c_state(state: Arc<InterruptState>) -> bool {
     interrupt::set_handler(move || {
         state.tun.restore_or_log();
-        let core = {
-            let mut slot = state.core.lock().unwrap_or_else(|err| err.into_inner());
-            slot.take()
-        };
-        if let Some(mut core) = core {
-            core.close();
-        }
+        state.close_core();
     })
 }
 
@@ -480,27 +505,28 @@ mod tests {
         assert_eq!(regular.sites, CHECKS[..3]);
         assert_eq!(diagnostic.sites, CHECKS);
 
-        let mut requested = Vec::new();
-        let mut check = |url: &str| {
+        let check = |url: &str| {
             let (key, _) = CHECKS
                 .iter()
                 .find(|(_, candidate)| *candidate == url)
                 .unwrap();
-            requested.push(*key);
             match *key {
                 "cf" => Ok(200),
                 "github" => Err("unavailable".into()),
                 _ => Ok(204),
             }
         };
-        let regular_results = run_checks(&regular.sites, &mut check);
-        assert!(!regular_results.contains_key("github"));
+        let regular_results = run_checks(&regular.sites, check);
+        assert_eq!(
+            regular_results.keys().collect::<Vec<_>>(),
+            ["gstatic", "google", "cf"]
+        );
         assert!(https_ok(&regular_results, regular.require));
-        let diagnostic_results = run_checks(&diagnostic.sites, &mut check);
+        let diagnostic_results = run_checks(&diagnostic.sites, check);
         assert!(https_ok(&diagnostic_results, diagnostic.require));
         assert_eq!(
-            requested,
-            ["gstatic", "google", "cf", "gstatic", "google", "cf", "github"]
+            diagnostic_results.keys().collect::<Vec<_>>(),
+            ["gstatic", "google", "cf", "github"]
         );
 
         cfg.data["verify"]["require"]["github"] = Value::from(200);

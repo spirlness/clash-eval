@@ -292,6 +292,7 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 | `scan.max_profiles` / `scan.max_profiles_per_endpoint` | `6144` / `4` | 普通扫描总预算与每端点额外配置预算。有效的当前订阅候选始终保留。各项为 `0` 时对应预算不限，`--all` 同时跳过两项 |
 | `scan.tcp_workers` / `scan.tcp_timeout` | `200` / `2.2` | TCP 探测并发与超时 |
 | `scan.handshake_workers` / `scan.refine_workers` | `80` / `24` | 握手与复测并发 |
+| `scan.exit_workers` | `2` | 出口探测的临时内核数。设为 `1` 可串行探测，第二个内核启动失败时自动退回单内核 |
 | `scan.delay_timeout` / `scan.refine_rounds` | `6000` / `2` | 单轮延迟超时与复测轮数 |
 | `verify.max_ms` / `verify.top_extra` | `4000` / `14` | `max_ms` 是地区样本延迟上限；`top_extra` 额外抽样数（UDP 与最快补充不受 `max_ms` 限制） |
 | `verify.require` | `{gstatic: 204, google: 204, cf: 200}` | 常规请求列表和判定门槛。可加入 github。未知站点和非法状态码直接报错 |

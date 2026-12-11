@@ -391,6 +391,7 @@ pub struct TempCore {
     client: reqwest::blocking::Client,
     proc: Option<Arc<Mutex<Child>>>,
     log_handle: Option<File>,
+    _private_home: Option<tempfile::TempDir>,
 }
 
 impl TempCore {
@@ -423,11 +424,54 @@ impl TempCore {
             client,
             proc: None,
             log_handle: None,
+            _private_home: None,
         };
         if prepare {
             core.prepare()?;
         }
         Ok(core)
+    }
+
+    /// 第二个实例使用独立的数据目录和两个回环端口。
+    pub(crate) fn isolated(
+        cfg: &Config,
+        nodes: Vec<Node>,
+        run: &crate::types::Run,
+    ) -> Result<Self> {
+        let home = tempfile::Builder::new()
+            .prefix("scan-exit-")
+            .tempdir_in(&run.path)?;
+        if let Ok(source) = cfg.path("paths.coretest", Some("coretest")) {
+            let mmdb = source.join("Country.mmdb");
+            if mmdb.try_exists()? {
+                std::fs::copy(mmdb, home.path().join("Country.mmdb"))?;
+            }
+        }
+        // 同时持有两个监听套接字，确保拿到不同的端口。启动时会再次检查端口。
+        let controller = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let mixed = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let mut cfg = cfg.clone();
+        cfg.data = crate::config::deep_merge(
+            &cfg.data,
+            &json!({
+                "paths": {"coretest": home.path()},
+                "temp_core": {"port": controller.local_addr()?.port(), "mixed_port": mixed.local_addr()?.port()},
+            }),
+        );
+        let mut core = Self::new(
+            &cfg,
+            nodes,
+            "scan-exit",
+            home.path(),
+            &run.log_path("temp-core-exit"),
+            false,
+        )?;
+        core._private_home = Some(home);
+        Ok(core)
+    }
+
+    pub(crate) fn mixed_port(&self) -> i64 {
+        self.cfg.get_i64("temp_core.mixed_port", 7893)
     }
 
     /// 准备（`-t` 剔除）并启动。
@@ -445,8 +489,13 @@ impl TempCore {
 
     /// `-t` 循环剔除内核拒绝的节点。
     pub fn prepare(&mut self) -> Result<()> {
+        self.prepare_while(|| Ok(()))
+    }
+
+    pub(crate) fn prepare_while(&mut self, ensure_active: impl Fn() -> Result<()>) -> Result<()> {
         let data_dir = self.cfg.path("paths.coretest", Some("coretest")).ok();
         for _ in 0..PREPARE_LIMIT {
+            ensure_active()?;
             if self.nodes.is_empty() {
                 bail!("没有可用的候选节点");
             }
