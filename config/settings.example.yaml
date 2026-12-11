@@ -29,7 +29,11 @@ network:
 fetch:
   workers: 6
   timeout: 30
+  max_download_bytes: 8388608
+  max_decoded_bytes: 16777216
 scan:
+  max_profiles: 6144
+  max_profiles_per_endpoint: 4
   tcp_workers: 200
   tcp_timeout: 2.2
   handshake_workers: 80

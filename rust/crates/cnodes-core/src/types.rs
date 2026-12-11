@@ -63,6 +63,7 @@ pub struct ScanArgs {
 pub struct VerifyArgs {
     pub run: Option<String>,
     pub limit: usize,
+    pub diagnostics: bool,
 }
 
 #[derive(Debug, Default, Clone)]

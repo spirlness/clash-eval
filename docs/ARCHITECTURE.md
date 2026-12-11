@@ -31,13 +31,15 @@ CLI（cnodes-cli/src/main.rs：11 个子命令 + 全局 --config）
 | `pool` | 解析当天源，与 `base.json` 对比，产出全量池与新增 | 不测网络 |
 | `geo` | DNS 解析 + ip-api 批量国别标注 | 不判可用 |
 | `net` | TUN 开关、控制探测、TCP 探测、HTTP 抓取 | 不管策略 |
+| `tun` | 记录、核对和恢复 TUN 原状态 | 由扫描和验证共用 |
 | `core` | 临时内核配置、`-t` 逐条剔除、启动、delay API | 不选节点 |
 | `interrupt` | 进程级 Ctrl-C 分发与清理 guard | — |
 | `scan` | 候选组装、TCP → 握手 → 复测 → 出口 | 不做真实流量验证 |
-| `verify` | 真实 HTTPS 三站验证 | 不下发 |
+| `verify` | 按 `verify.require` 验证真实 HTTPS 流量 | 不下发 |
 | `select` | 底座 / 地区直连 / 手机配额的纯策略 | 不写文件 |
 | `build_pc` | 组装订阅、校验、备份、下发、复核、回滚 | 不抓源 |
 | `build_phone` | URI、二维码、订阅页、zip | 不改电脑订阅 |
+| `phone_output` | 写入版本目录、切换和解析活动版本 | 版本切换前保留现有 HTTP 产物 |
 | `server` | 静态 HTTP 服务 | 不生成内容 |
 | `status` | 只读汇总、无人值守健康检查 | 不改状态 |
 | `ops` | 运行摘要、健康判定（过期/失败/下发/服务） | 不安装任务 |
@@ -58,7 +60,7 @@ mihomo `proxies` 字段 + 下划线元数据（下发前剥离）：
 | `_tcp_ms` / `_rounds` / `_best` | TCP 建连耗时、各轮 delay、最小正值 |
 | `_ip` | 服务器解析出的 IP |
 | `_exit` / `_exit_city` / `_exit_ip` / `_isp` | 经节点访问 Cloudflare trace 的真实出口（ip-api 兜底） |
-| `_https_ok` / `_https` | 三站真实流量是否全过 / 各站结果 |
+| `_https_ok` / `_https` | 必需站点是否全部通过 / 本轮实际请求的站点结果 |
 
 ### 产物
 
@@ -68,17 +70,21 @@ mihomo `proxies` 字段 + 下划线元数据（下发前剥离）：
   `_https_ok=false` 的失败样本也会写入，便于与成功样本对比，下游只取 true。取样地区
   为 `pc.regions`、`phone.regions`、`phone.extra_regions` 的并集；`verify.max_ms`
   只约束地区样本的延迟上限，`verify.top_extra` 控制额外抽样数。`verify.require` 中
-  列出的键全部参与判定（默认 gstatic / google / cf）；可写 github，写入即参与判定；
-  未知键直接报错（fail-closed）。新增站点必须先改 `verify.rs` 的 CHECKS。
+  列出的键全部参与判定（默认 gstatic / google / cf），常规模式也只请求这些站点。
+  `--diagnostics` 会请求额外站点，判定仍按 `verify.require`。未知键和非法状态码会在
+  切换 TUN 前报错。
 
 ## 运行目录
 
-`fetch` / `maintain` 每次新建 `data/runs/<YYYYMMDD-HHMM>/`；读取型命令默认取最近一次。
+`fetch` / `maintain` 每次新建 `data/runs/<YYYYMMDD-HHMM>/`。读取型命令和 `status`
+按目录创建时间取最近运行。文件系统未提供创建时间时按修改时间降序排列，同一时间
+按目录名倒序排列。分步执行可用 `--run` 固定目录。
 
 ```
 sources/                        原始源文件
 sources.txt                     本次源清单快照
-pool.json / new.json            全量池 / 相对 base 的新端点
+sources.index.json              源名称、独立文件名、下载字节数、产物字节数和失败原因
+pool.json / new.json            全量池 / 相对 base 的新连接配置
 pool-stats.json                 解析统计
 dns-cache.json / ip-geo.json / pool-geo.json   geo 缓存与标注（可选）
 core-scan.yaml / core-verify.yaml             临时内核配置
@@ -91,8 +97,13 @@ backup/                         paths.backup 为空时 --apply 的备份与事�
 logs/                           各命令日志（scan/verify 共用 temp-core.log，后写覆盖）
 ```
 
-`data/pools/base.json` 是冻结的历史基线：`pool` 只读它、不写回，`new.json` 是相对该
-基线的新端点。流水线没有更新基线的命令；需要时人工确认后用 `pool.json` 覆盖。
+`data/pools/base.json` 是冻结的历史基线。`new.json` 比较完整连接身份，包括凭据和
+协议参数，忽略显示名称和流水线元数据。同一地址和端口下的新配置会进入 `new.json`。
+流水线只读历史基线，需要替换时可人工审核 `pool.json` 后更新。
+
+下载响应体和 gzip 解码后的内容分别限长，使用固定大小缓冲区写入源目录旁的暂存文件。
+文件完成后才原子放入 `sources/`。重名分配按输入顺序完成，与并发请求的完成顺序无关。
+候选池输出按原顺序流式写入 JSON，合并池与新增列表共用节点值。
 
 ## 扫描与验证
 
@@ -100,10 +111,10 @@ logs/                           各命令日志（scan/verify 共用 temp-core.l
 
 ```
 prev = GET /configs → tun.enable        # 读到什么恢复什么
-PATCH tun.enable=false；sleep 1.5s
+落盘 tun-recovery.json → PATCH tun.enable=false → GET 核对；sleep 1.5s
 control_probe(network.control_target)   # 耗时 < network.control_min_ms → 中止
 ... TCP / 临时内核 / 出口 / HTTPS ...
-恢复：RAII guard 写回 prev；Ctrl-C 由 interrupt 兜底恢复一次
+恢复：PATCH prev → GET 核对 → 清除记录；失败返回错误并保留记录
 ```
 
 控制探测按**耗时阈值**判定（默认低于 1500ms 视为仍被拦截），不是可达性检查；
@@ -111,6 +122,10 @@ control_probe(network.control_target)   # 耗时 < network.control_min_ms → �
 
 `scan` 与 `verify` 的 Ctrl-C 回调都会先恢复 TUN，再关闭临时内核；中断后
 9099/7893 不应残留监听。
+
+Windows CLI 对 `scan`、`verify`、`build-pc` 和 `maintain` 使用同一个跨会话互斥锁。
+锁覆盖命令全过程，其他进程拿不到锁时退出。持锁后先检查同一数据目录里的
+`tun-recovery.json`，并用记录所属的控制器恢复。进程退出后由操作系统释放互斥锁。
 
 ### 临时内核
 
@@ -131,14 +146,22 @@ control_probe(network.control_target)   # 耗时 < network.control_min_ms → �
 复用隧道会让后续节点沿用第一个节点的出口——这曾导致全部节点被误标为同一地区
 （2026-12-09 修复；见 scan.rs 注释与 `verify::build_proxy_client`）。
 
+扫描预算在清洗和按连接身份去重后、TCP 探测前执行。先保留当前订阅候选，再按端点
+轮询补充候选。每个端点优先选 48 小时内已通过验证的配置，然后从新源补充。在同一
+优先级内按日期轮换。若剩余预算连每个端点一条都放不下，最多留出其中五分之一给已选
+端点的其他配置。延后节点保持待测状态。`--all` 扫描全池并跳过预算。
+
+TCP 探测和缓存按端点复用。每份已选连接配置独立参与协议握手、出口探测及 HTTPS
+抽样。验证使用唯一的临时节点名，结果回写对应原配置。
+
 ## 电脑订阅
 
 输入：`verified.json` + 当前线上订阅。
 
-1. 旧节点：带 `dialer-proxy` 的链路节点不要求 `_https_ok`，但只在 `dialer-proxy`
-   指向的底座同时被保留时才保留（底座不在保留集合中时一并丢弃）；旧底座 / 直连
-   只要端点仍出现在存活集合中即保留（底座还要求 ≤ `pc.keep_base_max_ms`，默认
-   800ms），节点自身不必带 `_https_ok`。
+1. 旧底座 / 直连只有原连接配置在 `verified.json` 中通过验证才保留。底座还要求
+   ≤ `pc.keep_base_max_ms`（默认 800 ms）。带 `dialer-proxy` 的历史链路参与下发时的
+   全量复核，并要求其底座或分组仍可解析。生成新节点名称时跳过已删除的旧节点名称，
+   避免旧链路误连到同名的新配置。
 2. 底座：从存活节点按 `BASE_RANK`（hysteria2/tuic > vless > trojan > ss > vmess）
    补到 `pc.max_bases`（默认 4），同服务器只取一个，延迟上限 `pc.base_max_ms`（默认 3500）。
 3. 直连：对 `pc.regions` 每个地区最多补 `pc.direct_per_region`（默认 3）条
@@ -152,25 +175,30 @@ control_probe(network.control_target)   # 耗时 < network.control_min_ms → �
    `find-process-mode: off` 与 `clash.tun`；`clash.test_url` 同时用于分组健康检查
    和复核的延迟测试。备份到 `paths.backup`（空则 `<run>/backup/`）。
 
-写失败或热加载失败：从事务备份恢复三个文件，并重新加载旧 runtime。三份新文件先在
-同目录临时文件中完整生成，再逐个原子替换；备份目录中的 `apply-journal.json` 记录
-每个目标的绝对路径、独立备份名和原本是否存在。正常成功后清单标记 `committed`。
-进程被强杀或断电时清单停在 `pending`，下一次 `build-pc`（含 dry-run）或 `maintain`
-开始时先恢复三份文件并重新加载旧 runtime；只有控制器重载成功后才把清单标记
-`restored`，失败则保留清单供下次重试。`paths.backup` 为空时还会扫描
-`data/runs/*/backup/`，因此旧 run 的残留事务也会被发现。
+事务先保存旧文件和控制器的 mode、TUN、GLOBAL。三份新文件分别在同目录写到临时文件，
+刷盘后原子替换。备份目录中的 `apply-journal.json` 保存目标路径、备份路径和控制器
+快照。新配置热加载、复核和 GLOBAL 核对全部成功后才标记 `committed`。
+
+任何一步失败时，原子恢复文件、重载旧 runtime，再恢复并核对控制器快照。两个部分都
+完成后才写 `restored`。回滚失败或进程被强杀时保留 `pending`，下次
+`build-pc`（含 dry-run）或 `maintain` 持锁后重试。恢复会扫描
+`paths.backup`（如已配置）和各运行的 `backup/`。旧版清单可继续恢复，它们通过
+重新加载旧 runtime 恢复控制器配置。
 
 `skip-cert-verify`：解析阶段拒绝带该选项的新节点；已有节点放行，由真实流量验证兜底。
 
 ## 手机端
 
-- 只取 `_https_ok` 且协议在 `PHONE_TYPES`（vless / vmess / trojan / ss / hysteria2）内的节点。
+- 只取 `_https_ok` 为布尔值 `true` 且协议在 `PHONE_TYPES`（vless / vmess / trojan / ss / hysteria2）内的节点。
 - 配额：`phone.regions`（默认 HK/US/JP）各 `phone.max_per_region`（默认 2）条；
   `phone.extra_regions` 合并后**同样取 `max_per_region` 条**。默认上限 3×2 + 2 = 8。
   按 `_best` 升序，端点去重。
 - 产物：固定 5 个文件 `index.html`、`shadowrocket-nodes.txt`（明文 URI）、
   `shadowrocket-sub.txt`（base64 订阅内容）、`00-subscription.png`、`shadowrocket-qr.zip`，
   另为每个选中节点写一张 `NN-<type>.png`。
+- 每轮先写入独立版本目录并刷盘，再原子替换 `.cnodes-current` 指针。`serve` 每个请求
+  只解析一次活动版本。`.cnodes-current` 和各版本目录仅供本机使用，HTTP 保留固定的
+  订阅、二维码和页面路径。
 - 订阅 URL 的主机与端口来自 `phone.host`（`auto` 时按 192.168 / 10 / 172 网段探测，
   优先 192.168，兜底 127.0.0.1）与 `phone.port`；`serve --port` 只改监听地址，
   与 `phone.port` 不一致时扫码/订阅地址不可用。
@@ -184,11 +212,12 @@ control_probe(network.control_target)   # 耗时 < network.control_min_ms → �
 
 `status` 基于最近一份摘要与最近一份成功摘要判定健康：
 
-- 从无成功摘要，或成功摘要早于 `ops.max_age_hours` 未更新；
-- 最近一份摘要为 `failed`（含被中断、未写摘要的最新运行）；
-- 存在 `maintain.log` 但对应运行没有摘要（被强杀）；
-- `phone.port` 无监听；
-- `status --check` 有告警时返回非零。
+- 没有成功摘要，最近成功摘要的完成时间无法解析，或已超过 `ops.max_age_hours`。
+- 最近一份摘要为 `failed`，或检查到损坏的摘要。
+- 检查到带 `logs/maintain.log` 的运行没有完成摘要。
+- `phone.port` 无监听。
+
+`status --check` 在上述无人值守检查中有告警时返回非零。
 
 `pc_applied` 只用于展示本次成功维护是否下发了电脑订阅；`ops install` 默认只更新
 手机端，这属于预期状态，不触发健康告警。需要电脑端随维护更新时安装时显式
@@ -219,9 +248,9 @@ control_probe(network.control_target)   # 耗时 < network.control_min_ms → �
 | 复核发现死节点 | 从订阅与所有分组剔除后二次下发 |
 | 手机端无合格节点 | 报错退出，不覆盖旧产物 |
 
-不变量：`build-pc` 不带 `--apply` 绝不写线上路径；改线上前必须备份；终端节点必须
-`_https_ok`（电脑历史链路节点例外，但参与全量复核）；`output/` 的订阅路径固定为
-`/shadowrocket-sub.txt`，换目录不换 URL。
+不变量：下发新配置前必须备份并显式传入 `--apply`；未完成事务允许在预览前自动
+恢复旧配置。终端节点必须有 `_https_ok`（电脑历史链路节点参与全量复核）。
+手机订阅 path 固定为 `/shadowrocket-sub.txt`。
 
 ## 扩展点
 

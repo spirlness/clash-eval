@@ -7,17 +7,16 @@
 //!
 //! - [`select`] 按「地区 → UDP → 最快样本」的顺序抽样，按端点去重；
 //! - [`run`] 读 `scan.json`，关 TUN、起临时内核、逐节点切换 GLOBAL 并请求
-//!   四个检查站点，`verify.require` 全部匹配才写 `_https_ok=true`；
+//!   按 `verify.require` 请求站点，全部匹配才写 `_https_ok=true`；
 //! - TUN 用 RAII guard + Ctrl-C 兜底恢复，二者共享一次性状态；
 //! - `_https` 结构为 `{key: [status, ms]}`，异常为 `[0, "ErrorName"]`。
 
 use std::collections::HashSet;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::{json, Map, Value};
 
 use crate::core::TempCore;
@@ -29,13 +28,44 @@ use crate::util;
 /// UDP 传输协议：没有 TCP 握手，固定进入验证样本。
 const UDP_TYPES: [&str; 2] = ["hysteria2", "tuic"];
 
-/// 真实流量检查站点；`github` 只记录，不参与 `_https_ok` 判定。
-const CHECKS: [(&str, &str); 4] = [
+type Check = (&'static str, &'static str);
+
+/// 可选的检查站点。是否请求、是否参与判定由验证计划决定。
+const CHECKS: [Check; 4] = [
     ("gstatic", "https://www.gstatic.com/generate_204"),
     ("google", "https://www.google.com/generate_204"),
     ("cf", "https://www.cloudflare.com/cdn-cgi/trace"),
     ("github", "https://api.github.com/zen"),
 ];
+
+struct CheckPlan<'a> {
+    require: &'a Value,
+    sites: Vec<Check>,
+}
+
+fn check_plan(cfg: &Config, diagnostics: bool) -> Result<CheckPlan<'_>> {
+    let require = cfg.get("verify.require").context("缺少 verify.require")?;
+    let rules = require
+        .as_object()
+        .filter(|rules| !rules.is_empty())
+        .context("verify.require 必须列出至少一个站点，例如 {gstatic: 204}")?;
+    for (name, status) in rules {
+        if !CHECKS.iter().any(|(key, _)| key == name) {
+            bail!("verify.require 含未知站点 {name}");
+        }
+        if !status
+            .as_f64()
+            .is_some_and(|code| (200.0..300.0).contains(&code) && code.fract() == 0.0)
+        {
+            bail!("verify.require.{name} 必须是 200–299 的整数状态码");
+        }
+    }
+    let sites = CHECKS
+        .into_iter()
+        .filter(|(key, _)| diagnostics || rules.contains_key(*key))
+        .collect();
+    Ok(CheckPlan { require, sites })
+}
 
 /// 缺 `_best` 时的排序/阈值默认值（与 Python `p.get("_best", 99999)` 一致）。
 const UNMEASURED_MS: f64 = 99999.0;
@@ -48,7 +78,7 @@ const UNMEASURED_MS: f64 = 99999.0;
 ///
 /// 顺序与 Python 一致：先取 `_exit ∈ want` 且 `_best ≤ verify.max_ms` 的节点
 /// （扫描顺序），再取 UDP 协议节点（扫描顺序），最后按 `_best` 取
-/// `verify.top_extra` 条最快样本；全程按端点去重，`limit` 非零时截断。
+/// `verify.top_extra` 条最快样本；全程按连接身份去重，`limit` 非零时截断。
 pub fn select(cfg: &Config, scan: &[Node], limit: usize) -> Vec<Node> {
     let mut want: HashSet<String> = HashSet::new();
     for key in ["pc.regions", "phone.regions", "phone.extra_regions"] {
@@ -58,7 +88,7 @@ pub fn select(cfg: &Config, scan: &[Node], limit: usize) -> Vec<Node> {
     let top_extra = cfg.get_i64("verify.top_extra", 14);
 
     let mut sel: Vec<Node> = Vec::new();
-    let mut seen: HashSet<(String, i64)> = HashSet::new();
+    let mut seen = HashSet::new();
 
     for node in scan {
         let wanted = util::nstr(node, "_exit")
@@ -101,9 +131,9 @@ pub fn select(cfg: &Config, scan: &[Node], limit: usize) -> Vec<Node> {
     sel
 }
 
-/// 按端点（`server.lower()` + `port`）去重后追加。
-fn add_unique(sel: &mut Vec<Node>, seen: &mut HashSet<(String, i64)>, node: &Node) {
-    let key = util::endpoint_key(node);
+/// 相同端点的不同配置必须各自验证。
+fn add_unique(sel: &mut Vec<Node>, seen: &mut HashSet<String>, node: &Node) {
+    let key = util::identity_key(node);
     if seen.insert(key) {
         sel.push(node.clone());
     }
@@ -149,28 +179,33 @@ fn same_status(got: &Value, want: &Value) -> bool {
 
 /// 执行验证，返回带 `_https_ok` 的样本并写 `verified.json`。
 pub fn run(cfg: &Config, run: &Run, args: &VerifyArgs) -> Result<Vec<Node>> {
+    let plan = check_plan(cfg, args.diagnostics)?;
     let scan_raw = util::read_json(&run.file("scan.json"), Value::Null)?;
     if scan_raw.is_null() {
         bail!("{} 缺少 scan.json，请先运行 `cnodes.cmd scan`", run.name());
     }
     let scan = scan_nodes(scan_raw)?;
     let mut sel = select(cfg, &scan, args.limit);
-    util::log(format!("验证样本 {}", sel.len()));
-
-    let Some(prev_tun) = net::tun_state(cfg) else {
-        bail!("Clash 控制器不可达，无法关闭 TUN");
-    };
-
-    // Ctrl-C 兜底：中断时恢复 TUN 并停掉临时内核（与 Python `finally` 同序）。
-    let state = Arc::new(InterruptState::new(cfg.clone(), prev_tun));
-    let installed = install_ctrl_c_state(Arc::clone(&state));
-    if !installed {
-        util::log("!! 未能注册 Ctrl-C 兜底处理器，仅依赖 RAII 恢复 TUN");
+    if sel.is_empty() {
+        bail!("没有进入 HTTPS 验证的扫描样本");
     }
-    let _interrupt_clear = interrupt::ClearGuard;
-    let _guard = TunGuard(Arc::clone(&state));
+    let sites: Vec<_> = plan.sites.iter().map(|(key, _)| *key).collect();
+    util::log(format!(
+        "验证样本 {}，检查站点 {}",
+        sel.len(),
+        sites.join(", ")
+    ));
 
-    let outcome = verify_selected(cfg, run, &mut sel, &state);
+    let state = Arc::new(InterruptState {
+        tun: crate::tun::TunGuard::new(cfg)?,
+        core: Mutex::new(None),
+    });
+    let _interrupt_clear = interrupt::ClearGuard;
+    if !install_ctrl_c_state(Arc::clone(&state)) {
+        bail!("无法注册 Ctrl-C 清理处理器");
+    }
+
+    let outcome = verify_selected(cfg, run, &mut sel, &state, &plan);
 
     // 与 Python `finally` 同序：先停内核，再恢复 TUN（guard 在函数结束时执行）。
     let core = {
@@ -181,7 +216,7 @@ pub fn run(cfg: &Config, run: &Run, args: &VerifyArgs) -> Result<Vec<Node>> {
         core.close();
         std::thread::sleep(Duration::from_millis(400));
     }
-    outcome.map(|()| sel)
+    state.tun.finish(outcome.map(|()| sel))
 }
 
 /// 解析 `scan.json`：必须是节点对象数组。
@@ -205,8 +240,9 @@ fn verify_selected(
     run: &Run,
     sel: &mut [Node],
     state: &InterruptState,
+    plan: &CheckPlan<'_>,
 ) -> Result<()> {
-    net::set_tun(cfg, false)?;
+    state.tun.disable()?;
     std::thread::sleep(Duration::from_millis(1500));
 
     let target = cfg.get_str("network.control_target", "1.2.3.4:443");
@@ -217,25 +253,25 @@ fn verify_selected(
         bail!("TUN 仍在拦截流量（控制探测过快），已中止");
     }
 
-    // 剥离 `_` 元数据后送入临时内核；name 保留（缺失时生成 v000 风格的名字）。
+    // 每个样本赋予唯一的临时名称，避免上游同名节点共用验证结果。
     let mut work: Vec<Node> = Vec::with_capacity(sel.len());
-    // 顺序表模拟 Python dict：同名时保留首次插入位置、值指向最后一个节点。
-    let mut origin: Vec<(String, usize)> = Vec::with_capacity(sel.len());
+    let mut names = Vec::with_capacity(sel.len());
     for (idx, node) in sel.iter().enumerate() {
         let mut clean = util::strip_meta(node);
-        let name = match node.get("name") {
-            Some(value) if util::truthy(value) => util::value_string(value),
-            _ => format!("v{:03}", work.len()),
-        };
+        let name = format!("v{idx:04}");
         clean.insert("name".to_string(), Value::String(name.clone()));
-        match origin.iter_mut().find(|(existing, _)| *existing == name) {
-            Some((_, slot)) => *slot = idx,
-            None => origin.push((name, idx)),
-        }
+        names.push(name);
         work.push(clean);
     }
 
-    let core = TempCore::ready(cfg, work, "verify", &run.path, &run.log_path("temp-core"))?;
+    let core = TempCore::new(
+        cfg,
+        work,
+        "verify",
+        &run.path,
+        &run.log_path("temp-core"),
+        true,
+    )?;
     if !core.dropped().is_empty() {
         util::log(format!("内核剔除 {} 条", core.dropped().len()));
     }
@@ -246,20 +282,15 @@ fn verify_selected(
         .collect();
 
     // 先交给共享状态，确保后续任何失败（含 Ctrl-C）都能停掉内核。
-    *state.core.lock().unwrap_or_else(|err| err.into_inner()) = Some(core);
+    {
+        let mut slot = state.core.lock().unwrap_or_else(|err| err.into_inner());
+        state.tun.ensure_active()?;
+        slot.insert(core).start()?;
+    }
 
     let mixed_port = cfg.get_i64("temp_core.mixed_port", 7893);
     let client = build_proxy_client(mixed_port)?;
-    let require = match cfg.get("verify.require") {
-        Some(value) if !value.is_object() => {
-            bail!("verify.require 必须是对象，例如 {{gstatic: 204}}");
-        }
-        Some(value) => value.clone(),
-        None => Value::Object(Map::new()),
-    };
-
-    for (name, idx) in &origin {
-        let idx = *idx;
+    for (idx, name) in names.iter().enumerate() {
         if !alive.contains(name) {
             sel[idx].insert("_https_ok".to_string(), Value::Bool(false));
             let mut rejected = Map::new();
@@ -274,8 +305,8 @@ fn verify_selected(
         put_global(state, name)?;
         std::thread::sleep(Duration::from_millis(300));
 
-        let res = run_checks(&client);
-        let good = https_ok(&res, &require);
+        let res = run_checks(&plan.sites, |url| check_once(&client, url));
+        let good = https_ok(&res, plan.require);
 
         util::log(format!(
             "  {} {:>5}ms {:<9} {}:{} exit={} g={} go={} cf={} gh={}",
@@ -299,10 +330,7 @@ fn verify_selected(
     }
 
     util::write_json(&run.file("verified.json"), &serde_json::to_value(&*sel)?)?;
-    let ok = sel
-        .iter()
-        .filter(|node| util::nbool(node, "_https_ok"))
-        .count();
+    let ok = sel.iter().filter(|node| util::https_verified(node)).count();
     util::log(format!("真实流量通过 {ok}/{}", sel.len()));
     Ok(())
 }
@@ -320,12 +348,18 @@ fn put_global(state: &InterruptState, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// 依次请求四个检查站点，返回 `_https` 结构。
-fn run_checks(client: &reqwest::blocking::Client) -> Map<String, Value> {
+/// 依次请求已选站点，返回 `_https` 结构。
+fn run_checks(
+    sites: &[Check],
+    mut check: impl FnMut(&str) -> std::result::Result<u16, String>,
+) -> Map<String, Value> {
     let mut res: Map<String, Value> = Map::new();
-    for (key, url) in CHECKS {
+    for (index, &(key, url)) in sites.iter().enumerate() {
+        if index > 0 {
+            std::thread::sleep(Duration::from_millis(120));
+        }
         let start = Instant::now();
-        let entry = match check_once(client, url) {
+        let entry = match check(url) {
             Ok(status) => Value::Array(vec![
                 Value::from(status),
                 Value::from(start.elapsed().as_millis() as u64),
@@ -333,8 +367,6 @@ fn run_checks(client: &reqwest::blocking::Client) -> Map<String, Value> {
             Err(name) => Value::Array(vec![Value::from(0), Value::String(name)]),
         };
         res.insert(key.to_string(), entry);
-        // 与 Python 一致：每个站点之间留 0.12s，避免瞬时并发。
-        std::thread::sleep(Duration::from_millis(120));
     }
     res
 }
@@ -404,61 +436,20 @@ fn build_proxy_client(mixed_port: i64) -> Result<reqwest::blocking::Client> {
 // TUN 与临时内核的 Ctrl-C 兜底
 // ---------------------------------------------------------------------------
 
-/// 一次性恢复器：guard 与 Ctrl-C 处理器都可能调用 `restore`，只有第一次生效。
-struct RestoreOnce {
-    cfg: Config,
-    prev: bool,
-    done: AtomicBool,
-}
-
-impl RestoreOnce {
-    fn new(cfg: Config, prev: bool) -> Self {
-        Self {
-            cfg,
-            prev,
-            done: AtomicBool::new(false),
-        }
-    }
-
-    fn restore(&self) {
-        if !self.done.swap(true, Ordering::SeqCst) {
-            net::restore_tun(&self.cfg, Some(self.prev));
-        }
-    }
-}
-
 /// 进程级中断状态：Ctrl-C 时恢复 TUN 并停掉临时内核（对应 Python `finally`）。
 struct InterruptState {
-    restorer: RestoreOnce,
+    tun: crate::tun::TunGuard,
     /// 当前验证使用的临时内核；与 Ctrl-C 处理器共享，避免中断时泄漏子进程
     /// 占用 9099/7893。
     core: Mutex<Option<TempCore>>,
 }
 
-impl InterruptState {
-    fn new(cfg: Config, prev: bool) -> Self {
-        Self {
-            restorer: RestoreOnce::new(cfg, prev),
-            core: Mutex::new(None),
-        }
-    }
-}
-
-/// 作用域结束时恢复 TUN 原状态。
-struct TunGuard(Arc<InterruptState>);
-
-impl Drop for TunGuard {
-    fn drop(&mut self) {
-        self.0.restorer.restore();
-    }
-}
-
 /// 注册当前验证的中断清理：先恢复 TUN（最关键），再停掉临时内核。
 ///
-/// 返回 `false` 表示进程级处理器注册失败；此时仅依赖 RAII guard。
+/// 返回 `false` 表示进程级处理器注册失败，调用方在关闭 TUN 前中止。
 fn install_ctrl_c_state(state: Arc<InterruptState>) -> bool {
     interrupt::set_handler(move || {
-        state.restorer.restore();
+        state.tun.restore_or_log();
         let core = {
             let mut slot = state.core.lock().unwrap_or_else(|err| err.into_inner());
             slot.take()
@@ -467,4 +458,71 @@ fn install_ctrl_c_state(state: Arc<InterruptState>) -> bool {
             core.close();
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> Config {
+        Config {
+            data: crate::config::defaults(),
+            source: None,
+            root: ".".into(),
+        }
+    }
+
+    #[test]
+    fn regular_checks_only_request_required_sites_and_keep_the_same_gate() {
+        let mut cfg = config();
+        let regular = check_plan(&cfg, false).unwrap();
+        let diagnostic = check_plan(&cfg, true).unwrap();
+        assert_eq!(regular.sites, CHECKS[..3]);
+        assert_eq!(diagnostic.sites, CHECKS);
+
+        let mut requested = Vec::new();
+        let mut check = |url: &str| {
+            let (key, _) = CHECKS
+                .iter()
+                .find(|(_, candidate)| *candidate == url)
+                .unwrap();
+            requested.push(*key);
+            match *key {
+                "cf" => Ok(200),
+                "github" => Err("unavailable".into()),
+                _ => Ok(204),
+            }
+        };
+        let regular_results = run_checks(&regular.sites, &mut check);
+        assert!(!regular_results.contains_key("github"));
+        assert!(https_ok(&regular_results, regular.require));
+        let diagnostic_results = run_checks(&diagnostic.sites, &mut check);
+        assert!(https_ok(&diagnostic_results, diagnostic.require));
+        assert_eq!(
+            requested,
+            ["gstatic", "google", "cf", "gstatic", "google", "cf", "github"]
+        );
+
+        cfg.data["verify"]["require"]["github"] = Value::from(200);
+        let required = check_plan(&cfg, false).unwrap();
+        assert_eq!(required.sites, CHECKS);
+        assert!(!https_ok(&diagnostic_results, required.require));
+    }
+
+    #[test]
+    fn invalid_site_or_status_is_rejected_before_verification() {
+        let mut cfg = config();
+        cfg.data["verify"]["require"]["unknown"] = Value::from(200);
+        assert!(check_plan(&cfg, false)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("unknown"));
+        cfg.data["verify"]["require"] = serde_json::json!({"github": 0});
+        assert!(check_plan(&cfg, true)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("github"));
+    }
 }

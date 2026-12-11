@@ -298,7 +298,10 @@ dependencies = [
  "assert_cmd",
  "clap",
  "cnodes-core",
+ "libc",
  "tempfile",
+ "tiny_http",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

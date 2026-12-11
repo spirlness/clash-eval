@@ -1,0 +1,152 @@
+//! TUN state recovery shared by scan and verify, including after process termination.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{net, types::Config, util};
+
+#[derive(Serialize, Deserialize)]
+struct Recovery {
+    controller: String,
+    enabled: bool,
+}
+
+fn journal(cfg: &Config) -> Result<PathBuf> {
+    Ok(cfg
+        .path("paths.data", Some("data"))?
+        .join("tun-recovery.json"))
+}
+
+fn enabled(cfg: &Config) -> Result<bool> {
+    let reply = net::api(cfg, "/configs", "GET", None, Some(Duration::from_secs(5)))?;
+    let config: Value = serde_json::from_str(&reply)?;
+    config["tun"]["enable"]
+        .as_bool()
+        .context("Clash 控制器响应缺少布尔值 tun.enable")
+}
+
+fn set_and_check(cfg: &Config, expected: bool) -> Result<()> {
+    net::set_tun(cfg, expected)?;
+    if enabled(cfg)? != expected {
+        bail!("Clash 控制器没有生效预期的 TUN 状态 {expected}");
+    }
+    Ok(())
+}
+
+fn restore(cfg: &Config, path: &Path, original: bool) -> Result<()> {
+    set_and_check(cfg, original)?;
+    std::fs::remove_file(path).with_context(|| format!("清除 TUN 恢复记录 {}", path.display()))?;
+    util::log(format!(
+        "TUN 已恢复为 {}",
+        if original { "开" } else { "关" }
+    ));
+    Ok(())
+}
+
+pub fn recover_pending(cfg: &Config) -> Result<()> {
+    let path = journal(cfg)?;
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("读取 TUN 恢复记录 {}", path.display()))
+        }
+    };
+    let recovery: Recovery = serde_json::from_slice(&bytes)
+        .with_context(|| format!("解析 TUN 恢复记录 {}", path.display()))?;
+    if recovery.controller != net::controller_endpoint(cfg) {
+        bail!(
+            "TUN 恢复记录属于其他 Clash 控制器，请用原配置重试：{}",
+            path.display()
+        );
+    }
+    restore(cfg, &path, recovery.enabled)
+        .with_context(|| format!("恢复上次 TUN 状态失败，保留记录 {}", path.display()))
+}
+
+enum State {
+    Ready,
+    Pending,
+    Restoring,
+    Finished,
+}
+
+pub(crate) struct TunGuard {
+    cfg: Config,
+    path: PathBuf,
+    recovery: Recovery,
+    state: Mutex<State>,
+}
+
+impl TunGuard {
+    pub(crate) fn new(cfg: &Config) -> Result<Self> {
+        Ok(Self {
+            cfg: cfg.clone(),
+            path: journal(cfg)?,
+            recovery: Recovery {
+                controller: net::controller_endpoint(cfg),
+                enabled: enabled(cfg).context("无法确认 Clash 控制器的原始 TUN 状态")?,
+            },
+            state: Mutex::new(State::Ready),
+        })
+    }
+
+    pub(crate) fn disable(&self) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if !matches!(*state, State::Ready) {
+            bail!("TUN 操作已取消");
+        }
+        if self.path.try_exists()? {
+            bail!("已有未完成的 TUN 恢复记录：{}", self.path.display());
+        }
+        let bytes = serde_json::to_vec(&self.recovery)?;
+        util::write_synced(&self.path, bytes.as_slice())?;
+        // A failed PATCH may still have changed the controller.
+        *state = State::Pending;
+        set_and_check(&self.cfg, false).context("关闭 TUN 失败")
+    }
+
+    pub(crate) fn ensure_active(&self) -> Result<()> {
+        let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if !matches!(*state, State::Pending) {
+            bail!("TUN 操作已取消");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore(&self) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if matches!(*state, State::Pending | State::Restoring) {
+            *state = State::Restoring;
+            restore(&self.cfg, &self.path, self.recovery.enabled)
+                .with_context(|| format!("TUN 恢复失败，保留记录 {}", self.path.display()))?;
+        }
+        *state = State::Finished;
+        Ok(())
+    }
+
+    pub(crate) fn finish<T>(&self, result: Result<T>) -> Result<T> {
+        match (result, self.restore()) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(restore)) => Err(restore),
+            (Err(operation), Err(restore)) => Err(operation.context(format!("{restore:#}"))),
+        }
+    }
+
+    pub(crate) fn restore_or_log(&self) {
+        if let Err(err) = self.restore() {
+            util::log(format!("!! {err:#}"));
+        }
+    }
+}
+
+impl Drop for TunGuard {
+    fn drop(&mut self) {
+        self.restore_or_log();
+    }
+}

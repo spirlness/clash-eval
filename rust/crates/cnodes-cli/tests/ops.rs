@@ -4,10 +4,15 @@
 
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use cnodes_core::ops::{self, RunSummary};
 use cnodes_core::types::Run;
+
+static MAINTENANCE_TEST: Mutex<()> = Mutex::new(());
 
 fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_cnodes"))
@@ -26,6 +31,7 @@ fn runs(cfg_root: &Path) -> Vec<Run> {
 
 #[test]
 fn maintain_failure_writes_failed_summary() {
+    let _serial = MAINTENANCE_TEST.lock().unwrap();
     let tmp = tempfile::tempdir().expect("临时目录");
     let missing = tmp.path().join("missing-sources.txt");
     let output = binary()
@@ -48,6 +54,111 @@ fn maintain_failure_writes_failed_summary() {
         "{:?}",
         summary.error
     );
+}
+
+#[test]
+fn active_scan_blocks_other_cli_and_failed_tun_restore_is_retried() {
+    let _serial = MAINTENANCE_TEST.lock().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+    let conf = root.path().join("settings.yaml");
+    std::fs::write(
+        &conf,
+        format!(
+            "clash:\n  controller: http://{}\nnetwork:\n  control_min_ms: 0\n  control_target: 127.0.0.1:1\n",
+            server.server_addr()
+        ),
+    )
+    .unwrap();
+    let run = root.path().join("run");
+    std::fs::create_dir(&run).unwrap();
+    std::fs::write(run.join("pool.json"), "[]").unwrap();
+
+    let enabled = Arc::new(AtomicBool::new(true));
+    let fail_restore = Arc::new(AtomicBool::new(true));
+    let (disabled_tx, disabled_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let worker = {
+        let server = Arc::clone(&server);
+        let enabled = Arc::clone(&enabled);
+        let fail_restore = Arc::clone(&fail_restore);
+        std::thread::spawn(move || {
+            while let Ok(mut request) = server.recv() {
+                let path = request.url();
+                assert_eq!(path, "/configs");
+                if request.method() == &tiny_http::Method::Get {
+                    let on = enabled.load(Ordering::SeqCst);
+                    request
+                        .respond(tiny_http::Response::from_string(format!(
+                            r#"{{"tun":{{"enable":{on}}}}}"#
+                        )))
+                        .unwrap();
+                } else {
+                    let mut body = String::new();
+                    request.as_reader().read_to_string(&mut body).unwrap();
+                    let on = body.contains("true");
+                    if !on {
+                        enabled.store(false, Ordering::SeqCst);
+                        disabled_tx.send(()).unwrap();
+                        resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }
+                    let status = if on && fail_restore.load(Ordering::SeqCst) {
+                        503
+                    } else {
+                        enabled.store(on, Ordering::SeqCst);
+                        204
+                    };
+                    request.respond(tiny_http::Response::empty(status)).unwrap();
+                }
+            }
+        })
+    };
+    let command = || {
+        let mut command = binary();
+        command
+            .env("CNODES_ROOT", root.path())
+            .args(["--config"])
+            .arg(&conf);
+        command
+    };
+    let scan = command()
+        .args(["scan", "--no-sub", "--run"])
+        .arg(&run)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    disabled_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    let competing = command()
+        .args(["build-pc", "--run"])
+        .arg(&run)
+        .output()
+        .unwrap();
+    resume_tx.send(()).unwrap();
+    assert!(!competing.status.success());
+    assert!(String::from_utf8_lossy(&competing.stdout).contains("另一个 cnodes 进程"));
+    assert!(!run.join("logs/build-pc.log").exists());
+
+    let failed = scan.wait_with_output().unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stdout).contains("TUN 恢复失败"));
+    let journal = root.path().join("data/tun-recovery.json");
+    assert!(journal.is_file());
+    assert!(!enabled.load(Ordering::SeqCst));
+
+    fail_restore.store(false, Ordering::SeqCst);
+    let retry = command()
+        .args(["build-pc", "--run"])
+        .arg(&run)
+        .output()
+        .unwrap();
+    assert!(!retry.status.success(), "运行目录故意缺少 verified.json");
+    assert!(String::from_utf8_lossy(&retry.stdout).contains("TUN 已恢复"));
+    assert!(enabled.load(Ordering::SeqCst));
+    assert!(!journal.exists());
+
+    server.unblock();
+    worker.join().unwrap();
 }
 
 #[test]

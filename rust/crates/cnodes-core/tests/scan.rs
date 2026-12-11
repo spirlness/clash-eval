@@ -369,7 +369,7 @@ fn no_sub_skips_subscription_even_if_path_is_missing() {
 }
 
 #[test]
-fn dedup_is_case_insensitive_and_port_numeric() {
+fn dedup_normalizes_endpoints_but_keeps_different_protocols() {
     let dir = TempDir::new().expect("临时目录");
     let run = new_run(dir.path());
     write_json(
@@ -402,13 +402,14 @@ fn dedup_is_case_insensitive_and_port_numeric() {
         vec![
             pair("Dup.Example.com", "new"),
             pair("dup.example.com", "new"),
+            pair("Dup.Example.com", "udp"),
         ]
     );
     let ports: Vec<i64> = candidates
         .iter()
         .map(|node| node["port"].as_i64().unwrap_or(-1))
         .collect();
-    assert_eq!(ports, vec![443, 8443]);
+    assert_eq!(ports, vec![443, 8443, 443]);
 }
 
 #[test]

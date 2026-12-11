@@ -22,13 +22,13 @@ proxypool 类项目即使已经做过测活，也只当作**预筛选建议**，
 | `learnLi/free-nodes` | release 资产 | `learnli` / `learnli_us` | 聚合 YAML |
 | `Leechuihui/FreeHarbor` | `sub/all.txt` | `freeharbor` | URI 列表 |
 
-同一项目同时提供 YAML 与 URI 时，两份都拉取：不同格式可能丢掉不同字段，`pool`
-会按凭据去重，不会重复计数。
+同一项目同时提供 YAML 与 URI 时，可以拉取两种格式，因为各自保留的字段可能不同。
+`pool` 按完整连接身份合并等价配置。同一地址使用不同凭据或协议参数时，各配置可独立送测。
 
 ## 边界
 
-- 只作为候选：proxypool 的“可用”不等于本项目三站 HTTPS 通过；最终以
-  `verified.json` 的 `_https_ok` 为准。
+- 作为候选来源。是否通过验证由本项目的 `verify.require` 和 `verified.json` 中布尔
+  `_https_ok` 的结果判定。
 - 不直接下发：`build-pc` / `build-phone` 不读取 proxypool 的结论，只读本项目的
   扫描/验证结果。
 - **HTTP 代理 IP 池不是本项目的节点源**：`jhao104/proxy_pool`、`Python3WebSpider/ProxyPool`
@@ -41,7 +41,7 @@ proxypool 类项目即使已经做过测活，也只当作**预筛选建议**，
 
 ## 新增一个候选源
 
-在 `config/sources.txt` 追加一行（`名称<TAB>URL`）即可，无需改代码：
+在 `config/sources.txt` 追加一行，名称与 URL 之间使用 Tab。
 
 ```text
 my_pool	https://example.com/clash.yaml
@@ -52,3 +52,7 @@ my_pool	https://example.com/clash.yaml
 1. URL 返回 Clash/mihomo YAML、base64 订阅或 URI 列表之一（解析器自动识别）。
 2. 不把需要登录、带个人凭据或一次性 token 的地址写进源清单。
 3. 新增后跑一次 `fetch → pool → scan → verify`；不要跳过验证直接下发。
+
+下载结果可查 `<run>/sources.index.json`。同名源按清单顺序取得独立文件名，可以对照
+`<run>/sources.txt` 找到对应条目。默认每源响应体上限 8 MiB，解码后内容上限 16 MiB。
+配置键和故障处理见 [运维手册](RUNBOOK.md#配置键)。

@@ -1,5 +1,7 @@
 //! cnodes 命令行入口（Rust 对等实现）。
 
+mod maintenance_lock;
+
 use std::path::PathBuf;
 
 use anyhow::{bail, Result};
@@ -68,7 +70,7 @@ enum Command {
         /// 只扫服务器位于该国的候选（需先 geo）
         #[arg(long)]
         country: Option<String>,
-        /// 扫描池内全部协议（默认只扫新增/UDP/reality）
+        /// 扫描全池并跳过默认扫描预算
         #[arg(long)]
         all: bool,
         /// 不测试当前订阅里的节点
@@ -84,6 +86,9 @@ enum Command {
         run: Option<String>,
         #[arg(long, default_value_t = 0)]
         limit: usize,
+        /// 同时请求未列入 verify.require 的诊断站点
+        #[arg(long)]
+        diagnostics: bool,
     },
     /// 构建电脑订阅（默认 dry-run）
     BuildPc {
@@ -100,7 +105,7 @@ enum Command {
     BuildPhone {
         #[arg(long)]
         run: Option<String>,
-        /// 输出目录（默认 output/shadowrocket）
+        /// 发布根目录（默认 output/shadowrocket）
         #[arg(long)]
         out: Option<String>,
     },
@@ -179,6 +184,20 @@ fn main() -> std::process::ExitCode {
 }
 
 fn dispatch(cfg: &Config, command: Command, config_path: Option<&std::path::Path>) -> Result<()> {
+    let _maintenance_lock = if matches!(
+        command,
+        Command::Scan { .. }
+            | Command::Verify { .. }
+            | Command::BuildPc { .. }
+            | Command::Maintain { .. }
+    ) {
+        Some(maintenance_lock::MaintenanceLock::acquire()?)
+    } else {
+        None
+    };
+    if _maintenance_lock.is_some() && !matches!(command, Command::Maintain { .. }) {
+        cnodes_core::tun::recover_pending(cfg)?;
+    }
     match command {
         Command::Fetch {
             run,
@@ -210,7 +229,18 @@ fn dispatch(cfg: &Config, command: Command, config_path: Option<&std::path::Path
                 limit,
             },
         ),
-        Command::Verify { run, limit } => cmd_verify(cfg, VerifyArgs { run, limit }),
+        Command::Verify {
+            run,
+            limit,
+            diagnostics,
+        } => cmd_verify(
+            cfg,
+            VerifyArgs {
+                run,
+                limit,
+                diagnostics,
+            },
+        ),
         Command::BuildPc {
             run,
             apply,
@@ -346,7 +376,10 @@ fn cmd_maintain(cfg: &Config, args: MaintainArgs) -> Result<()> {
     let mut summary = ops::RunSummary::new(&run, args.apply);
     let outcome = (|| -> Result<()> {
         // 上次下发若停在 pending，先恢复线上文件与旧 runtime；失败也要留下摘要。
-        summary.stage(&run, "recover", || build_pc::recover_pending(cfg))?;
+        summary.stage(&run, "recover", || {
+            cnodes_core::tun::recover_pending(cfg)?;
+            build_pc::recover_pending(cfg)
+        })?;
 
         let src_file = sources_file(cfg, args.sources.as_deref());
         let items = summary.stage(&run, "prepare", || {
@@ -382,7 +415,7 @@ fn cmd_maintain(cfg: &Config, args: MaintainArgs) -> Result<()> {
         summary.counts.verified = verified.len();
         summary.counts.https_ok = verified
             .iter()
-            .filter(|node| util::nbool(node, "_https_ok"))
+            .filter(|node| util::https_verified(node))
             .count();
 
         util::log("[5/6] 手机端产物");

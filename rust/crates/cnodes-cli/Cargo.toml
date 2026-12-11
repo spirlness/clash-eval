@@ -15,6 +15,13 @@ anyhow.workspace = true
 clap.workspace = true
 cnodes-core = { path = "../cnodes-core" }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 assert_cmd = "2"
 tempfile = "3"
+tiny_http.workspace = true

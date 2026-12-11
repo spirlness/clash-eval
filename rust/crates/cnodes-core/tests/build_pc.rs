@@ -131,9 +131,6 @@ fn build_recovers_pending_transaction_even_on_dry_run() {
     )
     .expect("创建未完成事务");
     transaction.replace(&target, b"new").unwrap();
-    // 模拟下发途中进程被强杀：只剩磁盘上的 pending 清单。
-    std::mem::forget(transaction);
-
     let err = build_pc::build(&cfg, &run, &BuildPcArgs::default())
         .expect_err("缺少 verified.json 仍应报错");
     assert!(err.to_string().contains("verified.json"), "{err}");

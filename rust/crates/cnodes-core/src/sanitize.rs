@@ -148,7 +148,7 @@ fn reality_fields(node: &Node) -> Option<(String, String)> {
 
 /// Python `SHORT_ID_RE.fullmatch`：空串或不超过 8 组两位十六进制。
 fn short_id_ok(text: &str) -> bool {
-    text.len() <= 16 && text.len() % 2 == 0 && text.chars().all(|c| c.is_ascii_hexdigit())
+    text.len() <= 16 && text.len().is_multiple_of(2) && text.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// 近似 Python `base64.urlsafe_b64decode`：解码成功时返回字节数。

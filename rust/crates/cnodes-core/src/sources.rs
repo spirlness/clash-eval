@@ -1,17 +1,19 @@
 //! 免费订阅源下载。源清单格式：名称<TAB>URL，每行一个。
 //!
-//! 与 Python `cnodes/sources.py` 对齐：并发下载、gzip 自动解压、文件名清洗、
-//! 失败聚合。单源处理抽成可注入抓取闭包的私有函数，便于测试。
+//! 并发下载和流式解压，成功的产物才会出现在候选池读取的目录内。
 
-use std::io::Read;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek};
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
+use serde::Serialize;
 
+use crate::net::{self, CopyError};
 use crate::parsing::{decode_utf8_ignore, py_splitlines};
 use crate::types::{Config, FetchStats};
-use crate::util::{human_bytes, log};
+use crate::util::{human_bytes, log, write_synced};
 
 /// 读取源清单；无法读取时返回空列表。
 pub fn load_sources(path: &Path) -> Vec<(String, String)> {
@@ -43,12 +45,12 @@ pub fn fetch_all(
     outdir: &Path,
     workers: Option<usize>,
 ) -> Result<FetchStats> {
-    fetch_all_with(cfg, sources, outdir, workers, |url| {
-        crate::net::fetch(url, cfg, None)
+    fetch_all_with(cfg, sources, outdir, workers, |url, directory, limit| {
+        net::fetch_file(url, cfg, directory, limit)
     })
 }
 
-/// `fetch_all` 的可注入版本：`fetcher` 返回原始字节（未解压）。
+/// `fetcher` 返回已下载的原始临时文件与其字节数。
 fn fetch_all_with<F>(
     cfg: &Config,
     sources: &[(String, String)],
@@ -57,36 +59,76 @@ fn fetch_all_with<F>(
     fetcher: F,
 ) -> Result<FetchStats>
 where
-    F: Fn(&str) -> Result<Vec<u8>> + Sync,
+    F: Fn(&str, &Path, u64) -> Result<(tempfile::NamedTempFile, u64)> + Sync,
 {
+    let max_download = net::download_limit(cfg)?;
+    let max_decoded = net::size_limit(cfg, "fetch.max_decoded_bytes", 16 * 1024 * 1024)?;
     std::fs::create_dir_all(outdir)
         .with_context(|| format!("创建源目录失败：{}", outdir.display()))?;
+    let parent = outdir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let staging = tempfile::Builder::new()
+        .prefix(".cnodes-fetch-")
+        .tempdir_in(parent)
+        .context("创建下载暂存目录失败")?;
+    let mut index_name = outdir.file_name().context("源目录缺少名称")?.to_os_string();
+    index_name.push(".index.json");
+    let filenames = source_filenames(sources);
     let workers = match workers {
         Some(workers) if workers > 0 => workers,
         _ => cfg.get_i64("fetch.workers", 6).max(1) as usize,
     };
 
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(workers)
+        .num_threads(workers.min(sources.len().max(1)))
         .build()
         .context("创建下载线程池失败")?;
-    let fetcher = &fetcher;
-    let results: Vec<SourceResult> = pool.install(|| {
+    let results: Vec<_> = pool.install(|| {
         sources
             .par_iter()
-            .map(|(name, url)| fetch_one(name, url, outdir, fetcher))
+            .zip(filenames.par_iter())
+            .enumerate()
+            .map(|(index, ((name, url), file))| {
+                let mut row = SourceResult {
+                    input_index: index + 1,
+                    name,
+                    file,
+                    downloaded_bytes: None,
+                    written_bytes: None,
+                    error: None,
+                };
+                let result = fetcher(url, staging.path(), max_download).and_then(|(raw, bytes)| {
+                    row.downloaded_bytes = Some(bytes);
+                    store_body(raw, bytes, &outdir.join(file), staging.path(), max_decoded)
+                });
+                match result {
+                    Ok(bytes) => row.written_bytes = Some(bytes),
+                    Err(error) => row.error = Some(format!("{error:#}")),
+                }
+                row
+            })
             .collect()
     });
+    drop(pool);
+    write_synced(
+        &parent.join(index_name),
+        serde_json::to_vec_pretty(&results)?.as_slice(),
+    )
+    .context("写入订阅源下载索引失败")?;
 
     let mut stats = FetchStats::default();
-    for (name, size, error) in results {
-        match error {
+    for row in results {
+        let name = row.name;
+        match row.error {
             Some(error) => {
                 stats.fail += 1;
                 stats.errors.push(format!("{name}: {error}"));
                 log(format!("  FAIL {name:<22} {error}"));
             }
             None => {
+                let size = row.written_bytes.unwrap_or(0);
                 stats.ok += 1;
                 stats.bytes += size;
                 log(format!("  OK   {name:<22} {}", human_bytes(size)));
@@ -105,47 +147,86 @@ where
     Ok(stats)
 }
 
-type SourceResult = (String, u64, Option<String>);
-
-/// 单源下载：抓取 → gzip 解压（按魔数）→ 清洗文件名 → 落盘。
-fn fetch_one(
-    name: &str,
-    url: &str,
-    outdir: &Path,
-    fetcher: &(dyn Fn(&str) -> Result<Vec<u8>> + Sync),
-) -> SourceResult {
-    match fetch_and_store(name, url, outdir, fetcher) {
-        Ok(size) => (name.to_string(), size, None),
-        Err(error) => (name.to_string(), 0, Some(format!("{error}"))),
-    }
+#[derive(Serialize)]
+struct SourceResult<'a> {
+    input_index: usize,
+    name: &'a str,
+    file: &'a str,
+    downloaded_bytes: Option<u64>,
+    written_bytes: Option<u64>,
+    error: Option<String>,
 }
 
-fn fetch_and_store(
-    name: &str,
-    url: &str,
-    outdir: &Path,
-    fetcher: &(dyn Fn(&str) -> Result<Vec<u8>> + Sync),
+fn store_body(
+    mut raw: tempfile::NamedTempFile,
+    bytes: u64,
+    target: &Path,
+    staging: &Path,
+    limit: u64,
 ) -> Result<u64> {
-    let raw = fetcher(url)?;
-    let raw = if raw.starts_with(&[0x1f, 0x8b]) {
-        gunzip(&raw)?
+    let mut signature = [0; 2];
+    if bytes >= 2 {
+        raw.rewind().context("读取下载临时文件失败")?;
+        raw.read_exact(&mut signature)
+            .context("读取下载临时文件失败")?;
+    }
+    let (complete, size) = if signature == [0x1f, 0x8b] {
+        raw.rewind().context("读取 gzip 临时文件失败")?;
+        let mut decoder = flate2::read::MultiGzDecoder::new(raw.as_file_mut());
+        let mut decoded =
+            tempfile::NamedTempFile::new_in(staging).context("创建解压临时文件失败")?;
+        let size = match net::copy_limited(&mut decoder, &mut decoded, limit) {
+            Ok(size) => size,
+            Err(CopyError::Limit) => bail!("解压后内容超过 {limit} 字节"),
+            Err(CopyError::Read(err)) => return Err(err).context("gzip 解压失败"),
+            Err(CopyError::Write(err)) => return Err(err).context("写入解压临时文件失败"),
+        };
+        (decoded, size)
     } else {
-        raw
+        if bytes > limit {
+            bail!("订阅内容超过 {limit} 字节");
+        }
+        (raw, bytes)
     };
-    let file_name = safe_filename(name);
-    std::fs::write(outdir.join(file_name), &raw)?;
-    Ok(raw.len() as u64)
+    complete
+        .as_file()
+        .sync_all()
+        .context("刷写订阅源临时文件失败")?;
+    complete
+        .persist(target)
+        .map_err(|err| err.error)
+        .context("发布订阅源文件失败")?;
+    Ok(size)
 }
 
-/// gzip 解压；多成员流与 Python `gzip.decompress` 对齐。
-fn gunzip(raw: &[u8]) -> Result<Vec<u8>> {
-    let mut decoder = flate2::read::MultiGzDecoder::new(raw);
-    let mut out = Vec::new();
-    decoder.read_to_end(&mut out)?;
-    Ok(out)
+/// Reserve original names first, then suffix conflicts in manifest order.
+fn source_filenames(sources: &[(String, String)]) -> Vec<String> {
+    let names: Vec<_> = sources
+        .iter()
+        .map(|(name, _)| safe_filename(name))
+        .collect();
+    let mut reserved: HashSet<_> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
+    let mut next_suffix = HashMap::new();
+    names
+        .into_iter()
+        .map(|name| {
+            let number = next_suffix.entry(name.to_ascii_lowercase()).or_insert(1);
+            if *number == 1 {
+                *number = 2;
+                return name;
+            }
+            loop {
+                let unique = format!("{name}--{number}");
+                *number += 1;
+                if reserved.insert(unique.to_ascii_lowercase()) {
+                    return unique;
+                }
+            }
+        })
+        .collect()
 }
 
-/// Python `SAFE_RE.sub("_", name)[:60] or "src"`。
+/// Keep compatible names when possible and account for Windows filename aliases.
 fn safe_filename(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut previous_replaced = false;
@@ -158,12 +239,26 @@ fn safe_filename(name: &str) -> String {
             previous_replaced = true;
         }
     }
-    let truncated: String = out.chars().take(60).collect();
-    if truncated.is_empty() {
-        "src".to_string()
-    } else {
-        truncated
+    out.truncate(60.min(out.len()));
+    let name = out.trim_end_matches('.');
+    if name.is_empty() {
+        return "src".to_string();
     }
+    let prefix = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if matches!(prefix.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|device| {
+            prefix
+                .strip_prefix(*device)
+                .is_some_and(|suffix| suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_digit())
+        })
+    {
+        return format!("_{name}");
+    }
+    name.to_string()
 }
 
 /// Python `str.split(None, 1)`：按第一段空白切成至多两段。
@@ -187,6 +282,8 @@ fn split_whitespace_once(line: &str) -> Option<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     fn cfg_with_root(root: &Path) -> Config {
@@ -195,6 +292,18 @@ mod tests {
             source: None,
             root: root.to_path_buf(),
         }
+    }
+
+    fn stage_bytes(directory: &Path, bytes: &[u8]) -> Result<(tempfile::NamedTempFile, u64)> {
+        let mut raw = tempfile::NamedTempFile::new_in(directory)?;
+        raw.write_all(bytes)?;
+        Ok((raw, bytes.len() as u64))
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
     }
 
     #[test]
@@ -229,19 +338,22 @@ mod tests {
             ),
             ("bad".to_string(), "http://example.com/3".to_string()),
         ];
-        let stats = fetch_all_with(&cfg, &sources, &dir.path().join("out"), Some(2), |url| {
-            if url.ends_with('3') {
-                bail!("boom: {url}");
-            }
-            if url.ends_with('1') {
-                let mut encoder =
-                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-                std::io::Write::write_all(&mut encoder, b"hello gzip").unwrap();
-                Ok(encoder.finish().unwrap())
-            } else {
-                Ok(b"plain body".to_vec())
-            }
-        })
+        let stats = fetch_all_with(
+            &cfg,
+            &sources,
+            &dir.path().join("out"),
+            Some(2),
+            |url, staging, _| {
+                if url.ends_with('3') {
+                    bail!("boom: {url}");
+                }
+                if url.ends_with('1') {
+                    stage_bytes(staging, &gzip(b"hello gzip"))
+                } else {
+                    stage_bytes(staging, b"plain body")
+                }
+            },
+        )
         .unwrap();
         assert_eq!(stats.ok, 2);
         assert_eq!(stats.fail, 1);
@@ -265,5 +377,102 @@ mod tests {
         assert_eq!(safe_filename(""), "src");
         assert_eq!(safe_filename(".hidden-file"), ".hidden-file");
         assert_eq!(safe_filename(&"x".repeat(80)).len(), 60);
+        assert_eq!(safe_filename("..."), "src");
+        assert_eq!(safe_filename("AUX.txt"), "_AUX.txt");
+        assert_eq!(safe_filename("name."), "name");
+    }
+
+    #[test]
+    fn filenames_that_collide_after_truncation_get_distinct_outputs() {
+        let base = "a".repeat(60);
+        let files = source_filenames(&[
+            (format!("{base}one"), String::new()),
+            (format!("{base}two"), String::new()),
+        ]);
+        assert_eq!(files, [base.clone(), format!("{base}--2")]);
+    }
+
+    #[test]
+    fn parallel_sources_keep_distinct_files_and_an_index() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("sources");
+        let cfg = cfg_with_root(root.path());
+        let inputs: Vec<_> = ["Name", "NAME.", "name--2", "n/a", "n?a"]
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| {
+                (
+                    name.to_string(),
+                    format!("http://example.invalid/{idx}?secret=test"),
+                )
+            })
+            .collect();
+        let stats = fetch_all_with(&cfg, &inputs, &out, Some(4), |url, staging, _| {
+            let path = url.split('?').next().unwrap();
+            stage_bytes(staging, path.rsplit('/').next().unwrap().as_bytes())
+        })
+        .unwrap();
+        assert_eq!(stats.ok, 5);
+        let manifest = std::fs::read_to_string(root.path().join("sources.index.json")).unwrap();
+        assert!(!manifest.contains("secret=test"));
+        let rows: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        for (index, file) in ["Name", "NAME--3", "name--2", "n_a", "n_a--2"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                std::fs::read_to_string(out.join(file)).unwrap(),
+                index.to_string()
+            );
+            assert_eq!(rows[index]["input_index"], index + 1);
+            assert_eq!(rows[index]["file"], *file);
+            assert_eq!(rows[index]["written_bytes"], 1);
+        }
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 5);
+    }
+
+    #[test]
+    fn decoded_limit_and_gzip_errors_leave_no_partial_output() {
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("sources");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("over"), "previous").unwrap();
+        let mut cfg = cfg_with_root(root.path());
+        cfg.data["fetch"]["max_decoded_bytes"] = 8.into();
+        let names = ["exact", "over", "plain", "broken"];
+        let inputs: Vec<_> = names
+            .iter()
+            .map(|name| (name.to_string(), name.to_string()))
+            .collect();
+        let stats = fetch_all_with(&cfg, &inputs, &out, Some(4), |url, staging, _| {
+            let bytes = match url {
+                "exact" => [gzip(b"abcd"), gzip(b"efgh")].concat(),
+                "over" => [gzip(b"abcdefgh"), gzip(b"i")].concat(),
+                "plain" => b"abcdefghi".to_vec(),
+                _ => {
+                    let mut broken = gzip(b"abc");
+                    broken.pop();
+                    broken
+                }
+            };
+            stage_bytes(staging, &bytes)
+        })
+        .unwrap();
+        assert_eq!((stats.ok, stats.fail, stats.bytes), (1, 3, 8));
+        assert!(stats
+            .errors
+            .iter()
+            .any(|error| error.contains("解压后内容超过 8 字节")));
+        assert!(stats
+            .errors
+            .iter()
+            .any(|error| error.contains("订阅内容超过 8 字节")));
+        assert!(stats
+            .errors
+            .iter()
+            .any(|error| error.contains("gzip 解压失败")));
+        assert_eq!(std::fs::read(out.join("exact")).unwrap(), b"abcdefgh");
+        assert_eq!(std::fs::read(out.join("over")).unwrap(), b"previous");
+        assert_eq!(std::fs::read_dir(out).unwrap().count(), 2);
     }
 }

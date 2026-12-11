@@ -1,12 +1,12 @@
-//! `pool::run` 的 fixture 对照测试：计数、类型分布与 new.json 端点集合。
+//! `pool::run` 的 fixture 对照测试：计数、类型分布及连接身份保留。
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use cnodes_core::config;
 use cnodes_core::pool;
-use cnodes_core::types::{Config, PoolArgs, Run};
-use serde_json::Value;
+use cnodes_core::types::{Config, PoolArgs, Run, ScanArgs};
+use serde_json::{json, Value};
 
 fn fixture_sources() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pool/sources")
@@ -41,7 +41,7 @@ fn endpoints(nodes: &[Value]) -> BTreeSet<String> {
 }
 
 #[test]
-fn pool_run_matches_python_counts_and_new_endpoints() {
+fn pool_keeps_distinct_transport_variants_at_known_endpoints() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config {
         data: config::defaults(),
@@ -63,10 +63,10 @@ fn pool_run_matches_python_counts_and_new_endpoints() {
     assert_eq!(info.files, 5);
     assert_eq!(info.raw, 14);
     assert_eq!(info.valid, 9);
-    assert_eq!(info.unique, 8);
+    assert_eq!(info.unique, 9);
     assert_eq!(info.base, 2);
-    assert_eq!(info.new, 7);
-    assert_eq!(info.union, 9);
+    assert_eq!(info.new, 9);
+    assert_eq!(info.union, 11);
     let types: Vec<(String, usize)> = info.types.clone().into_iter().collect();
     assert_eq!(
         types,
@@ -76,7 +76,7 @@ fn pool_run_matches_python_counts_and_new_endpoints() {
             ("trojan".to_string(), 2),
             ("tuic".to_string(), 1),
             ("vless".to_string(), 1),
-            ("vmess".to_string(), 2),
+            ("vmess".to_string(), 3),
         ]
     );
 
@@ -85,13 +85,14 @@ fn pool_run_matches_python_counts_and_new_endpoints() {
     let stats_json = read_json(&run.file("pool-stats.json"));
     let pool_nodes = pool_json.as_array().unwrap();
     let new_nodes = new_json.as_array().unwrap();
-    assert_eq!(pool_nodes.len(), 9);
-    assert_eq!(new_nodes.len(), 7);
+    assert_eq!(pool_nodes.len(), 11);
+    assert_eq!(new_nodes.len(), 9);
     // base 项原样保留在前。
     assert_eq!(pool_nodes[0]["server"], Value::from("8.8.8.8"));
     assert_eq!(pool_nodes[1]["server"], Value::from("9.9.9.9"));
 
     let expected_endpoints: BTreeSet<String> = [
+        "8.8.8.8:443",
         "vm.example.net:8443",
         "tr.example.org:443",
         "hy.example.org:8443",
@@ -102,10 +103,10 @@ fn pool_run_matches_python_counts_and_new_endpoints() {
     .map(String::from)
     .collect();
     assert_eq!(endpoints(new_nodes), expected_endpoints);
-    // base 中已有端点不再进入 new.json。
+    // 相同 VLESS 地址及 UUID，但 TLS 和 servername 与历史池不同。
     assert!(new_nodes
         .iter()
-        .all(|node| node["server"].as_str() != Some("8.8.8.8")));
+        .any(|node| node["server"] == "8.8.8.8" && node["tls"] == true));
 
     assert_eq!(
         stats_json,
@@ -113,20 +114,111 @@ fn pool_run_matches_python_counts_and_new_endpoints() {
             "files": 5,
             "raw": 14,
             "valid": 9,
-            "unique": 8,
+            "unique": 9,
             "base": 2,
-            "new": 7,
-            "union": 9,
+            "new": 9,
+            "union": 11,
             "types": {
                 "hysteria2": 1,
                 "ss": 1,
                 "trojan": 2,
                 "tuic": 1,
                 "vless": 1,
-                "vmess": 2
+                "vmess": 3
             }
         })
     );
+}
+
+#[test]
+fn rotated_credentials_reach_verification_and_do_not_retain_the_old_proxy() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data: config::defaults(),
+        source: None,
+        root: dir.path().to_path_buf(),
+    };
+    let run = Run {
+        path: dir.path().join("run"),
+    };
+    let old = json!({
+        "name": "BASE0-trojan", "type": "trojan", "server": "rotated.example.com",
+        "port": 443, "password": "old-test-password"
+    });
+    let mut fresh = old.clone();
+    fresh["password"] = "new-test-password".into();
+    let base = dir.path().join("base.json");
+    std::fs::write(&base, json!([old]).to_string()).unwrap();
+    let sources = run.file("sources");
+    std::fs::create_dir_all(&sources).unwrap();
+    std::fs::write(
+        sources.join("rotated.yaml"),
+        format!("proxies:\n  - {fresh}\n"),
+    )
+    .unwrap();
+
+    let info = pool::run(
+        &cfg,
+        &run,
+        &PoolArgs {
+            base: Some(base.to_string_lossy().into_owned()),
+            ..PoolArgs::default()
+        },
+    )
+    .unwrap();
+    assert_eq!((info.new, info.union), (1, 2));
+    assert_eq!(
+        read_json(&run.file("new.json"))[0]["password"],
+        fresh["password"]
+    );
+
+    let mut candidates = cnodes_core::scan::build_candidates(
+        &cfg,
+        &run,
+        &ScanArgs {
+            all: true,
+            no_sub: true,
+            ..ScanArgs::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(candidates.len(), 2);
+    for candidate in &mut candidates {
+        candidate.insert("_exit".into(), "HK".into());
+        candidate.insert("_best".into(), 100.into());
+    }
+    let mut verified = cnodes_core::verify::select(&cfg, &candidates, 0);
+    assert_eq!(verified.len(), 2);
+    for candidate in &mut verified {
+        let passed = if candidate["password"] == fresh["password"] {
+            json!(true)
+        } else {
+            candidate.insert("_best".into(), 50.into());
+            json!("false") // Malformed status must never allow the old credential through.
+        };
+        candidate.insert("_https_ok".into(), passed);
+    }
+    let mut chained = old.clone();
+    chained["name"] = "old-base-dependent".into();
+    chained["dialer-proxy"] = "BASE0-trojan".into();
+    chained["server"] = "downstream.example.com".into();
+    let (online, _) = cnodes_core::select::compose_pc(
+        &cfg,
+        &verified,
+        &json!({"proxies": [old, chained], "rules": ["MATCH,DIRECT"]}),
+    )
+    .unwrap();
+    let proxies = online["proxies"].as_array().unwrap();
+    assert!(proxies
+        .iter()
+        .any(|node| node["password"] == fresh["password"]));
+    assert!(!proxies.iter().any(|node| node["name"] == "BASE0-trojan"));
+    assert!(!proxies
+        .iter()
+        .any(|node| node["server"] == old["server"] && node["password"] == old["password"]));
+    let phone = cnodes_core::select::pick_phone(&cfg, &verified);
+    assert_eq!(phone.len(), 1);
+    assert_eq!(phone[0].node["password"], fresh["password"]);
 }
 
 #[test]

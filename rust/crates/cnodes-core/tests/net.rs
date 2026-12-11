@@ -4,6 +4,7 @@
 //! 9097/7897、真实 TUN、`config/settings.yaml` 或 `data/`。
 
 use std::ffi::OsString;
+use std::io::Cursor;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -410,6 +411,57 @@ fn fetch_falls_back_to_direct_when_proxy_is_down() {
     let requests = target.requests();
     assert_eq!(requests.len(), 1, "direct target should see one request");
     assert_eq!(requests[0].url, "/feed");
+}
+
+#[test]
+fn oversized_content_length_is_terminal_and_does_not_log_url_tokens() {
+    let proxy = MockServer::start(|_| (200, "123456789".to_string()));
+    let target = MockServer::start(|_| (200, "short".to_string()));
+    let mut cfg = test_config(&closed_port_url(), &proxy.base_url, true);
+    cfg.data["fetch"]["max_download_bytes"] = json!(8);
+    let url = format!("{}/feed?token=private-fake-token", target.base_url);
+    let error = net::fetch(&url, &cfg, Some(Duration::from_secs(5)))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("超过 8 字节"));
+    assert!(!error.contains("private-fake-token"));
+    assert_eq!(proxy.requests().len(), 1);
+    assert!(target.requests().is_empty());
+}
+
+#[test]
+fn download_cap_checks_chunked_stream_and_accepts_exact_limit() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", server.server_addr());
+    let handle = thread::spawn(move || {
+        for bytes in [b"12345678".as_slice(), b"123456789".as_slice()] {
+            let request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            let response = Response::new(
+                tiny_http::StatusCode(200),
+                Vec::new(),
+                Cursor::new(bytes),
+                None,
+                None,
+            );
+            let _ = request.respond(response);
+        }
+    });
+    let mut cfg = test_config(&closed_port_url(), "", true);
+    cfg.data["fetch"]["max_download_bytes"] = json!(8);
+    let exact = net::fetch(&endpoint, &cfg, Some(Duration::from_secs(5))).unwrap();
+    assert_eq!(exact, b"12345678");
+    let error = net::fetch(&endpoint, &cfg, Some(Duration::from_secs(5)))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("下载响应超过 8 字节"));
+    assert!(
+        !error.contains("Content-Length"),
+        "the limit must also work without a length header"
+    );
+    handle.join().unwrap();
 }
 
 // ---------------------------------------------------------------------------

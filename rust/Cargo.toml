@@ -5,7 +5,7 @@ members = ["crates/cnodes-core", "crates/cnodes-cli"]
 [workspace.package]
 version = "1.0.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT"
 
 [workspace.dependencies]

@@ -484,6 +484,18 @@ fn merge_unique_keeps_first_and_counts_duplicates() {
     assert_eq!(merged[1]["uuid"], json!("u2"));
 }
 
+#[test]
+fn tuic_identity_includes_password_as_well_as_uuid() {
+    let old = node(json!({
+        "type": "tuic", "server": "example.com", "port": 443,
+        "uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "password": "old"
+    }));
+    let mut rotated = old.clone();
+    rotated.insert("password".into(), json!("rotated"));
+    let (_, duplicates) = merge_unique(vec![old, rotated]);
+    assert_eq!(duplicates, 0);
+}
+
 // ---------------------------------------------------------------------------
 // sanitize.clean_node
 // ---------------------------------------------------------------------------

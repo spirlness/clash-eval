@@ -10,7 +10,9 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
 
 use crate::types::{Config, Node, PcInfo, PhonePick};
-use crate::util::{endpoint_key, nbool, ni64, nstr, strip_meta, truthy, value_string};
+use crate::util::{
+    endpoint_key, https_verified, identity_key, nbool, ni64, nstr, strip_meta, truthy, value_string,
+};
 
 /// 手机端允许的协议。
 const PHONE_TYPES: [&str; 5] = ["vless", "vmess", "trojan", "ss", "hysteria2"];
@@ -69,7 +71,7 @@ pub fn pick_phone(cfg: &Config, verified: &[Node]) -> Vec<PhonePick> {
 
     let mut ok: Vec<&Node> = verified
         .iter()
-        .filter(|node| nbool(node, "_https_ok"))
+        .filter(|node| https_verified(node))
         .filter(|node| {
             nstr(node, "type")
                 .map(|kind| PHONE_TYPES.contains(&kind))
@@ -131,11 +133,15 @@ pub fn compose_pc(cfg: &Config, verified: &[Node], sub: &Value) -> Result<(Value
 
     let surv: Vec<&Node> = verified
         .iter()
-        .filter(|node| nbool(node, "_https_ok") && best(node).is_some_and(|value| value > 0))
+        .filter(|node| https_verified(node) && best(node).is_some_and(|value| value > 0))
         .collect();
-    let mut best_of: HashMap<(String, i64), i64> = HashMap::new();
+    let mut best_of: HashMap<String, i64> = HashMap::new();
     for node in &surv {
-        best_of.insert(endpoint_key(node), best_or(node, MISSING_BEST_MS));
+        let ms = best_or(node, MISSING_BEST_MS);
+        best_of
+            .entry(identity_key(node))
+            .and_modify(|prev| *prev = (*prev).min(ms))
+            .or_insert(ms);
     }
 
     let root = sub
@@ -148,12 +154,11 @@ pub fn compose_pc(cfg: &Config, verified: &[Node], sub: &Value) -> Result<(Value
         let name = nstr(node, "name")
             .ok_or_else(|| anyhow!("订阅节点缺少 name 字段"))?
             .to_string();
-        let endpoint = endpoint_key(node);
         let chained = nbool(node, "dialer-proxy");
         let is_base = name.starts_with(BASE_PREFIX);
         let keep = chained
             || best_of
-                .get(&endpoint)
+                .get(&identity_key(node))
                 .is_some_and(|best| !is_base || *best <= keep_base_max_ms);
         if keep {
             kept.push(node.clone());
@@ -162,7 +167,7 @@ pub fn compose_pc(cfg: &Config, verified: &[Node], sub: &Value) -> Result<(Value
         }
     }
 
-    // 旧底座：只保留端点仍存活且延迟达标的。
+    // 旧底座：原配置必须通过验证且延迟达标。
     let mut bases: Vec<Node> = kept
         .iter()
         .filter(|node| node_name(node).starts_with(BASE_PREFIX))
@@ -170,6 +175,8 @@ pub fn compose_pc(cfg: &Config, verified: &[Node], sub: &Value) -> Result<(Value
         .collect();
     let mut base_eps: HashSet<(String, i64)> = bases.iter().map(endpoint_key).collect();
     let mut used_names: HashSet<String> = kept.iter().map(node_name).collect();
+    // Historical dialer references must not bind to a different newly generated proxy.
+    used_names.extend(dropped.iter().cloned());
 
     // 新底座：按协议优先级 + 延迟排序，同服务器只取一个。
     let mut candidates: Vec<&Node> = surv

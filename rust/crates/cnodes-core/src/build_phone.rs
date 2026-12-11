@@ -9,14 +9,12 @@
 use std::collections::BTreeSet;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, Result};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use qrcode::render::Renderer;
 use qrcode::{EcLevel, QrCode};
-use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::select::pick_phone;
@@ -63,26 +61,28 @@ pub fn build(cfg: &Config, run: &Run, args: &BuildPhoneArgs) -> Result<Vec<Phone
         util::log(format!("  {} -> {}", item.label, item.desc));
     }
 
-    clean_output(&out)?;
+    let staging = crate::phone_output::stage(&out)?;
+    let directory = staging.path();
 
     for (index, item) in items.iter_mut().enumerate() {
-        let path = out.join(format!("{:02}-{}.png", index + 1, item.kind));
+        let path = directory.join(format!("{:02}-{}.png", index + 1, item.kind));
         render_qr_png(&item.uri, &path)?;
         item.png = Some(path);
     }
 
     let uris: Vec<String> = items.iter().map(|item| item.uri.clone()).collect();
-    write_subscription_files(&out, &uris)?;
+    write_subscription_files(directory, &uris)?;
 
     let url = sub_url(cfg);
-    render_qr_png(&url, &out.join("00-subscription.png"))?;
+    render_qr_png(&url, &directory.join("00-subscription.png"))?;
 
-    let html = index_html(cfg, run, &out, &url, &items)?;
-    util::write_text(&out.join("index.html"), &html)?;
+    let html = index_html(cfg, run, directory, &url, &items)?;
+    util::write_text(&directory.join("index.html"), &html)?;
 
-    write_zip(&out, &items)?;
+    write_zip(directory, &items)?;
+    let published = crate::phone_output::publish(&out, staging)?;
 
-    util::log(format!("已写入 {}（订阅地址 {url}）", out.display()));
+    util::log(format!("已发布 {}（订阅地址 {url}）", published.display()));
     Ok(items)
 }
 
@@ -540,29 +540,8 @@ fn hostname() -> Option<String> {
     None
 }
 
-fn png_pattern() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| Regex::new(r"^\d{2}-[A-Za-z0-9]+\.png$").expect("内置正则必须合法"))
-}
-
 fn render_qr_png(text: &str, path: &Path) -> Result<()> {
     std::fs::write(path, qr_png(text)?)?;
-    Ok(())
-}
-
-/// 清理旧的 `00-subscription.png` 与 `NN-<type>.png`。
-fn clean_output(out: &Path) -> Result<()> {
-    for entry in std::fs::read_dir(out)? {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name == "00-subscription.png" || png_pattern().is_match(&name) {
-            std::fs::remove_file(&path)?;
-        }
-    }
     Ok(())
 }
 
@@ -681,52 +660,11 @@ mod tests {
     }
 
     #[test]
-    fn png_pattern_matches_python_regex() {
-        let pattern = png_pattern();
-        assert!(pattern.is_match("01-vless.png"));
-        assert!(pattern.is_match("02-hysteria2.png"));
-        assert!(pattern.is_match("00-subscription.png"));
-        assert!(!pattern.is_match("1-vless.png"));
-        assert!(!pattern.is_match("001-vless.png"));
-        assert!(!pattern.is_match("01-vless.PNG"));
-        assert!(!pattern.is_match("01-vless.png.tmp"));
-        assert!(!pattern.is_match("01-vle ss.png"));
-    }
-
-    #[test]
     fn html_date_formats_first_eight_digits() {
         assert_eq!(html_date("20261209-1700"), "2026-12-09");
         assert_eq!(html_date("20261209"), "2026-12-09");
         assert_eq!(html_date("202612"), "202612");
         assert_eq!(html_date(""), "");
-    }
-
-    #[test]
-    fn clean_output_removes_only_old_qr_files() {
-        let dir = tempfile::tempdir().expect("临时目录");
-        for name in [
-            "00-subscription.png",
-            "01-vless.png",
-            "02-hysteria2.png",
-            "keep.txt",
-            "notes.png",
-            "001-bad.png",
-        ] {
-            std::fs::write(dir.path().join(name), b"x").expect("写入");
-        }
-        clean_output(dir.path()).expect("清理");
-        let mut left: Vec<String> = std::fs::read_dir(dir.path())
-            .expect("读取目录")
-            .map(|entry| {
-                entry
-                    .expect("条目")
-                    .file_name()
-                    .to_string_lossy()
-                    .to_string()
-            })
-            .collect();
-        left.sort();
-        assert_eq!(left, vec!["001-bad.png", "keep.txt", "notes.png"]);
     }
 
     #[test]

@@ -170,7 +170,7 @@ fn select_negative_top_extra_matches_python_slice() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn select_dedupes_endpoints_case_insensitively() {
+fn select_dedupes_equivalent_profiles_case_insensitively() {
     let cfg = test_config(json!({ "verify": { "top_extra": 0 } }));
     let scan = vec![
         node("first", "vless", "Example.COM", 443, Some(100), Some("US")),

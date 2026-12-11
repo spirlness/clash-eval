@@ -99,10 +99,11 @@ pub fn run(cfg: &Config, args: &StatusArgs) -> Result<()> {
 
     log("== 手机端 ==");
     let out = cfg.path("paths.output", Some("output/shadowrocket"))?;
+    let active = crate::phone_output::active_dir(&out)?;
     log(format!(
         "  {}（{} 张二维码）",
-        out.display(),
-        count_pngs(&out)?
+        active.display(),
+        count_pngs(&active)?
     ));
     log(format!("  订阅 {}", build_phone::sub_url(cfg)));
     log(format!("  局域网 IP {}", build_phone::lan_ip(cfg)));

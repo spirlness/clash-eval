@@ -210,6 +210,7 @@ fn build_writes_python_compatible_artifacts() {
         out: Some(out_dir.path().to_string_lossy().to_string()),
     };
     let items = build(&cfg, &run, &args).expect("构建手机产物");
+    let active = cnodes_core::phone_output::active_dir(out_dir.path()).expect("读取已发布目录");
     assert_eq!(items.len(), 6, "fixture 应选出 6 条节点");
 
     let expected = expected_json();
@@ -225,11 +226,10 @@ fn build_writes_python_compatible_artifacts() {
     // Python `write_text` 在 Windows 上把 `\n` 翻译成 CRLF；订阅 base64 编码的是
     // 未翻译的 LF 字符串，只有文件末尾的换行随平台翻译。
     let nl = if cfg!(windows) { "\r\n" } else { "\n" };
-    let nodes = std::fs::read_to_string(out_dir.path().join("shadowrocket-nodes.txt"))
-        .expect("读取 nodes.txt");
+    let nodes =
+        std::fs::read_to_string(active.join("shadowrocket-nodes.txt")).expect("读取 nodes.txt");
     assert_eq!(nodes, format!("{}{nl}", wants.join(nl)));
-    let sub =
-        std::fs::read_to_string(out_dir.path().join("shadowrocket-sub.txt")).expect("读取 sub.txt");
+    let sub = std::fs::read_to_string(active.join("shadowrocket-sub.txt")).expect("读取 sub.txt");
     assert_eq!(
         sub,
         format!("{}{nl}", STANDARD.encode(wants.join("\n"))),
@@ -237,14 +237,11 @@ fn build_writes_python_compatible_artifacts() {
     );
 
     assert!(
-        out_dir.path().join("00-subscription.png").exists(),
+        active.join("00-subscription.png").exists(),
         "应生成订阅二维码"
     );
     let mut png_count = 0;
-    for entry in std::fs::read_dir(out_dir.path())
-        .expect("读取输出目录")
-        .flatten()
-    {
+    for entry in std::fs::read_dir(&active).expect("读取输出目录").flatten() {
         if entry.file_name().to_string_lossy().ends_with(".png") {
             let bytes = std::fs::read(entry.path()).expect("读取 PNG");
             image::load_from_memory(&bytes).expect("PNG 必须可解码");
@@ -253,8 +250,8 @@ fn build_writes_python_compatible_artifacts() {
     }
     assert_eq!(png_count, 7, "1 张订阅码 + 6 张节点码");
 
-    let html = std::fs::read_to_string(out_dir.path().join("index.html")).expect("读取 index.html");
+    let html = std::fs::read_to_string(active.join("index.html")).expect("读取 index.html");
     assert!(html.contains("shadowrocket-sub.txt"));
     assert!(html.contains("6 条直连节点"));
-    assert!(out_dir.path().join("shadowrocket-qr.zip").exists());
+    assert!(active.join("shadowrocket-qr.zip").exists());
 }

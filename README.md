@@ -9,26 +9,28 @@
 
 ## 快速开始
 
-依赖 Rust 1.85+（见 `rust/Cargo.toml` 的 `rust-version`）。
+锁定依赖要求 Rust 1.88+。构建与测试使用已提交的 `rust/Cargo.lock`。
 
 ```powershell
-cargo build --release --manifest-path rust\Cargo.toml
-copy config\settings.example.yaml config\settings.yaml    # 仅首次；填写 clash.* 与 paths.*
-.\cnodes.cmd status
+cargo build --locked --release --manifest-path rust\Cargo.toml
+if (-not (Test-Path config\settings.yaml)) {
+    Copy-Item config\settings.example.yaml config\settings.yaml
+}
 ```
 
-日常维护流程（分步命令、一键 `maintain` / `maintain --apply`、按国家扫描、耗时参考）
-见 [docs/RUNBOOK.md](docs/RUNBOOK.md)；各命令含义见下方命令表。
+首次使用时，填写 `config/settings.yaml` 中的 `clash.*` 和 `paths.*`，并准备
+`coretest/Country.mmdb`，然后用 `.\cnodes.cmd status` 核对本机配置。分步维护、
+电脑下发和计划任务见 [运维手册](docs/RUNBOOK.md)。构建检查见 [Rust 实现说明](rust/README.md#测试)。
 
 ## 命令
 
 | 命令 | 作用 | 关键参数 |
 | --- | --- | --- |
-| `fetch` | 下载全部源到 `<run>/sources/` | `--sources` `--workers` |
+| `fetch` | 下载候选源并生成 `sources.index.json` | `--sources` `--workers` |
 | `pool` | 解析源并合并候选池 | `--dir` `--base` |
 | `geo` | 标注服务器国别（按国家扫描前使用） | `--country` |
-| `scan` | TCP → 握手 → 复测 → 出口 | `--country` `--all` `--no-sub` `--limit` |
-| `verify` | 三站真实流量验证 | `--limit` |
+| `scan` | 按预算选样，依次 TCP → 握手 → 复测 → 出口 | `--country` `--all` `--no-sub` `--limit` |
+| `verify` | 请求 `verify.require` 指定的 HTTPS 站点 | `--limit` `--diagnostics` |
 | `build-pc` | 构建电脑订阅（默认 dry-run） | `--apply` `--no-prune` |
 | `build-phone` | 生成手机端产物 | `--out` |
 | `serve` | 启动订阅 HTTP 服务 | `--port` `--bind` `--dir` |
@@ -42,15 +44,16 @@ copy config\settings.example.yaml config\settings.yaml    # 仅首次；填写 c
 
 `--run` 分两类：`fetch` / `maintain` 每次**新建**运行目录（`--run` 只用于命名，重名
 自动追加 `-2` / `-3`）；`pool` / `geo` / `scan` / `verify` / `build-pc` /
-`build-phone` **默认取最近一次**，`--run` 可复现旧结果；`serve` / `status` / `ops` 不接受
+`build-phone` **默认按目录创建时间取最近一次**，`--run` 可指定已有运行；`serve` / `status` / `ops` 不接受
 `--run`。
 
-每次 `maintain` 结束都会写 `<run>/summary.json`；`status` 据此判断维护是否过期、
-最近是否失败、电脑订阅是否随成功维护下发。`status --check` 在任一项异常时返回
-非零，可直接用于计划任务或外部监控。
+正常完成或报错退出的 `maintain` 会写 `<run>/summary.json`。`status` 据此显示维护
+结果和电脑下发状态。`status --check` 在无人值守部分有告警时返回非零，可用于外部监控。
 
-只有 `build-pc --apply` 与 `maintain --apply` 会写线上订阅 / profile / runtime；
-`scan` / `verify` 会临时关闭 TUN（结束按原状态恢复）；其余命令只写 `data/`、`output/`。
+`build-pc --apply` 与 `maintain --apply` 会下发新电脑订阅。`build-pc` 和 `maintain`
+启动时会自动恢复未完成的下发事务，即使是 dry-run 也可能将线上文件恢复为旧版本。
+`scan`、`verify`、`build-pc` 和 `maintain` 共用跨进程锁，已有命令运行时会报忙退出。
+`scan` / `verify` 临时关闭 TUN，退出前核对恢复结果。恢复失败会返回非零，下一次持锁运行会重试。
 
 ## 数据流
 
@@ -58,10 +61,11 @@ copy config\settings.example.yaml config\settings.yaml    # 仅首次；填写 c
 config/sources.txt
       │ fetch
       ▼
-<run>/sources/                原始 yaml / base64 / URI
+<run>/sources/                yaml / base64 / URI 源文件
+<run>/sources.index.json       源文件映射及下载结果
       │ pool
       ▼
-pool.json（全量）  new.json（相对 base 的新端点）
+pool.json（全量）  new.json（相对 base 的新连接配置）
       │ scan        TUN 关闭 → 控制探测 → TCP → 临时内核握手/复测 → 逐节点出口
       ▼
 scan.json                     可用节点 + 延迟 + 真实出口
@@ -69,11 +73,17 @@ scan.json                     可用节点 + 延迟 + 真实出口
       ▼
 verified.json                 只有 _https_ok=true 才允许下发
       ├─ build-pc    ──► 线上订阅 / profile / runtime（仅 --apply）
-      └─ build-phone ──► output/shadowrocket/
+      └─ build-phone ──► output/shadowrocket/ 下的活动版本
 ```
 
 `select` 不是独立阶段，是 `build-pc` / `build-phone` 内部调用的纯策略模块。
 `geo → scan --country` 为可选旁路，按服务器国别缩小扫描范围。
+
+同地址换凭据或协议参数后会重新握手和验证。端点仍用于复用 TCP 探测结果和控制最终
+订阅的重复项。手机端整批成功后才发布，HTTP 订阅地址继续使用 `/shadowrocket-sub.txt`。
+
+默认扫描会保留当前订阅里的有效候选，之后优先安排近期通过的连接配置，再按端点
+轮流选择候选。同端点的连接配置各自验证，延后的候选可用 `scan --all` 补测。
 
 所有源（包括 proxypool / 聚合项目）都只是**候选源**：它们自己的“可用”结论不参与
 下发，必须重新 `pool → scan → verify`。各项目的入口、边界与新增源的方法见
@@ -89,8 +99,8 @@ clash-eval/
 │   ├── settings.yaml   # 本机配置（含密钥，不入库）
 │   ├── settings.example.yaml
 │   └── sources.txt     # 源清单：名称<TAB>URL
-├── data/               # runs/<时间戳>/、pools/base.json、external/（外部工具）
-├── output/shadowrocket/# 手机端产物（HTTP 服务根目录）
+├── data/               # runs/ 运行记录、pools/ 历史基线、ops/ 计划任务
+├── output/shadowrocket/ # 手机端发布根目录
 ├── coretest/           # 临时内核工作目录（Country.mmdb）
 ├── docs/               # 架构、运维文档
 └── legacy/             # 旧脚本与数据归档（只读）
@@ -103,6 +113,7 @@ clash-eval/
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：分层、模块边界、数据契约、选点策略、不变量
 - [docs/RUNBOOK.md](docs/RUNBOOK.md)：日常运维、下发与回滚、排障、配置键
+- [文件保留与清理](docs/RUNBOOK.md#文件保留与清理)：可重建文件、运行证据和恢复数据
 - [docs/SOURCES.md](docs/SOURCES.md)：候选源与 proxypool 类项目、新增源的方法
 - [rust/README.md](rust/README.md)：实现说明与设计决策
 

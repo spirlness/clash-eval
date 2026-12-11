@@ -5,7 +5,9 @@
 //! Ctrl-C 时按原状态恢复一次并关闭临时内核，随后 `exit(130)`；guard 与
 //! ctrlc 共享「是否已恢复」标记，避免重复恢复。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,7 +22,9 @@ use crate::net;
 use crate::parsing::is_valid;
 use crate::sanitize::clean_node;
 use crate::types::{Config, Node, Run, ScanArgs};
-use crate::util::{self, endpoint_key, log, nbool, nstr, read_json, value_string, write_json};
+use crate::util::{
+    self, endpoint_key, identity_key, log, nbool, nstr, read_json, value_string, write_json,
+};
 
 /// 走 UDP 的协议：不做 TCP 握手，直接塞进临时内核。
 const UDP_TYPES: [&str; 2] = ["hysteria2", "tuic"];
@@ -67,7 +71,10 @@ fn load_new(run: &Run) -> Result<Option<Vec<Node>>> {
     Ok(Some(node_objects(value)))
 }
 
-fn load_subscription(cfg: &Config) -> Result<Vec<Node>> {
+fn load_subscription(cfg: &Config, skip: bool) -> Result<Vec<Node>> {
+    if skip {
+        return Ok(Vec::new());
+    }
     let path = cfg.require("clash.subscription")?;
     let path = Path::new(&path);
     let value = util::load_yaml(path)
@@ -94,20 +101,20 @@ fn srv_cc(node: &Node) -> String {
 
 /// 组装候选：当天新增 + 历史池中的 UDP/reality + 当前订阅节点。
 pub fn build_candidates(cfg: &Config, run: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
+    let sub_nodes = load_subscription(cfg, args.no_sub)?;
+    collect_candidates(run, args, &sub_nodes)
+}
+
+fn collect_candidates(run: &Run, args: &ScanArgs, sub_nodes: &[Node]) -> Result<Vec<Node>> {
     let pool = load_pool(run)?;
     let new = load_new(run)?;
-    let sub_nodes = if args.no_sub {
-        Vec::new()
-    } else {
-        load_subscription(cfg)?
-    };
 
     let country = args.country.as_deref().unwrap_or("").to_uppercase();
     let mut picked: Vec<Node> = Vec::new();
-    let mut seen: HashSet<(String, i64)> = HashSet::new();
+    let mut seen = HashSet::new();
 
     let mut add = |p: &Node, why: &str| {
-        let key = endpoint_key(p);
+        let key = identity_key(p);
         if !seen.insert(key) {
             return;
         }
@@ -122,7 +129,7 @@ pub fn build_candidates(cfg: &Config, run: &Run, args: &ScanArgs) -> Result<Vec<
                 add(p, "geo");
             }
         }
-        for p in &sub_nodes {
+        for p in sub_nodes {
             if srv_cc(p) == country {
                 add(p, "sub");
             }
@@ -152,7 +159,7 @@ pub fn build_candidates(cfg: &Config, run: &Run, args: &ScanArgs) -> Result<Vec<
                 add(p, "pool");
             }
         }
-        for p in &sub_nodes {
+        for p in sub_nodes {
             add(p, "sub");
         }
     }
@@ -164,6 +171,118 @@ pub fn build_candidates(cfg: &Config, run: &Run, args: &ScanArgs) -> Result<Vec<
         picked.truncate(args.limit);
     }
     Ok(picked)
+}
+
+fn daily_rank(day: &str, value: impl Hash) -> u64 {
+    let mut hash = DefaultHasher::new();
+    day.hash(&mut hash);
+    value.hash(&mut hash);
+    hash.finish()
+}
+
+/// Recent results only influence scheduling. A selected profile is still tested again.
+fn recent_verified(cfg: &Config) -> HashSet<String> {
+    let Ok(path) = crate::state::latest_file(cfg, "verified.json", None) else {
+        return HashSet::new();
+    };
+    let age = std::fs::metadata(&path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok());
+    if age.is_none_or(|age| age > Duration::from_secs(48 * 3600)) {
+        return HashSet::new();
+    }
+    match read_json(&path, Value::Null) {
+        Ok(nodes) => node_objects(nodes)
+            .iter()
+            .filter(|node| util::https_verified(node))
+            .map(identity_key)
+            .collect(),
+        Err(_) => HashSet::new(),
+    }
+}
+
+fn apply_budget(
+    candidates: Vec<Node>,
+    subscribed: &HashSet<String>,
+    recent: &HashSet<String>,
+    max_profiles: usize,
+    max_per_endpoint: usize,
+    day: &str,
+) -> Vec<Node> {
+    let mut selected = Vec::new();
+    let mut groups = HashMap::<_, Vec<_>>::new();
+    for node in candidates {
+        let identity = identity_key(&node);
+        if subscribed.contains(&identity) {
+            selected.push(node);
+            continue;
+        }
+        let priority = if recent.contains(&identity) {
+            0
+        } else if nstr(&node, "_why") == Some("new") {
+            1
+        } else {
+            2
+        };
+        let rank = daily_rank(day, &identity);
+        groups
+            .entry(endpoint_key(&node))
+            .or_default()
+            .push((priority, rank, node));
+    }
+    let mut groups: Vec<_> = groups
+        .into_iter()
+        .map(|(endpoint, mut profiles)| {
+            profiles.sort_by_key(|(priority, rank, _)| (*priority, *rank));
+            let has_recent = profiles[0].0 == 0;
+            if max_per_endpoint > 0 {
+                profiles.truncate(max_per_endpoint);
+            }
+            (
+                (!has_recent, daily_rank(day, &endpoint), endpoint),
+                profiles.into_iter(),
+            )
+        })
+        .collect();
+    groups.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+
+    // Give distinct endpoints a slot before adding another configuration at any one endpoint.
+    let mut queue: VecDeque<_> = groups.into_iter().map(|(_, profiles)| profiles).collect();
+    let mut remaining = if max_profiles == 0 {
+        usize::MAX
+    } else {
+        max_profiles.saturating_sub(selected.len())
+    };
+    if remaining < queue.len() && max_per_endpoint != 1 {
+        // When there is no room for every endpoint, reserve up to a fifth of the
+        // available slots for alternatives at endpoints already selected.
+        let first_pass = remaining - remaining / 5;
+        let mut alternatives = VecDeque::new();
+        for _ in 0..first_pass {
+            let mut profiles = queue.pop_front().expect("first pass fits in queue");
+            let (_, _, node) = profiles.next().expect("endpoint group is nonempty");
+            selected.push(node);
+            if profiles.len() != 0 {
+                alternatives.push_back(profiles);
+            }
+        }
+        remaining -= first_pass;
+        alternatives.append(&mut queue);
+        queue = alternatives;
+    }
+    for _ in 0..remaining {
+        let Some(mut profiles) = queue.pop_front() else {
+            break;
+        };
+        if let Some((_, _, node)) = profiles.next() {
+            selected.push(node);
+        }
+        if profiles.len() != 0 {
+            queue.push_back(profiles);
+        }
+    }
+    selected
 }
 
 // ---------------------------------------------------------------------------
@@ -264,49 +383,6 @@ fn save_tcp_cache(path: &Path, rows: &[TcpRow]) -> Result<()> {
 // TUN 双保险：RAII guard + ctrlc
 // ---------------------------------------------------------------------------
 
-struct RestoreState {
-    prev: Option<bool>,
-    restored: bool,
-}
-
-/// 共享的「恢复一次」逻辑；guard 与 ctrlc 处理器都走这里。
-fn restore_once(cfg: &Config, state: &Arc<Mutex<RestoreState>>) {
-    let mut guard = state.lock().unwrap_or_else(|err| err.into_inner());
-    if guard.restored {
-        return;
-    }
-    guard.restored = true;
-    let prev = guard.prev;
-    drop(guard);
-    net::restore_tun(cfg, prev);
-}
-
-/// 作用域退出（含错误与 panic 展开）时恢复 TUN 原状态。
-struct TunGuard {
-    cfg: Config,
-    state: Arc<Mutex<RestoreState>>,
-}
-
-impl Drop for TunGuard {
-    fn drop(&mut self) {
-        restore_once(&self.cfg, &self.state);
-    }
-}
-
-fn install_ctrlc(
-    cfg: &Config,
-    state: &Arc<Mutex<RestoreState>>,
-    core: &Arc<Mutex<Option<TempCore>>>,
-) -> bool {
-    let cfg = cfg.clone();
-    let state = Arc::clone(state);
-    let core = Arc::clone(core);
-    interrupt::set_handler(move || {
-        restore_once(&cfg, &state);
-        close_shared_core(&core);
-    })
-}
-
 /// 临时内核与 Ctrl-C 回调共享；中断时先恢复 TUN，再关闭内核。
 struct CoreGuard {
     core: Arc<Mutex<Option<TempCore>>>,
@@ -401,7 +477,8 @@ fn ipapi_exit(client: &reqwest::blocking::Client) -> Result<Value> {
             .and_then(|text| serde_json::from_str::<Value>(&text).map_err(anyhow::Error::from));
         match parsed {
             Ok(value) => return Ok(value),
-            Err(_) => std::thread::sleep(Duration::from_secs(3 + attempt * 3)),
+            Err(_) if attempt == 0 => std::thread::sleep(Duration::from_secs(3)),
+            Err(err) => return Err(err.context("出口查询重试失败")),
         }
     }
     Err(anyhow!("ip-api failed"))
@@ -490,44 +567,42 @@ struct DelaySample {
 
 fn build_rows(
     tcp_c: &[Node],
-    fresh: Vec<(Node, String, i64)>,
+    fresh: &HashMap<String, (String, i64)>,
     cache: &HashMap<String, i64>,
 ) -> Vec<TcpRow> {
-    let mut rows: Vec<TcpRow> = Vec::new();
-    for node in tcp_c {
-        if let Some(ms) = cache.get(&cache_key(node)) {
-            rows.push(TcpRow {
+    tcp_c
+        .iter()
+        .filter_map(|node| {
+            let key = cache_key(node);
+            let (ip, ms) = if let Some((ip, ms)) = fresh.get(&key) {
+                (Some(ip.clone()), *ms)
+            } else {
+                (None, *cache.get(&key)?)
+            };
+            Some(TcpRow {
                 server: server_string(node),
                 port: util::ni64_or(node, "port", 0),
-                ip: None,
-                ms: *ms,
+                ip,
+                ms,
                 node: node.clone(),
-            });
-        }
-    }
-    for (node, ip, ms) in fresh {
-        rows.push(TcpRow {
-            server: server_string(&node),
-            port: util::ni64_or(&node, "port", 0),
-            ip: Some(ip),
-            ms,
-            node,
-        });
-    }
-    rows
+            })
+        })
+        .collect()
 }
 
 /// 执行扫描，返回可用节点并写 `scan.json`。
 pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
-    let cands = build_candidates(cfg, run_dir, args)?;
+    let subscription = load_subscription(cfg, args.no_sub)?;
+    let cands = collect_candidates(run_dir, args, &subscription)?;
     log(format!("候选 {} 条", cands.len()));
 
     let mut cleaned: Vec<Node> = Vec::new();
+    let mut seen = HashSet::new();
     for p in &cands {
         let Some(mut q) = clean_node(p) else {
             continue;
         };
-        if !is_valid(&q, true) {
+        if !is_valid(&q, true) || !seen.insert(identity_key(&q)) {
             continue;
         }
         for key in ["_why", "_src", "_srv_cc"] {
@@ -536,30 +611,69 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
         }
         cleaned.push(q);
     }
-    let tcp_c: Vec<Node> = cleaned.iter().filter(|p| !is_udp(p)).cloned().collect();
-    let udp_c: Vec<Node> = cleaned.iter().filter(|p| is_udp(p)).cloned().collect();
+    let max_profiles = cfg.get_i64("scan.max_profiles", 6144).max(0) as usize;
+    let max_per_endpoint = cfg.get_i64("scan.max_profiles_per_endpoint", 4).max(0) as usize;
+    if !args.all && !cleaned.is_empty() && (max_profiles > 0 || max_per_endpoint > 0) {
+        let subscribed: HashSet<_> = subscription
+            .iter()
+            .filter_map(clean_node)
+            .map(|node| identity_key(&node))
+            .collect();
+        let before = cleaned.len();
+        let input_endpoints = cleaned
+            .iter()
+            .map(endpoint_key)
+            .collect::<HashSet<_>>()
+            .len();
+        cleaned = apply_budget(
+            cleaned,
+            &subscribed,
+            &recent_verified(cfg),
+            max_profiles,
+            max_per_endpoint,
+            &util::today(),
+        );
+        let selected_endpoints = cleaned
+            .iter()
+            .map(endpoint_key)
+            .collect::<HashSet<_>>()
+            .len();
+        log(format!(
+            "扫描预算：配置 {}/{}，端点 {selected_endpoints}/{input_endpoints}，延后 {} 份配置",
+            cleaned.len(),
+            before,
+            before - cleaned.len()
+        ));
+    }
+    let (udp_c, tcp_c): (Vec<_>, Vec<_>) = cleaned.into_iter().partition(is_udp);
     log(format!("清洗后 TCP {} + UDP {}", tcp_c.len(), udp_c.len()));
 
-    let prev_tun = net::tun_state(cfg)
-        .ok_or_else(|| anyhow!("Clash 控制器不可达，无法确认/关闭 TUN；请先启动 Clash Verge"))?;
-    let restore_state = Arc::new(Mutex::new(RestoreState {
-        prev: Some(prev_tun),
-        restored: false,
-    }));
+    let tun = Arc::new(crate::tun::TunGuard::new(cfg)?);
     let shared_core = Arc::new(Mutex::new(None));
-    let installed = install_ctrlc(cfg, &restore_state, &shared_core);
-    if !installed {
-        log("!! 未能注册 Ctrl-C 兜底处理器，仅依赖 RAII 恢复 TUN");
-    }
+    let interrupt_tun = Arc::clone(&tun);
+    let interrupt_core = Arc::clone(&shared_core);
     let _interrupt_clear = interrupt::ClearGuard;
-    let _tun_guard = TunGuard {
-        cfg: cfg.clone(),
-        state: Arc::clone(&restore_state),
-    };
-    // 声明顺序保证先停内核、再恢复 TUN（与 Python finally 一致）。
+    if !interrupt::set_handler(move || {
+        interrupt_tun.restore_or_log();
+        close_shared_core(&interrupt_core);
+    }) {
+        bail!("无法注册 Ctrl-C 清理处理器");
+    }
     let core_guard = CoreGuard { core: shared_core };
+    let result = scan_with_tun(cfg, run_dir, &tcp_c, &udp_c, &core_guard, &tun);
+    drop(core_guard);
+    tun.finish(result)
+}
 
-    net::set_tun(cfg, false)?;
+fn scan_with_tun(
+    cfg: &Config,
+    run_dir: &Run,
+    tcp_c: &[Node],
+    udp_c: &[Node],
+    core_guard: &CoreGuard,
+    tun: &crate::tun::TunGuard,
+) -> Result<Vec<Node>> {
+    tun.disable()?;
     std::thread::sleep(Duration::from_millis(1500));
     let target = cfg.get_str("network.control_target", "1.2.3.4:443");
     let control_ms = net::control_probe(&target, Duration::from_millis(2500));
@@ -571,30 +685,37 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
     // --- TCP 探测（带缓存） -------------------------------------------------
     let cache_path = run_dir.file("tcp-cache.json");
     let cache = load_tcp_cache(&cache_path)?;
-    let todo: Vec<Node> = tcp_c
+    let mut seen = HashSet::new();
+    let todo: Vec<(String, &Node)> = tcp_c
         .iter()
-        .filter(|node| !cache.contains_key(&cache_key(node)))
-        .cloned()
+        .filter_map(|node| {
+            let key = cache_key(node);
+            (!cache.contains_key(&key) && seen.insert(key.clone())).then_some((key, node))
+        })
         .collect();
     log(format!(
-        "TCP 探测：缓存 {}，待测 {}",
-        tcp_c.len() - todo.len(),
+        "TCP 探测：{} 份连接配置，待测 {} 个端点",
+        tcp_c.len(),
         todo.len()
     ));
 
     let started = Instant::now();
     let tcp_workers = cfg.get_i64("scan.tcp_workers", 200).max(1) as usize;
     let tcp_timeout = Duration::from_secs_f64(cfg.get_f64("scan.tcp_timeout", 2.2).max(0.001));
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(tcp_workers)
-        .build()?;
-    let fresh: Vec<(Node, String, i64)> = pool.install(|| {
-        todo.par_iter()
-            .filter_map(|node| {
-                net::tcp_probe(node, tcp_timeout).map(|(ip, ms)| (node.clone(), ip, ms))
-            })
-            .collect()
-    });
+    let fresh: HashMap<String, (String, i64)> = if todo.is_empty() {
+        HashMap::new()
+    } else {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(tcp_workers.min(todo.len()))
+            .build()?;
+        pool.install(|| {
+            todo.par_iter()
+                .filter_map(|(key, node)| {
+                    net::tcp_probe(node, tcp_timeout).map(|result| (key.clone(), result))
+                })
+                .collect()
+        })
+    };
     log(format!(
         "TCP 开放 {}/{}，用时 {:.0}s",
         fresh.len(),
@@ -602,27 +723,16 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
         started.elapsed().as_secs_f64()
     ));
 
-    let mut rows = build_rows(&tcp_c, fresh, &cache);
+    let mut rows = build_rows(tcp_c, &fresh, &cache);
     save_tcp_cache(&cache_path, &rows)?;
     rows.sort_by_key(|row| row.ms);
 
-    let mut seen_servers: HashSet<String> = HashSet::new();
-    let mut dedup: Vec<&TcpRow> = Vec::new();
-    for row in &rows {
-        if seen_servers.insert(row.server.to_lowercase()) {
-            dedup.push(row);
-        }
-    }
-    log(format!(
-        "TCP 开放 {}，按服务器去重 {}",
-        rows.len(),
-        dedup.len()
-    ));
+    log(format!("TCP 开放端点对应 {} 份连接配置", rows.len()));
 
     // --- 命名并组装握手样本（TCP 先行，UDP 直接加入） -----------------------
     let mut nodes: Vec<Node> = Vec::new();
     let mut meta: HashMap<String, NodeMeta> = HashMap::new();
-    for row in dedup {
+    for row in rows {
         let name = push_sample(&mut nodes, &row.node);
         meta.insert(
             name,
@@ -633,7 +743,7 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
             },
         );
     }
-    for node in &udp_c {
+    for node in udp_c {
         let name = push_sample(&mut nodes, node);
         meta.insert(
             name,
@@ -652,12 +762,13 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
     }
 
     // --- 临时内核握手 -------------------------------------------------------
-    let core = TempCore::ready(
+    let core = TempCore::new(
         cfg,
         nodes,
         "scan",
         &run_dir.path,
         &run_dir.log_path("temp-core"),
+        true,
     )?;
     if !core.dropped().is_empty() {
         let shown: Vec<&str> = core.dropped().iter().take(12).map(String::as_str).collect();
@@ -667,10 +778,14 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
             shown.join(", ")
         ));
     }
-    *core_guard
-        .core
-        .lock()
-        .unwrap_or_else(|err| err.into_inner()) = Some(core);
+    {
+        let mut slot = core_guard
+            .core
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        tun.ensure_active()?;
+        slot.insert(core).start()?;
+    }
     if let Some(pid) = core_guard.get()?.as_ref().and_then(TempCore::pid) {
         log(format!("临时内核 PID {pid}"));
     }
@@ -684,10 +799,10 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
     let delay_timeout = cfg.get_i64("scan.delay_timeout", 6000).max(0) as u64;
     let started = Instant::now();
     let handshake_workers = cfg.get_i64("scan.handshake_workers", 80).max(1) as usize;
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(handshake_workers)
-        .build()?;
     let first: Vec<DelaySample> = {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(handshake_workers.min(core_nodes.len()).max(1))
+            .build()?;
         let core = core_guard.get()?;
         let core = core.as_ref().expect("已检查内核");
         pool.install(|| {
@@ -724,10 +839,18 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
     // --- 复测 ---------------------------------------------------------------
     let rounds = cfg.get_i64("scan.refine_rounds", 2).max(0) as usize;
     let refine_workers = cfg.get_i64("scan.refine_workers", 24).max(1) as usize;
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(refine_workers)
-        .build()?;
-    let mut res: Vec<DelaySample> = {
+    let mut res: Vec<DelaySample> = if rounds == 0 || surv.is_empty() {
+        surv.into_iter()
+            .map(|(node, ms)| DelaySample {
+                node,
+                rounds: vec![ms],
+                best: ms,
+            })
+            .collect()
+    } else {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(refine_workers.min(surv.len()))
+            .build()?;
         let core = core_guard.get()?;
         let core = core.as_ref().expect("已检查内核");
         pool.install(|| {
@@ -800,6 +923,7 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
     log(format!("直连可用 {}", ok.len()));
 
     // --- 逐节点切 GLOBAL 并探测真实出口 -------------------------------------
+    let exit_started = Instant::now();
     let mixed_port = cfg.get_i64("temp_core.mixed_port", 7893);
     let proxy = format!("http://127.0.0.1:{mixed_port}");
     // 禁止连接复用：mihomo 的 GLOBAL 只在建立代理连接时生效，复用旧连接会让
@@ -860,6 +984,11 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
         &run_dir.file("scan.json"),
         &Value::Array(ok.iter().cloned().map(Value::Object).collect()),
     )?;
+    log(format!(
+        "出口探测完成：{} 条，用时 {:.1}s",
+        ok.len(),
+        exit_started.elapsed().as_secs_f64()
+    ));
     log(format!(
         "出口分布：{}",
         counter_repr(ok.iter().map(|node| node.get("_exit")))
@@ -991,5 +1120,111 @@ mod tests {
         let node: Node = serde_json::from_value(json!({"server": "ExAmPle.COM", "port": "443"}))
             .expect("节点是对象");
         assert_eq!(cache_key(&node), "example.com:443");
+    }
+
+    #[test]
+    fn one_tcp_probe_keeps_both_credentials_for_handshake() {
+        let nodes: Vec<Node> = serde_json::from_value(json!([
+            {"server": "example.com", "port": 443, "password": "old"},
+            {"server": "EXAMPLE.COM", "port": "443", "password": "new"},
+            {"server": "example.com", "port": 8443, "password": "other"}
+        ]))
+        .unwrap();
+        let fresh = HashMap::from([("example.com:443".into(), ("192.0.2.1".into(), 100))]);
+        let rows = build_rows(&nodes, &fresh, &HashMap::new());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].node["password"], "old");
+        assert_eq!(rows[1].node["password"], "new");
+        assert!(rows.iter().all(|row| row.ms == 100));
+    }
+
+    #[test]
+    fn budget_preserves_subscribed_profiles_and_samples_distinct_endpoints_first() {
+        let candidate = |server: &str, password: &str, origin: &str| -> Node {
+            serde_json::from_value(json!({
+                "type": "trojan", "server": server, "port": 443, "password": password,
+                "_why": origin
+            }))
+            .unwrap()
+        };
+        let subscribed = candidate("a.example", "current", "new");
+        let recent = candidate("a.example", "recent", "pool");
+        let fresh = candidate("a.example", "rotated", "new");
+        let old = candidate("a.example", "older", "pool");
+        let other = candidate("b.example", "other-endpoint", "new");
+        let subscribed_keys = HashSet::from([identity_key(&subscribed)]);
+        let recent_keys = HashSet::from([identity_key(&recent)]);
+        let candidates = vec![old, other, fresh, recent, subscribed];
+        let passwords = |nodes: Vec<Node>| -> Vec<String> {
+            nodes
+                .iter()
+                .map(|node| value_string(&node["password"]))
+                .collect()
+        };
+        assert_eq!(
+            passwords(apply_budget(
+                candidates.clone(),
+                &subscribed_keys,
+                &recent_keys,
+                3,
+                2,
+                "20261210"
+            )),
+            ["current", "recent", "other-endpoint"],
+        );
+        assert_eq!(
+            passwords(apply_budget(
+                candidates.clone(),
+                &subscribed_keys,
+                &recent_keys,
+                0,
+                2,
+                "20261210"
+            )),
+            ["current", "recent", "other-endpoint", "rotated"],
+        );
+        assert_eq!(
+            passwords(apply_budget(
+                candidates,
+                &subscribed_keys,
+                &recent_keys,
+                1,
+                1,
+                "20261211"
+            )),
+            ["current"],
+        );
+    }
+
+    #[test]
+    fn oversubscribed_budget_reserves_slots_for_alternative_credentials() {
+        let candidates = (0..10)
+            .flat_map(|host| {
+                ["first", "rotated"].map(|password| {
+                    serde_json::from_value::<Node>(json!({
+                        "type": "trojan", "server": format!("node{host}.example"), "port": 443,
+                        "password": password, "_why": "new"
+                    }))
+                    .unwrap()
+                })
+            })
+            .collect();
+        let nodes = apply_budget(
+            candidates,
+            &HashSet::new(),
+            &HashSet::new(),
+            5,
+            4,
+            "20261210",
+        );
+        assert_eq!(nodes.len(), 5);
+        assert_eq!(
+            nodes.iter().map(endpoint_key).collect::<HashSet<_>>().len(),
+            4
+        );
+        assert_eq!(
+            nodes.iter().map(identity_key).collect::<HashSet<_>>().len(),
+            5
+        );
     }
 }

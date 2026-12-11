@@ -3,11 +3,13 @@
 //! 所有对控制器的请求都必须**直连**（绕过系统代理），与 Python `net.DIRECT`
 //! 打开器一致；抓取订阅源时按 `network.fetch_proxy_first` 决定先代理还是先直连。
 
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
-use reqwest::blocking::{Client, ClientBuilder};
+use anyhow::{anyhow, bail, Context, Result};
+use reqwest::blocking::{Client, ClientBuilder, Response};
 use reqwest::{Method, Proxy};
 use serde_json::{json, Value};
 
@@ -20,9 +22,9 @@ const UA: &str = "clash-eval/1.0";
 /// 控制器请求的默认超时（Python `api` 的默认参数）。
 const DEFAULT_API_TIMEOUT: Duration = Duration::from_secs(20);
 
-fn controller_url(cfg: &Config, path: &str) -> String {
+pub(crate) fn controller_endpoint(cfg: &Config) -> String {
     let base = cfg.get_str("clash.controller", "http://127.0.0.1:9097");
-    format!("{}{}", base.trim_end_matches('/'), path)
+    base.trim_end_matches('/').to_string()
 }
 
 /// 直连客户端：显式禁用系统/环境代理，与 Python `net.DIRECT` 对齐。
@@ -44,7 +46,7 @@ pub fn api(
     let mut request = client
         .request(
             Method::from_bytes(method.as_bytes())?,
-            controller_url(cfg, path),
+            format!("{}{path}", controller_endpoint(cfg)),
         )
         .header(
             "Authorization",
@@ -165,6 +167,42 @@ pub fn tcp_probe(node: &Node, timeout: Duration) -> Option<(String, i64)> {
 
 /// 抓取 URL：按配置决定先走本机代理还是先直连，全部失败返回错误。
 pub fn fetch(url: &str, cfg: &Config, timeout: Option<Duration>) -> Result<Vec<u8>> {
+    let limit = download_limit(cfg)?;
+    fetch_into(url, cfg, timeout, limit, || Ok(Vec::new())).map(|(bytes, _)| bytes)
+}
+
+pub(crate) fn size_limit(cfg: &Config, key: &str, default: u64) -> Result<u64> {
+    match cfg.get(key) {
+        None => Ok(default),
+        Some(value) => value
+            .as_u64()
+            .filter(|limit| *limit > 0)
+            .with_context(|| format!("{key} 必须是大于 0 的整数字节数")),
+    }
+}
+
+pub(crate) fn download_limit(cfg: &Config) -> Result<u64> {
+    size_limit(cfg, "fetch.max_download_bytes", 8 * 1024 * 1024)
+}
+
+pub(crate) fn fetch_file(
+    url: &str,
+    cfg: &Config,
+    directory: &Path,
+    limit: u64,
+) -> Result<(tempfile::NamedTempFile, u64)> {
+    fetch_into(url, cfg, None, limit, || {
+        tempfile::NamedTempFile::new_in(directory)
+    })
+}
+
+fn fetch_into<W: Write>(
+    url: &str,
+    cfg: &Config,
+    timeout: Option<Duration>,
+    limit: u64,
+    mut sink: impl FnMut() -> io::Result<W>,
+) -> Result<(W, u64)> {
     let timeout = match timeout {
         Some(value) if !value.is_zero() => value,
         _ => {
@@ -187,15 +225,53 @@ pub fn fetch(url: &str, cfg: &Config, timeout: Option<Duration>) -> Result<Vec<u
     let mut errors = Vec::new();
     for entry in order {
         let label = if entry.is_some() { "proxy" } else { "direct" };
-        match fetch_once(url, entry.as_deref(), timeout) {
-            Ok(bytes) => return Ok(bytes),
-            Err(_) => errors.push(format!("{label}:Reqwest")),
+        let mut response = match fetch_response(url, entry.as_deref(), timeout) {
+            Ok(response) => response,
+            Err(error) => {
+                errors.push(format!("{label}:{}", failure_kind(&error)));
+                continue;
+            }
+        };
+        if response
+            .content_length()
+            .is_some_and(|length| length > limit)
+        {
+            bail!("下载响应超过 {limit} 字节（Content-Length）");
+        }
+        let mut output = sink().context("创建下载临时文件失败")?;
+        match copy_limited(&mut response, &mut output, limit) {
+            Ok(bytes) => return Ok((output, bytes)),
+            Err(CopyError::Limit) => bail!("下载响应超过 {limit} 字节"),
+            Err(CopyError::Write(err)) => return Err(err).context("写入下载临时文件失败"),
+            Err(CopyError::Read(err)) => {
+                let reason = err
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<reqwest::Error>())
+                    .map(failure_kind)
+                    .unwrap_or_else(|| "读响应体失败".into());
+                errors.push(format!("{label}:{reason}"));
+            }
         }
     }
     Err(anyhow!(errors.join(" / ")))
 }
 
-fn fetch_once(url: &str, proxy: Option<&str>, timeout: Duration) -> Result<Vec<u8>> {
+fn failure_kind(error: &reqwest::Error) -> String {
+    // URLs may include private tokens. Keep diagnostics limited to the error category.
+    if let Some(status) = error.status() {
+        format!("HTTP {}", status.as_u16())
+    } else if error.is_timeout() {
+        "超时".into()
+    } else if error.is_connect() {
+        "连接失败".into()
+    } else if error.is_builder() {
+        "请求或代理配置无效".into()
+    } else {
+        "HTTP 传输失败".into()
+    }
+}
+
+fn fetch_response(url: &str, proxy: Option<&str>, timeout: Duration) -> reqwest::Result<Response> {
     let builder = match proxy {
         // `.proxy()` 会自动关闭系统代理；显式代理优先且不叠加环境代理。
         Some(proxy) => Client::builder().proxy(Proxy::all(proxy)?),
@@ -203,11 +279,43 @@ fn fetch_once(url: &str, proxy: Option<&str>, timeout: Duration) -> Result<Vec<u
     };
     // 关闭自动 gzip：Python 的 fetch 返回服务器原始字节，由 sources 判断 magic。
     let client = builder.gzip(false).timeout(timeout).build()?;
-    let response = client
+    client
         .get(url)
         .header("User-Agent", UA)
         .header("Accept", "*/*")
         .send()?
-        .error_for_status()?;
-    Ok(response.bytes()?.to_vec())
+        .error_for_status()
+}
+
+pub(crate) enum CopyError {
+    Read(io::Error),
+    Write(io::Error),
+    Limit,
+}
+
+/// Stream up to the cap and check one extra byte to distinguish an exact fit from overflow.
+pub(crate) fn copy_limited(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    limit: u64,
+) -> std::result::Result<u64, CopyError> {
+    let mut buffer = [0; 8192];
+    let mut bytes = 0;
+    loop {
+        let remaining = limit - bytes;
+        let chunk = remaining.saturating_add(1).min(buffer.len() as u64) as usize;
+        let size = match reader.read(&mut buffer[..chunk]) {
+            Ok(0) => return Ok(bytes),
+            Ok(size) => size,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(CopyError::Read(err)),
+        };
+        if size as u64 > remaining {
+            return Err(CopyError::Limit);
+        }
+        writer
+            .write_all(&buffer[..size])
+            .map_err(CopyError::Write)?;
+        bytes += size as u64;
+    }
 }

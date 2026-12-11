@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use regex::Regex;
 use serde_json::{Map, Value};
 
@@ -85,15 +85,38 @@ pub fn write_text(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(path, translated)
 }
 
-pub fn write_json(path: &Path, obj: &Value) -> Result<PathBuf> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+pub fn write_json(path: &Path, obj: &impl serde::Serialize) -> Result<PathBuf> {
+    use std::io::{BufWriter, Write};
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = BufWriter::new(temporary.as_file_mut());
+        serde_json::to_writer_pretty(&mut writer, obj)?;
+        writer.flush()?;
     }
-    let tmp = tmp_path(path);
-    let text = serde_json::to_string_pretty(obj)?;
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)?;
+    temporary.persist(path).map_err(|err| err.error)?;
     Ok(path.to_path_buf())
+}
+
+/// Write recovery data to a unique sibling file and flush it before replacing the target.
+pub(crate) fn write_synced(path: &Path, mut contents: impl std::io::Read) -> Result<()> {
+    let parent = path.parent().context("写入目标缺少父目录")?;
+    std::fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::copy(&mut contents, &mut temporary)?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(path)
+        .map_err(|err| err.error)
+        .with_context(|| format!("原子替换失败：{}", path.display()))?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 /// 读取 YAML 并转换成 JSON 值。
@@ -279,21 +302,29 @@ pub fn endpoint_key(node: &Node) -> (String, i64) {
     )
 }
 
-/// 凭据键：`(type, server.lower(), port, uuid or password)`。
-pub fn identity_key(node: &Node) -> (String, String, i64, String) {
-    let credential = ["uuid", "password"]
-        .iter()
-        .find_map(|key| node.get(*key).filter(|v| truthy(v)).map(value_string))
-        .unwrap_or_default();
-    (
-        node.get("type").map(value_string).unwrap_or_default(),
-        node.get("server")
-            .map(value_string)
-            .unwrap_or_default()
-            .to_lowercase(),
-        node.get("port").and_then(value_i64).unwrap_or(0),
-        credential,
-    )
+/// 连接身份包含全部凭据与协议配置，忽略显示名称、字段顺序和流水线元数据。
+/// 仅在内存中比较，禁止记录到日志。
+pub fn identity_key(node: &Node) -> String {
+    let mut comparable = strip_meta(node);
+    comparable.remove("name");
+    let (server, port) = endpoint_key(node);
+    comparable.insert("server".into(), Value::from(server));
+    comparable.insert("port".into(), Value::from(port));
+    if let Some(uuid) = nstr(node, "uuid") {
+        comparable.insert("uuid".into(), Value::from(uuid.to_ascii_lowercase()));
+    }
+    if matches!(nstr(node, "type"), Some("vless" | "vmess" | "trojan"))
+        && nstr(node, "network") == Some("tcp")
+    {
+        comparable.remove("network");
+    }
+    let mut value = Value::Object(comparable);
+    value.sort_all_objects();
+    value.to_string()
+}
+
+pub fn https_verified(node: &Node) -> bool {
+    node.get("_https_ok").and_then(Value::as_bool) == Some(true)
 }
 
 /// 去掉 `_` 前缀的流水线元数据。

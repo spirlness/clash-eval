@@ -72,10 +72,27 @@ fn serve_file(request: Request, root: &Path, head_only: bool) -> u16 {
         .to_string();
 
     // 目录与路径规范化：拒绝 `..` 和跳出服务根目录的请求。
-    if decoded.split('/').any(|part| part == "..") {
+    if decoded
+        .split(['/', '\\'])
+        .any(|part| part == ".." || crate::phone_output::is_private(part))
+    {
         return respond_text(request, 403, "403 Forbidden");
     }
-    let mut path = root.join(decoded.trim_start_matches('/'));
+    let active =
+        match crate::phone_output::active_dir(root).and_then(|path| Ok(path.canonicalize()?)) {
+            Ok(active) => active,
+            Err(err) => {
+                log(format!("手机发布目录不可用：{err:#}"));
+                return respond_text(request, 503, "503 Service Unavailable");
+            }
+        };
+    let mut path = match active.join(decoded.trim_start_matches('/')).canonicalize() {
+        Ok(path) => path,
+        Err(_) => return respond_text(request, 404, "404 Not Found"),
+    };
+    if !is_public(&path, &active) {
+        return respond_text(request, 403, "403 Forbidden");
+    }
     if path.is_dir() {
         if !decoded.ends_with('/') {
             let location = format!("{decoded}/");
@@ -84,20 +101,19 @@ fn serve_file(request: Request, root: &Path, head_only: bool) -> u16 {
             let _ = request.respond(response);
             return 301;
         }
-        path = path.join("index.html");
+        path = match path.join("index.html").canonicalize() {
+            Ok(path) => path,
+            Err(_) => return respond_text(request, 404, "404 Not Found"),
+        };
+        if !is_public(&path, &active) {
+            return respond_text(request, 403, "403 Forbidden");
+        }
     }
-    let canonical = match path.canonicalize() {
-        Ok(path) => path,
-        Err(_) => return respond_text(request, 404, "404 Not Found"),
-    };
-    if !canonical.starts_with(root) {
-        return respond_text(request, 403, "403 Forbidden");
-    }
-    let bytes = match std::fs::read(&canonical) {
+    let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(_) => return respond_text(request, 404, "404 Not Found"),
     };
-    let content_type = content_type(&canonical);
+    let content_type = content_type(&path);
     let length = bytes.len();
     let response = if head_only {
         Response::from_data(Vec::new())
@@ -108,6 +124,14 @@ fn serve_file(request: Request, root: &Path, head_only: bool) -> u16 {
     };
     let _ = request.respond(response);
     200
+}
+
+fn is_public(path: &Path, root: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|relative| {
+        relative
+            .components()
+            .all(|part| !crate::phone_output::is_private(&part.as_os_str().to_string_lossy()))
+    })
 }
 
 fn respond_text(request: Request, code: u16, text: &str) -> u16 {

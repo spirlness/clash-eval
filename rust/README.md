@@ -4,9 +4,8 @@
 迁移期的 parity 测试保留为回归测试。
 
 ```powershell
-cargo build --release --manifest-path rust\Cargo.toml
-cargo test --workspace --manifest-path rust\Cargo.toml
-cargo run -p cnodes-cli --manifest-path rust\Cargo.toml -- --help
+cargo build --locked --release --manifest-path rust\Cargo.toml
+cargo run --locked -p cnodes-cli --manifest-path rust\Cargo.toml -- --help
 ```
 
 `cnodes.cmd` 从仓库根执行；cargo 命令带 `--manifest-path rust\Cargo.toml`（根目录没有
@@ -32,6 +31,7 @@ rust/
 │   │       ├── pool.rs         # 候选池
 │   │       ├── geo.rs          # 服务器国别标注
 │   │       ├── net.rs          # Clash 控制面 / TUN / TCP / HTTP
+│   │       ├── tun.rs          # 记录、核对、恢复 TUN 原状态
 │   │       ├── core.rs         # 临时 mihomo 内核
 │   │       ├── interrupt.rs    # 进程级 Ctrl-C 分发与清理 guard
 │   │       ├── scan.rs         # 直连扫描
@@ -40,12 +40,13 @@ rust/
 │   │       ├── build_pc.rs     # 电脑订阅构建与下发
 │   │       ├── transaction.rs  # 下发备份、原子替换与崩溃恢复
 │   │       ├── build_phone.rs  # 手机 URI/二维码/订阅页
+│   │       ├── phone_output.rs  # 手机产物版本及发布指针
 │   │       ├── server.rs       # 静态 HTTP 服务
 │   │       ├── status.rs       # 一屏状态
 │   │       ├── ops.rs          # 运行摘要与无人值守健康检查
 │   │       └── scheduler.rs    # Windows 计划任务安装/查询/卸载
 │   └── cnodes-cli/
-│       └── src/main.rs         # clap 子命令
+│       └── src/                # clap 子命令与跨进程维护锁
 └── fixtures/                   # 提交到仓库的小样本（无凭据）
 ```
 
@@ -67,13 +68,30 @@ rust/
 
 ## 测试
 
-fixture 在 `rust/fixtures/`，不含真实节点凭据。需要 `mihomo -t` 的测试会从
-`coretest/Country.mmdb` 只读复制到临时目录，也可用 `CNODES_TEST_COUNTRY_MMDB`
-指定其他路径。测试一律用临时目录与 `127.0.0.1:0` 临时端口，不碰线上 9097、
-`phone.port` 与 `data/`、`output/`，可随时运行（包括 `serve` 在跑时）。
+测试样本在 `rust/fixtures/`。完整测试需要 Windows 上默认安装位置的 mihomo
+（`C:\Program Files\Clash Verge\verge-mihomo.exe`）。内核集成测试会从
+`coretest/Country.mmdb` 复制数据库到临时目录，也可用 `CNODES_TEST_COUNTRY_MMDB`
+指定其他位置。测试使用临时目录和本地临时端口。`ip_api_live_lookup` 是显式忽略的联网测试。
 
 ```powershell
 cargo fmt --all --manifest-path rust\Cargo.toml -- --check
-cargo clippy --workspace --all-targets --manifest-path rust\Cargo.toml -- -D warnings
-cargo test --workspace --manifest-path rust\Cargo.toml
+cargo clippy --locked --workspace --all-targets --manifest-path rust\Cargo.toml -- -D warnings
+cargo test --locked --workspace --manifest-path rust\Cargo.toml
 ```
+
+改动上线前再构建 release 版本并用 `.\cnodes.cmd status` 核对本机状态。入口优先
+使用 release；只构建或测试 debug 时，可用上面的 `cargo run` 验证新 CLI。
+
+## 性能验证
+
+用同一份归档源目录和 `base.json` 对比 `pool` 的耗时、峰值工作集和产出数量。
+2026-12-10 的本机 release 回放使用 51 个源文件和 57,353 条原始记录，各运行 3 次。
+
+| 指标 | 优化前 | 优化后 |
+| --- | ---: | ---: |
+| 耗时中位数 | 1.85 秒 | 1.63 秒 |
+| 峰值工作集中位数 | 450.59 MiB | 189.93 MiB |
+| 合并池连接配置数 | 38,617 | 38,617 |
+
+这些数字来自本机离线回放。`scan` 的预算日志可核对送测配置数、端点数和延后数；
+完整维护的阶段耗时与节点计数见该运行的 `summary.json`。
