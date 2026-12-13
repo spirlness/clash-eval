@@ -432,11 +432,12 @@ impl TempCore {
         Ok(core)
     }
 
-    /// 第二个实例使用独立的数据目录和两个回环端口。
+    /// 每个辅助实例使用独立的数据目录和两个回环端口。
     pub(crate) fn isolated(
         cfg: &Config,
         nodes: Vec<Node>,
         run: &crate::types::Run,
+        lane: usize,
     ) -> Result<Self> {
         let home = tempfile::Builder::new()
             .prefix("scan-exit-")
@@ -461,9 +462,9 @@ impl TempCore {
         let mut core = Self::new(
             &cfg,
             nodes,
-            "scan-exit",
+            &format!("scan-exit-{lane}"),
             home.path(),
-            &run.log_path("temp-core-exit"),
+            &run.log_path(&format!("temp-core-exit-{lane}")),
             false,
         )?;
         core._private_home = Some(home);

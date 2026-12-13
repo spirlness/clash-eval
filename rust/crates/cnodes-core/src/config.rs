@@ -46,6 +46,7 @@ const DEFAULTS_JSON: &str = r#"{
     "fetch_proxy_first": true
   },
   "fetch": {
+    "backoff": false,
     "workers": 6,
     "timeout": 30,
     "max_download_bytes": 8388608,
@@ -58,11 +59,14 @@ const DEFAULTS_JSON: &str = r#"{
     "tcp_timeout": 2.2,
     "handshake_workers": 80,
     "refine_workers": 24,
-    "exit_workers": 2,
+    "exit_workers": 6,
+    "retry_exit": true,
     "delay_timeout": 6000,
     "refine_rounds": 2
   },
   "verify": {
+    "workers": 6,
+    "retry_transport": true,
     "max_ms": 4000,
     "top_extra": 14,
     "require": {
@@ -72,6 +76,7 @@ const DEFAULTS_JSON: &str = r#"{
     }
   },
   "pc": {
+    "recheck_workers": 4,
     "max_bases": 4,
     "base_max_ms": 3500,
     "keep_base_max_ms": 800,
@@ -129,6 +134,9 @@ pub fn load(path: Option<&Path>) -> Result<Config> {
             .unwrap_or_else(|| root.join("config").join("settings.yaml")),
     };
 
+    if (path.is_some() || std::env::var_os("CNODES_CONFIG").is_some()) && !chosen.is_file() {
+        bail!("指定配置文件不存在 {}", chosen.display())
+    }
     let mut data = defaults();
     if chosen.exists() {
         let raw = load_yaml(&chosen)?;
@@ -136,11 +144,13 @@ pub fn load(path: Option<&Path>) -> Result<Config> {
             bail!("配置文件格式错误：{}", chosen.display());
         }
         data = deep_merge(&data, &raw);
-        Ok(Config {
+        let cfg = Config {
             data,
             source: Some(chosen),
             root,
-        })
+        };
+        validate(&cfg)?;
+        Ok(cfg)
     } else {
         Ok(Config {
             data,
@@ -314,4 +324,109 @@ pub fn expand_vars(raw: &str) -> String {
         i += 1;
     }
     out
+}
+
+#[derive(serde::Deserialize)]
+struct Concurrency {
+    pub verify: VerifySettings,
+    pub pc: PcSettings,
+}
+#[derive(serde::Deserialize)]
+struct VerifySettings {
+    pub workers: u8,
+}
+#[derive(serde::Deserialize)]
+struct PcSettings {
+    pub recheck_workers: u8,
+}
+pub fn validate(cfg: &Config) -> Result<()> {
+    let known = defaults();
+    for (section, fields) in known.as_object().unwrap() {
+        let actual = cfg
+            .get(section)
+            .and_then(Value::as_object)
+            .ok_or_else(|| anyhow::anyhow!("{section} 应为配置表"))?;
+        for (key, value) in actual {
+            let dotted = format!("{section}.{key}");
+            let Some(default) = fields.get(key) else {
+                eprintln!("警告 未识别配置 {dotted}");
+                continue;
+            };
+            let valid = match default {
+                Value::Bool(_) => value.is_boolean(),
+                Value::String(_) => value.is_string() || (value.is_null() && default == ""),
+                Value::Array(_) => value
+                    .as_array()
+                    .is_some_and(|a| a.iter().all(Value::is_string)),
+                Value::Number(_)
+                    if matches!(
+                        dotted.as_str(),
+                        "scan.tcp_timeout" | "network.control_min_ms" | "fetch.timeout"
+                    ) =>
+                {
+                    value.as_f64().is_some_and(|v| {
+                        (0.0..=86400000.0).contains(&v) && (v > 0.0 || key == "control_min_ms")
+                    })
+                }
+                Value::Number(_) if key == "top_extra" => value.as_i64().is_some(),
+                Value::Number(_) => value.as_u64().is_some_and(|n| n <= i64::MAX as u64),
+                _ => value.is_object(),
+            };
+            if !valid {
+                bail!("配置类型或范围错误 {dotted}")
+            }
+        }
+    }
+    for key in cfg.data.as_object().unwrap().keys() {
+        if known.get(key).is_none() {
+            eprintln!("警告 未识别配置组 {key}")
+        }
+    }
+    for (key, max) in [
+        ("phone.port", 65535),
+        ("temp_core.port", 65535),
+        ("temp_core.mixed_port", 65535),
+        ("pc.recheck_workers", 16),
+        ("verify.workers", 6),
+        ("scan.exit_workers", 6),
+        ("scan.tcp_workers", 1024),
+        ("scan.handshake_workers", 512),
+        ("scan.refine_workers", 512),
+        ("fetch.workers", 128),
+        ("ops.max_age_hours", 876000),
+        ("scan.delay_timeout", 3600000),
+    ] {
+        if !(1..=max).contains(&cfg.get_i64(key, 0)) {
+            bail!("{key} 应在 1 到 {max} 之间")
+        }
+    }
+    let limits: Concurrency = serde_json::from_value(cfg.data.clone())?;
+    if limits.verify.workers == 0 || limits.pc.recheck_workers == 0 {
+        bail!("并发数必须大于零")
+    }
+    let controller = url::Url::parse(&cfg.get_str("clash.controller", ""))?;
+    if !matches!(controller.scheme(), "http" | "https") || controller.host().is_none() {
+        bail!("clash.controller 必须为 HTTP(S) 地址")
+    }
+    let ports = ["temp_core.port", "temp_core.mixed_port", "phone.port"].map(|k| cfg.get_i64(k, 0));
+    if ports[0] == ports[1] || ports[1] == ports[2] || ports[0] == ports[2] {
+        bail!("临时内核或手机端口冲突")
+    }
+    if matches!(
+        controller.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ) && controller
+        .port_or_known_default()
+        .is_some_and(|p| ports.contains(&i64::from(p)))
+    {
+        bail!("端口与 Clash 控制器冲突")
+    }
+    crate::verify::validate_rules(cfg)
+}
+
+#[test]
+fn template_matches_builtin_defaults() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config/settings.example.yaml");
+    let template = load_yaml(&path).unwrap();
+    assert_eq!(template, defaults());
 }

@@ -13,9 +13,9 @@
 
 ## 完整维护
 
-分步时，从 `fetch` 输出记下实际运行目录名称，填入 `$run`。计划任务创建新目录时，
-显式传入 `--run` 可以确保各阶段读写同一批数据。某个阶段报错时，先检查该运行的
-`logs/` 再继续。
+分步时，从 `fetch` 输出记下实际运行目录名称，填入 `$run`。为后续命令显式传入
+`--run`，计划任务新建其他目录时，各阶段也会继续读写这批数据。某个阶段报错时，
+先检查该运行的 `logs/` 再继续。
 
 ```powershell
 .\cnodes.cmd fetch
@@ -41,9 +41,6 @@ $run = '<fetch 输出中的运行目录名称>'
 `maintain` 共用 Windows 跨进程锁。遇到「另一个 cnodes 进程正在维护 Clash」时，
 等待当前命令结束再重试。
 
-参考耗时（随配置与网络变化）：TCP 1–3 分钟；握手 + 复测 5–15 分钟；出口查询
-约 1–2 秒/节点；真实流量验证 5–8 秒/节点。
-
 按国家扫描：先 `.\cnodes.cmd geo --run $run --country HK`，再
 `.\cnodes.cmd scan --run $run --country HK`。
 
@@ -53,11 +50,32 @@ $run = '<fetch 输出中的运行目录名称>'
 用于测试已选端点的其他配置。其余候选按日期轮换，日志会报告本轮延后的数量。
 补测某轮全部候选时可用 `scan --run $run --all`，按国家补测可叠加 `--country`。
 
-常规 `verify` 只请求合并后的 `verify.require` 所列站点。需要额外诊断时使用
-`verify --run $run --diagnostics`。诊断请求只记录结果，合格门槛由 `verify.require` 决定。
+出口探测默认最多用最多六个隔离的临时内核分担任务，仅一个候选可用时沿用主内核。
+需要降低内存占用时，在 `config/settings.yaml` 中设置 `scan.exit_workers: 1`。
+
+常规 `verify` 按 `verify.require` 并发请求当前节点的站点，等全部返回后才切换节点。
+用 `verify --run $run --diagnostics` 同时请求其他检查站点，合格门槛仍按 `verify.require`。
 
 `fetch` / `maintain` 总是新建运行目录。默认按创建时间选取最近运行，即使该运行尚未
 生成当前命令需要的中间文件。选用另一批数据时，用 `--run` 指定已有目录。
+
+### 查看维护耗时
+
+`maintain` 的 `summary.json` 保存每步的 `duration_ms`，以及扫描、送验和 HTTPS 合格的
+节点数。比较两轮耗时时，同时核对候选数、TCP 缓存和通过握手的节点数。若已覆盖
+`paths.data`，将示例中的 `data/` 替换为实际目录。
+
+```powershell
+$run = '<已有维护运行目录名称>'
+$summary = Get-Content -LiteralPath "data/runs/$run/summary.json" -Raw | ConvertFrom-Json
+$summary.stages | Select-Object name, status, @{Name='seconds'; Expression={ $_.duration_ms / 1000 }}
+$summary.counts | Select-Object pool_union, scanned, verified, https_ok, phone_nodes
+```
+
+一键维护的细项计时在 `logs/maintain.log`，分步运行时分别查看 `logs/scan.log` 和
+`logs/verify.log`。扫描日志中的解析和建连时间是各 TCP 工作线程的累计值。出口阶段记录
+实际使用的内核数，扫描与验证都记录从关闭 TUN 到恢复核对的用时。
+固定负载和真实网络的对比结果见 [性能验证](../rust/README.md#性能验证)。
 
 ### 候选源（含 proxypool 类项目）
 
@@ -168,13 +186,14 @@ netstat -ano | findstr 59192    # 端口以 phone.port 为准
 （`maintain-task.log`、`serve-task.log`，每次启动前超过 5 MB 自动截断）。任务固化
 仓库根与显式 `--config`；移动仓库后需重新执行 `ops install`。
 
-正常完成或报错退出的 `maintain` 写入 `<run>/summary.json`，失败时记录 `failed_stage`。
+`maintain` 创建运行目录后会在正常完成或报错退出时更新 `<run>/summary.json`，
+阶段报错时记录 `failed_stage`。
 `status` 会显示最近维护、失败阶段、电脑下发状态与健康告警；`status --check` 在
 以下任一情况返回非零，可直接接到外部监控：
 
 - 没有成功摘要，最近成功摘要完成时间无法解析，或已超过 `ops.max_age_hours`（默认 30）。
-- 最近的维护摘要记录失败，或检查到损坏的摘要。
-- 检查到带 `logs/maintain.log` 的运行没有完成摘要，可能仍在执行或已经中断。
+- 最近的维护摘要记录失败，或从近期运行向后查找最近成功维护时读到损坏的摘要。
+- 最近成功维护之后有一轮写了 `logs/maintain.log`，但缺少完成摘要。该轮可能在执行或已中断。
 - `phone.port` 没有监听。
 
 电脑订阅读取情况、Clash 控制器响应和电脑下发状态需查看 `status` 的对应输出。
@@ -195,8 +214,9 @@ netstat -ano | findstr 59192    # 端口以 phone.port 为准
 或进程被强制终止，记录会保留。让 Clash 控制器恢复可用后，用原配置执行
 `build-pc` 预览即可重试。控制器确认恢复原状态后才会清除记录。
 
-`scan` / `verify` 收到 Ctrl-C 时也会关闭已启动的临时内核。中断后可用
-`netstat -ano | findstr 9099` 复核端口。
+`scan` / `verify` 收到 Ctrl-C 时也会关闭该轮启动的临时内核。中断后先用 `status`
+核对 TUN，再按 `temp_core.port` / `temp_core.mixed_port` 检查主内核端口。
+第二个出口内核使用独立的临时端口，启动日志在该轮的 `logs/temp-core-exit-<序号>.log`。
 
 ### 临时内核端口被占用
 
@@ -207,13 +227,15 @@ netstat -ano | findstr 59192    # 端口以 phone.port 为准
 netstat -ano | findstr "9099 7893"
 ```
 
-关闭自己遗留的实例，或修改 `settings.yaml` 的 `temp_core.port` / `mixed_port`。
-端口预检在启动前完成，避免误用残留内核。
+关闭自己遗留的实例，或修改 `settings.yaml` 的 `temp_core.port` / `temp_core.mixed_port`。
+如果日志显示「辅助内核初始化失败」或「出口并发内核切换失败」，主内核会继续处理
+剩余节点。辅助内核的配置校验错误会随回退原因写入扫描日志，启动后的输出见
+`logs/temp-core-exit-<序号>.log`。
 
 ### 控制器 401 / 不可达
 
 - 401：`config/settings.yaml` 的 `clash.secret` 与 Clash Verge 的外部控制器密钥不一致。
-- 不可达：Clash Verge 没启动，或 `clash.controller` 端口不是 9097。
+- 不可达：确认 Clash Verge 已启动，且其外部控制器地址与 `clash.controller` 一致。
 
 ### 二维码页打不开 / 手机导入失败
 
@@ -260,7 +282,7 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 
 | 路径 | 处理方式 |
 | --- | --- |
-| `rust/target/debug/incremental/` | Cargo 会重建。没有构建在执行时可清理 |
+| `rust/target/debug/`、`rust/target/release/` 下的 Cargo 构建中间产物 | Cargo 会重建。停止构建后可清理 |
 | `rust/target/release/cnodes.exe` | `cnodes.cmd` 优先使用的运行程序 |
 | 指定给 `build-phone --out` 的临时验证目录 | 核对结果后可清理，手机当前发布位置由 `paths.output` 指定 |
 | `data/runs/` | 保留正在执行的运行、最近一次成功维护及其摘要，还有复盘或回滚所需的目录 |
@@ -268,6 +290,10 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 | `<paths.data>/tun-recovery.json` | TUN 恢复成功后由程序清除 |
 | `config/settings.yaml`、`data/pools/base.json`、`coretest/Country.mmdb`、`data/ops/` | 本机配置、历史基线、内核数据、已注册任务的脚本与日志 |
 | `data/compare/`、`docs/reports/`、`legacy/` | 基准对比和历史归档。清点其中可重建的构建缓存时，保留输入、结果、源码及复现脚本 |
+
+维护命令的控制台日志可归入对应运行的 `logs/`。与该轮已有日志完全一致的副本可以清理。
+服务日志可归入 `data/ops/`，临时验证记录可归入 `data/compare/`。
+清理构建产物后，用 `.\cnodes.cmd status --check` 核对命令入口和维护健康状态。
 
 手机端旧发布版本的清理见 [只更新手机端](#只更新手机端)。
 
@@ -284,15 +310,20 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 | `clash.subscription` / `clash.profile` / `clash.runtime` | 空 | 线上订阅、profile、runtime 路径 |
 | `clash.test_url` | `https://www.gstatic.com/generate_204` | 分组健康检查与 `--apply` 复核 URL |
 | `clash.tun` | `true` | `--apply` 时写入 runtime 的 `tun.enable`（会覆盖当前开关） |
-| `temp_core.port` / `temp_core.mixed_port` / `temp_core.secret` | `9099` / `7893` / `x` | 临时内核端口（须与线上隔离） |
+| `temp_core.port` / `temp_core.mixed_port` / `temp_core.secret` | `9099` / `7893` / `x` | 主临时内核的控制器端口、代理端口和密钥 |
 | `network.proxy` / `network.fetch_proxy_first` | `http://127.0.0.1:7897` / `true` | 下载代理与失败回退直连 |
 | `network.control_target` / `network.control_min_ms` | `1.2.3.4:443` / `1500` | 控制探测目标与阈值 |
+| `fetch.backoff` | `false` | 连续失败源临时退避 |
+| `verify.workers` | `6` | 验证内核上限，1 到 6 |
+| `verify.retry_transport` | `true` | 必需站点仅出现传输故障时完整复试一次 |
+| `pc.recheck_workers` | `4` | 下发复核并发数，1 到 16 |
 | `fetch.workers` / `fetch.timeout` | `6` / `30` | 源下载并发与超时 |
 | `fetch.max_download_bytes` / `fetch.max_decoded_bytes` | `8388608` / `16777216` | 每源 HTTP 响应体和解码后内容的上限，单位为字节，须为正整数 |
 | `scan.max_profiles` / `scan.max_profiles_per_endpoint` | `6144` / `4` | 普通扫描总预算与每端点额外配置预算。有效的当前订阅候选始终保留。各项为 `0` 时对应预算不限，`--all` 同时跳过两项 |
 | `scan.tcp_workers` / `scan.tcp_timeout` | `200` / `2.2` | TCP 探测并发与超时 |
 | `scan.handshake_workers` / `scan.refine_workers` | `80` / `24` | 握手与复测并发 |
-| `scan.exit_workers` | `2` | 出口探测的临时内核数。设为 `1` 可串行探测，第二个内核启动失败时自动退回单内核 |
+| `scan.retry_exit` | `true` | 复查未知出口，使用新连接，不覆盖已成功的结果 |
+| `scan.exit_workers` | `6` | 出口探测并行内核上限，1 到 6，辅助内核失败时退回可用内核 |
 | `scan.delay_timeout` / `scan.refine_rounds` | `6000` / `2` | 单轮延迟超时与复测轮数 |
 | `verify.max_ms` / `verify.top_extra` | `4000` / `14` | `max_ms` 是地区样本延迟上限；`top_extra` 额外抽样数（UDP 与最快补充不受 `max_ms` 限制） |
 | `verify.require` | `{gstatic: 204, google: 204, cf: 200}` | 常规请求列表和判定门槛。可加入 github。未知站点和非法状态码直接报错 |
@@ -328,3 +359,61 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 - [ ] `--apply` 后 `status` 显示 `GLOBAL` 指向自动优选组、`mode=global`，
       线上 runtime 配置含 `find-process-mode: off`
 - [ ] 日志「已备份到」的目录存在且包含三个文件
+
+## 维护模式和续跑
+
+| 操作 | 影响 |
+| --- | --- |
+| `maintain --mode daily` | 默认。使用配置中的扫描预算，发布手机订阅，电脑只生成预览 |
+| `maintain --mode quick` | 设置 1024 的预算上限，保留订阅优先规则。仅适合临时补测 |
+| `maintain --mode full` | 不退避下载源，全池扫描，仍按原规则抽样验证 |
+| `maintain --mode custom --config <文件>` | 使用指定配置，扫描选择规则与 daily 一致 |
+| `maintain --preview` | 手机版本写入运行目录下的 phone-preview，电脑生成预览。与 --apply 互斥 |
+| `resume --run <目录名>` | 复用最近一小时内的候选池或扫描结果。原命令含 --apply 时须重复指定 |
+| `sources status` / `sources report` | 显示近期失败源或所有有历史的源，按源文件名汇总最近 20 个运行目录 |
+| `sources check` | 忽略退避，重新下载所有默认源，创建新的运行目录。后续分步命令请留意 --run |
+
+所有维护和续跑会先尝试恢复 TUN 和历史下发事务，预览也一样。执行扫描或验证时仍会短暂改变 TUN。
+维护过程中 summary.json 原子更新。预览记录不会刷新日常健康状态。
+手动命令在原目录独立写入 stage-命令名.json，同一命令再次执行会替换上次记录。
+成功扫描和验证的子阶段计时分别保存在 scan-metrics.json 和 verify-metrics.json。
+
+在候选池、扫描结束后写入 checkpoint.json。续跑需要同一程序、配置、源清单、候选文件和本机依赖。
+本地指纹用于检测意外变动，只应使用可信运行目录。续跑总会重新验证 HTTPS，手机版本可能再次发布。
+超过一小时、输入已变化、无检查点或已进入电脑正式下发时重新执行 maintain。
+旧运行目录只支持原有的分步操作。请勿在同一运行目录内并行手动改写数据。
+
+fetch.backoff 默认关闭。启用时，连续 3 次失败的源退避 1 小时，继续失败按倍数增长至最多 16 小时。
+若所有源都会被跳过，则改为全量尝试。历史 HTTPS 贡献按 _src 计数，去重后只归属于留下的来源。
+历史统计不改变验证门槛。
+
+status --check 保留原有无人值守检查，在存在活动订阅文件时额外核对 HTTP 内容。
+status --json --check 和 status --verbose --check 还要求控制器、电脑订阅和手机 HTTP 内容均可用。
+doctor 只读检查配置路径、端口、控制器、恢复事务及手机订阅。详细历史用 history --last 5。
+
+## 高并发维护
+
+`maintain --throughput` 仅在本次维护调整下列五项。默认仍使用本机配置。原运行的检查点会保存此选项，续跑时自动恢复。
+
+| 配置 | 高并发模式 |
+| --- | ---: |
+| fetch.workers | 16 |
+| scan.tcp_workers | 256 |
+| scan.handshake_workers | 96 |
+| scan.refine_workers | 32 |
+| pc.recheck_workers | 6 |
+
+使用 `maintain --throughput --preview` 可预览。正常维护会发布手机订阅，另加 `--apply` 才会正式下发电脑。
+以上并发数覆盖对应本机值，不改变扫描预算、站点规则、探测超时或复核轮数。已有自定义并发限制的机器应先评估内存与带宽。
+验证和出口内核上限仍分别受 verify.workers 和 scan.exit_workers 控制。
+
+## 完整维护验收
+
+常规日常模式保留 6144 份扫描预算，scan.exit_workers 和 verify.workers 分别限制出口和验证并行内核数，范围为 1 到 6。
+单节点只启动一个内核。其余按每五份配置一个内核向上取整，至少两个，再受配置上限约束。
+每个内核独立切换 GLOBAL，当前节点所有请求和必要的重试结束后才能处理下一个节点。
+只有必需站点失败全部属于传输错误时才重试一次，复试覆盖整组结果，非预期 HTTP 状态码不会触发重试。
+最近 48 小时验证通过的优先配置在首轮握手失败时有一次重试。出口探测首轮结束后，仅对尚未确认出口的连接复核一次，最多四个内核并发。若首次至少 3 个出口缺失且占该批次三分之一或更多，等待 2 秒并降低到最多两个内核，仍失败的连接再等待 2 秒复查一次，随后停止。每项都必须实测，历史结果不会代替验证。
+新增内核会增加内存消耗，内存受限时可把两个上限调回 2。
+
+发布候选版本之前运行[实网验收](TESTING.md#实网验收)。日常实际维护不足七分钟和固定输入质量一致性必须同时通过。

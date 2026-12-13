@@ -11,15 +11,16 @@
 ## 分层
 
 ```
-CLI（cnodes-cli/src/main.rs：11 个子命令 + 全局 --config）
+cnodes-cli（子命令、maintain 阶段编排、跨进程维护锁）
  │
- ├─ 编排：scan  verify  build_pc  build_phone  pool  geo  maintain  ops  scheduler
- ├─ 领域：parsing  sanitize  select（纯策略，不碰网络与文件）
- └─ 基础：config  state  util  sources  net  core  interrupt  status  server  types
+ ├─ 流程：sources  pool  geo  scan  verify  build_pc  build_phone
+ ├─ 策略：parsing  sanitize  select
+ └─ 运行支持：core  tun  interrupt  transaction  phone_output  server
+             config  state  util  net  types  ops  scheduler  status
 ```
 
-依赖只向下；`select` 无副作用，`parsing` 只读本地源文件、不访问网络，便于单测。
-下文默认值均为内置默认值，完整键表与默认值以 RUNBOOK 为准。
+`select` 只消费输入节点与配置，`parsing` 读取本地源文件。本文所列默认值来自内置配置，
+完整列表见 [配置键](RUNBOOK.md#配置键)。
 
 ## 模块职责
 
@@ -32,17 +33,19 @@ CLI（cnodes-cli/src/main.rs：11 个子命令 + 全局 --config）
 | `geo` | DNS 解析 + ip-api 批量国别标注 | 不判可用 |
 | `net` | TUN 开关、控制探测、TCP 探测、HTTP 抓取 | 不管策略 |
 | `tun` | 记录、核对和恢复 TUN 原状态 | 由扫描和验证共用 |
-| `core` | 临时内核配置、`-t` 逐条剔除、启动、delay API | 不选节点 |
+| `core` | 临时内核配置、`-t` 剔除、独立实例启动和控制器 API | 不选节点 |
 | `interrupt` | 进程级 Ctrl-C 分发与清理 guard | — |
-| `scan` | 候选组装、TCP → 握手 → 复测 → 出口 | 不做真实流量验证 |
-| `verify` | 按 `verify.require` 验证真实 HTTPS 流量 | 不下发 |
+| `pipeline` | 维护模式、阶段状态、检查点和续跑 | 不绕过 CLI 维护锁 |
+| `workers` | 直连控制探测、多内核生命周期与中断恢复 | 不定义通过标准 |
+| `scan` | 候选组装、TCP → 握手 → 复测 → 并发出口探测 | 不做 HTTPS 合格判定 |
+| `verify` | 对同一节点并发请求检查站点，按 `verify.require` 判定 | 不下发 |
 | `select` | 底座 / 地区直连 / 手机配额的纯策略 | 不写文件 |
 | `build_pc` | 组装订阅、校验、备份、下发、复核、回滚 | 不抓源 |
 | `build_phone` | URI、二维码、订阅页、zip | 不改电脑订阅 |
 | `phone_output` | 写入版本目录、切换和解析活动版本 | 版本切换前保留现有 HTTP 产物 |
 | `server` | 静态 HTTP 服务 | 不生成内容 |
 | `status` | 只读汇总、无人值守健康检查 | 不改状态 |
-| `ops` | 运行摘要、健康判定（过期/失败/下发/服务） | 不安装任务 |
+| `ops` | 运行摘要、维护健康判定和手机服务端口检查 | 不安装任务 |
 | `scheduler` | 生成脚本、注册/查询/卸载 Windows 计划任务 | 不改订阅与配置 |
 | `config` / `state` / `util` / `types` | 配置深合并、运行目录、日志与 YAML/JSON 落盘、共享类型 | — |
 
@@ -59,24 +62,25 @@ mihomo `proxies` 字段 + 下划线元数据（下发前剥离）：
 | `_srv_cc` | 服务器所在国（`geo` 标注） |
 | `_tcp_ms` / `_rounds` / `_best` | TCP 建连耗时、各轮 delay、最小正值 |
 | `_ip` | 服务器解析出的 IP |
-| `_exit` / `_exit_city` / `_exit_ip` / `_isp` | 经节点访问 Cloudflare trace 的真实出口（ip-api 兜底） |
+| `_exit` / `_exit_city` / `_exit_ip` / `_isp` | 经节点查询的真实出口。Cloudflare trace 响应缺少 `loc` 时再查 ip-api |
 | `_https_ok` / `_https` | 必需站点是否全部通过 / 本轮实际请求的站点结果 |
 
 ### 产物
 
-- `scan.json`：通过 TCP / 握手 / 复测的节点，可能含 `_exit=null`（出口查询失败但
-  延迟可用），由 `verify` 再筛。
+- `scan.json`：握手或复测取得正延迟的节点。TCP 传输先过端点连通检查，UDP 协议直接
+  进入握手。出口查询失败的节点带 `_exit=null`，仍可进入后续抽样。
 - `verified.json`：按地区 / UDP / 最快补充抽样的子集，每条带 `_https_ok`；
   `_https_ok=false` 的失败样本也会写入，便于与成功样本对比，下游只取 true。取样地区
   为 `pc.regions`、`phone.regions`、`phone.extra_regions` 的并集；`verify.max_ms`
   只约束地区样本的延迟上限，`verify.top_extra` 控制额外抽样数。`verify.require` 中
   列出的键全部参与判定（默认 gstatic / google / cf），常规模式也只请求这些站点。
   `--diagnostics` 会请求额外站点，判定仍按 `verify.require`。未知键和非法状态码会在
-  切换 TUN 前报错。
+  切换 TUN 前报错。每项 `_https` 记录 `[状态码, 毫秒]` 或 `[0, 错误名]`。临时内核拒绝
+  配置时，样本写为 `_https_ok=false` 和 `_https.error="core-rejected"`。
 
 ## 运行目录
 
-`fetch` / `maintain` 每次新建 `data/runs/<YYYYMMDD-HHMM>/`。读取型命令和 `status`
+`fetch` / `maintain` 每次新建 `<paths.data>/runs/<YYYYMMDD-HHMM>/`。读取型命令和 `status`
 按目录创建时间取最近运行。文件系统未提供创建时间时按修改时间降序排列，同一时间
 按目录名倒序排列。分步执行可用 `--run` 固定目录。
 
@@ -94,7 +98,10 @@ summary.json                   maintain 的阶段、耗时、计数与最终状�
 pc-preview.yaml                 电脑订阅预览
 work/check-pc.yaml              build-pc 的 -t 临时配置
 backup/                         paths.backup 为空时 --apply 的备份与事务清单
-logs/                           各命令日志（scan/verify 共用 temp-core.log；第二个出口内核写 temp-core-exit.log）
+logs/maintain.log               一键维护的各阶段日志
+logs/scan.log / logs/verify.log 分步扫描及验证日志
+logs/temp-core.log              主临时内核日志（同一运行先扫描后验证时会覆盖）
+logs/temp-core-exit.log         第二个出口内核的运行日志
 ```
 
 `data/pools/base.json` 是冻结的历史基线。`new.json` 比较完整连接身份，包括凭据和
@@ -120,8 +127,8 @@ control_probe(network.control_target)   # 耗时 < network.control_min_ms → �
 控制探测按**耗时阈值**判定（默认低于 1500ms 视为仍被拦截），不是可达性检查；
 探测自身超时为 2.5s，超时同样满足阈值。它只能区分"快速接管 / 未接管"。
 
-`scan` 与 `verify` 的 Ctrl-C 回调都会先恢复 TUN，再关闭临时内核；中断后
-9099/7893 不应残留监听。
+正常退出时先关闭本次启动的临时内核，再核对 TUN 恢复结果。`scan` 与 `verify` 的
+Ctrl-C 回调先恢复 TUN，再关闭本次启动的所有临时内核。
 
 Windows CLI 对 `scan`、`verify`、`build-pc` 和 `maintain` 使用同一个跨会话互斥锁。
 锁覆盖命令全过程，其他进程拿不到锁时退出。持锁后先检查同一数据目录里的
@@ -129,37 +136,33 @@ Windows CLI 对 `scan`、`verify`、`build-pc` 和 `maintain` 使用同一个跨
 
 ### 临时内核
 
-启动前同时检查 `temp_core.port` / `temp_core.mixed_port`：端口已监听或无法绑定
-时直接报错，不启动子进程。启动后每次控制器 API 请求前后都核对本次子进程仍在运行，
-避免误用残留实例或端口被其他程序抢占。临时内核进程只按本次 `Child` 句柄终止，
-不按端口或进程名扫描、清理其他进程。
+每个临时内核在启动前都预检其控制器端口和代理端口。启动后，每次控制器 API 请求前后
+都核对本次子进程仍在运行。关闭时按本次启动取得的进程句柄清理。
 
-独立端口（`temp_core.port` / `temp_core.mixed_port`，默认 9099/7893）与工作目录
-`coretest/`（需 `Country.mmdb`），避开线上 9097/7897。`-t` 报 `proxy N:` 时按
+主临时内核使用 `temp_core.port` / `temp_core.mixed_port`（默认 9099/7893）和
+`paths.coretest`（默认 `coretest/`，放置 `Country.mmdb`）。配置需与线上控制器及
+代理端口隔离。`-t` 报 `proxy N:` 时按
 0-based 索引删除并重写含 GLOBAL 的配置，扫描上限 300 次、下发校验 60 次。
 `delay` 走 `/proxies/<name>/delay`，失败折成 -1。
 
 ### 出口探测
 
-`scan` 默认让两个临时内核分担出口探测。第二个内核只加载握手通过的连接配置，
-使用独立的回环端口和临时数据目录。每个内核内部串行切换自己的 GLOBAL，任务按空闲
-顺序领取，`scan.json` 仍按延迟排序。`scan.exit_workers: 1` 使用单内核；第二个内核
-启动失败或拒绝配置时也使用单内核完成该轮。第二个内核切换节点失败时，主内核接手
-该节点和剩余待测节点。
+扫描和验证各自按负载启动 1 至 6 个临时内核。辅助内核只装载主内核接受的待测配置，使用独立临时目录和回环端口。
+所有内核共享阶段队列，节点结果写回原下标。启动失败时使用已就绪的内核，辅助内核切换失败时将该节点退回队列。
+主内核在所有辅助线程退出后再次排空队列，避免遗漏最后一项。退出和取消时释放全部内核并核对原始 TUN 状态。
 
-逐节点 PUT `/proxies/GLOBAL` 切换后，经混合端口请求 Cloudflare trace。**客户端必须
-禁用连接复用**（`pool_max_idle_per_host(0)`）：mihomo 的 GLOBAL 只对新建连接生效，
-复用隧道会让后续节点沿用第一个节点的出口——这曾导致全部节点被误标为同一地区
-（2026-12-09 修复；见 scan.rs 注释与 `verify::build_proxy_client`）。
+逐节点 PUT `/proxies/GLOBAL` 切换后，经对应内核的代理端口发请求。mihomo 在新建连接时
+应用 GLOBAL，出口探测和 HTTPS 验证都通过 `pool_max_idle_per_host(0)` 禁用连接复用，
+使每个节点的请求使用自己的连接。
 
 扫描预算在清洗和按连接身份去重后、TCP 探测前执行。先保留当前订阅候选，再按端点
-轮询补充候选。每个端点优先选 48 小时内已通过验证的配置，然后从新源补充。在同一
+轮询补充候选。读取最近 16 个目录中 48 小时内的验证结果。每个端点优先选最近一次通过或成功率超过一半的配置，然后从新源补充。在同一
 优先级内按日期轮换。若剩余预算连每个端点一条都放不下，最多留出其中五分之一给已选
 端点的其他配置。延后节点保持待测状态。`--all` 扫描全池并跳过预算。
 
 TCP 探测和缓存按端点复用。每份已选连接配置独立参与协议握手、出口探测及 HTTPS
 抽样。验证使用唯一的临时节点名，结果回写对应原配置。同一节点的 HTTPS 站点可并发
-检查，全部请求结束后才切换到下一个节点。
+检查，全部请求结束后才切换到下一个节点。验证内核各自切换 GLOBAL，各自拥有独立端口及代理客户端。辅助内核启动失败时降级，切换失败时将未测节点退回队列。
 
 ## 电脑订阅
 
@@ -189,7 +192,7 @@ TCP 探测和缓存按端点复用。每份已选连接配置独立参与协议�
 任何一步失败时，原子恢复文件、重载旧 runtime，再恢复并核对控制器快照。两个部分都
 完成后才写 `restored`。回滚失败或进程被强杀时保留 `pending`，下次
 `build-pc`（含 dry-run）或 `maintain` 持锁后重试。恢复会扫描
-`paths.backup`（如已配置）和各运行的 `backup/`。旧版清单可继续恢复，它们通过
+`<paths.data>/backups/`、`paths.backup`（如已配置）和各运行的 `backup/`。旧版清单可继续恢复，它们通过
 重新加载旧 runtime 恢复控制器配置。
 
 `skip-cert-verify`：解析阶段拒绝带该选项的新节点；已有节点放行，由真实流量验证兜底。
@@ -212,21 +215,23 @@ TCP 探测和缓存按端点复用。每份已选连接配置独立参与协议�
 
 ## 无人值守
 
-`maintain` 每次运行写 `<run>/summary.json`：`status`、`apply`、`pc_applied`、起止时间、
-各阶段状态/耗时/错误，以及源、池、扫描、验证、手机与线上节点计数。阶段从
-`recover`（恢复上次中断的下发事务）开始；失败时也写摘要，`failed_stage` 指明停在
-哪个阶段。
+`maintain` 创建运行目录后将 `status`、`apply`、`pc_applied`、起止时间、各阶段状态及
+耗时、错误、节点计数写到 `<run>/summary.json`。`recover` 阶段先恢复遗留的 TUN 状态，
+再恢复中断的下发事务。阶段报错时也写摘要，并通过 `failed_stage` 记录失败位置。
 
-`status` 基于最近一份摘要与最近一份成功摘要判定健康：
+`status` 按运行目录由新到旧检查摘要，到最近一次成功维护为止。健康告警包括：
 
 - 没有成功摘要，最近成功摘要的完成时间无法解析，或已超过 `ops.max_age_hours`。
 - 最近一份摘要为 `failed`，或检查到损坏的摘要。
-- 检查到带 `logs/maintain.log` 的运行没有完成摘要。
-- `phone.port` 无监听。
+- 在最近成功维护之后，检查到带 `logs/maintain.log` 的运行没有完成摘要。
+- 存在待恢复的 TUN 状态或电脑事务，或最新维护仍标记为运行中。
+- `phone.port` 无监听，或已有活动订阅时本机 HTTP 返回与活动文件不一致。
+
+预览维护不刷新健康检查。手动阶段记录与维护摘要分开保存。检查点续跑的输入约束见 [运维手册](RUNBOOK.md#维护模式和续跑)。
 
 `status --check` 在上述无人值守检查中有告警时返回非零。
 
-`pc_applied` 只用于展示本次成功维护是否下发了电脑订阅；`ops install` 默认只更新
+`pc_applied` 记录本次维护的电脑下发状态；`ops install` 默认只更新
 手机端，这属于预期状态，不触发健康告警。需要电脑端随维护更新时安装时显式
 `--apply`。
 
@@ -248,7 +253,8 @@ TCP 探测和缓存按端点复用。每份已选连接配置独立参与协议�
 | 源 404 / 超时 | 记录并跳过，其余源继续 |
 | 节点字段非法 | `parse` 阶段拒绝；`-t` 阶段再兜底剔除 |
 | TUN 关不掉 / 仍拦截 | 立即中止并恢复原状态 |
-| 临时内核起不来 | 关闭进程、恢复 TUN、保留日志 |
+| 主临时内核起不来 | 中止该轮、关闭本次启动的进程、恢复 TUN |
+| 第二个出口内核启动或切换失败 | 回到主内核继续探测，记录回退原因 |
 | 订阅为空或分组全部失效 | 取消写入，不触碰线上文件 |
 | 订阅写入后热加载失败 | 回滚三个文件并重新加载旧配置 |
 | `--apply` 进程被强杀/断电 | 留下 pending 事务；下次 build-pc/maintain 自动恢复文件与旧 runtime |

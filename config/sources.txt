@@ -77,3 +77,7 @@ radarhub	https://radarhub.top/clash.yaml
 # 下面补两个项目的 URI 产物，与上面的 Clash YAML 互为补充；重复端点由 pool 去重。
 snakem982_uri	https://raw.githubusercontent.com/snakem982/proxypool/main/source/v2ray-2.txt
 yy1588_uri	https://raw.githubusercontent.com/yy1588133/proxy-pool/main/v2ray.txt
+
+# 经本机两轮 HTTPS 复测，均提供手机分区内的新增节点。
+free_nodes_735	https://735754647.github.io/Free-Nodes/clash.yaml
+telegavpn_all	https://raw.githubusercontent.com/TelegaVPN/free-vpn-keys/main/sub/clash/all.yaml

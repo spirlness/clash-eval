@@ -80,6 +80,10 @@ pub fn build(cfg: &Config, run: &Run, args: &BuildPhoneArgs) -> Result<Vec<Phone
     util::write_text(&directory.join("index.html"), &html)?;
 
     write_zip(directory, &items)?;
+    let encoded = std::fs::read_to_string(directory.join("shadowrocket-sub.txt"))?;
+    if STANDARD.decode(encoded.trim())? != uris.join("\n").as_bytes() {
+        bail!("手机订阅回读校验失败")
+    }
     let published = crate::phone_output::publish(&out, staging)?;
 
     util::log(format!("已发布 {}（订阅地址 {url}）", published.display()));

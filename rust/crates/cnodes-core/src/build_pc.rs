@@ -55,6 +55,28 @@ pub fn recover_pending(cfg: &Config) -> Result<()> {
             restore_runtime(cfg, value, controller)
         })
     };
+    for parent in backup_parents(cfg)? {
+        transaction::recover_pending(&parent, &mut reload)?;
+    }
+    Ok(())
+}
+pub(crate) fn pending(cfg: &Config) -> Result<bool> {
+    for parent in backup_parents(cfg)? {
+        if !parent.try_exists()? {
+            continue;
+        }
+        for entry in std::fs::read_dir(parent)? {
+            let journal = entry?.path().join(transaction::JOURNAL_NAME);
+            if journal.try_exists()?
+                && crate::util::read_json(&journal, Value::Null)?["state"] == "pending"
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+fn backup_parents(cfg: &Config) -> Result<Vec<std::path::PathBuf>> {
     let data = cfg.path("paths.data", Some("data"))?;
     let root = state::runs_root(cfg);
     let mut parents = vec![data.join("backups")];
@@ -75,12 +97,8 @@ pub fn recover_pending(cfg: &Config) -> Result<()> {
     }
     parents.sort();
     parents.dedup();
-    for parent in parents {
-        transaction::recover_pending(&parent, &mut reload)?;
-    }
-    Ok(())
+    Ok(parents)
 }
-
 /// 文件恢复后把备份中的旧 runtime 重新热加载，避免控制器继续运行新配置。
 fn reload_recovered_runtime(
     cfg: &Config,
@@ -434,6 +452,29 @@ fn _apply_with(
     Ok(())
 }
 
+fn recheck<T: Send>(
+    names: &[String],
+    workers: usize,
+    probe: impl Fn(&str) -> T + Sync,
+) -> Result<Vec<T>> {
+    use rayon::prelude::*;
+    let progress = crate::progress::Progress::new("复核", names.len());
+    let results = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .build()?
+        .install(|| {
+            names
+                .par_iter()
+                .map(|name| {
+                    let result = probe(name);
+                    progress.tick();
+                    result
+                })
+                .collect::<Vec<_>>()
+        });
+    Ok(results)
+}
+
 /// 下发主体：首轮写文件并热加载 → 可选的全量复核与二次下发。
 fn apply_online(
     cfg: &Config,
@@ -456,8 +497,11 @@ fn apply_online(
         .filter_map(node_name)
         .collect();
     let mut bad: Vec<String> = Vec::new();
-    for name in &names {
-        let (rs, best) = _delay(cfg, name, PRUNE_ROUNDS, PRUNE_TIMEOUT_MS);
+    let workers = cfg.get_i64("pc.recheck_workers", 4).clamp(1, 16) as usize;
+    let results = recheck(&names, workers, |name| {
+        _delay(cfg, name, PRUNE_ROUNDS, PRUNE_TIMEOUT_MS)
+    })?;
+    for (name, (rs, best)) in names.iter().zip(results) {
         let best_text = if best > 0 {
             best.to_string()
         } else {
@@ -472,6 +516,7 @@ fn apply_online(
         return Ok(());
     }
 
+    net::api(cfg, "/configs", "GET", None, None).context("复核后控制器不可用，取消剔除")?;
     log(format!("剔除失效 {}", py_list(&bad)));
     let bad_set: BTreeSet<String> = bad.iter().cloned().collect();
     remove_proxies(data, &bad_set);
@@ -975,5 +1020,26 @@ mod tests {
         assert_eq!(parse_delay(r#"{"delay": null}"#), -1);
         assert_eq!(parse_delay(r#"{}"#), -1);
         assert_eq!(parse_delay("not json"), -1);
+    }
+}
+
+#[cfg(test)]
+mod recheck_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    #[test]
+    fn bounded_parallel_probes_preserve_identity() {
+        let names: Vec<_> = (0..16).map(|i| i.to_string()).collect();
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let results = recheck(&names, 4, |name| {
+            peak.fetch_max(active.fetch_add(1, SeqCst) + 1, SeqCst);
+            std::thread::sleep(Duration::from_millis(10));
+            active.fetch_sub(1, SeqCst);
+            name.to_owned()
+        })
+        .unwrap();
+        assert_eq!(results, names);
+        assert!((2..=4).contains(&peak.load(SeqCst)));
     }
 }

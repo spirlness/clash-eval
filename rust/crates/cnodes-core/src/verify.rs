@@ -13,7 +13,7 @@
 
 use std::collections::HashSet;
 use std::io::Read;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -21,10 +21,9 @@ use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 
 use crate::core::TempCore;
-use crate::interrupt;
-use crate::net;
 use crate::types::{Config, Node, Run, VerifyArgs};
 use crate::util;
+use crate::workers::{with_direct, CoreGuard};
 
 /// UDP 传输协议：没有 TCP 握手，固定进入验证样本。
 const UDP_TYPES: [&str; 2] = ["hysteria2", "tuic"];
@@ -44,6 +43,9 @@ struct CheckPlan<'a> {
     sites: Vec<Check>,
 }
 
+pub(crate) fn validate_rules(cfg: &Config) -> Result<()> {
+    check_plan(cfg, false).map(drop)
+}
 fn check_plan(cfg: &Config, diagnostics: bool) -> Result<CheckPlan<'_>> {
     let require = cfg.get("verify.require").context("缺少 verify.require")?;
     let rules = require
@@ -197,30 +199,10 @@ pub fn run(cfg: &Config, run: &Run, args: &VerifyArgs) -> Result<Vec<Node>> {
         sites.join(", ")
     ));
 
-    let state = Arc::new(InterruptState {
-        tun: crate::tun::TunGuard::new(cfg)?,
-        core: Mutex::new(None),
-    });
-    let _interrupt_clear = interrupt::ClearGuard;
-    if !install_ctrl_c_state(Arc::clone(&state)) {
-        bail!("无法注册 Ctrl-C 清理处理器");
-    }
-
-    let tun_started = Instant::now();
-    let outcome = verify_selected(cfg, run, &mut sel, &state, &plan);
-
-    // 与 Python `finally` 同序：先停内核，再恢复 TUN（guard 在函数结束时执行）。
-    if state.close_core() {
-        std::thread::sleep(Duration::from_millis(400));
-    }
-    let result = state.tun.finish(outcome.map(|()| sel));
-    if result.is_ok() {
-        util::log(format!(
-            "验证 TUN 操作窗口 {:.1}s",
-            tun_started.elapsed().as_secs_f64()
-        ));
-    }
-    result
+    with_direct(cfg, "验证", |cores, tun| {
+        verify_selected(cfg, run, &mut sel, cores, tun, &plan)
+    })?;
+    Ok(sel)
 }
 
 /// 解析 `scan.json`：必须是节点对象数组。
@@ -243,20 +225,10 @@ fn verify_selected(
     cfg: &Config,
     run: &Run,
     sel: &mut [Node],
-    state: &InterruptState,
+    cores: &CoreGuard,
+    tun: &crate::tun::TunGuard,
     plan: &CheckPlan<'_>,
 ) -> Result<()> {
-    state.tun.disable()?;
-    std::thread::sleep(Duration::from_millis(1500));
-
-    let target = cfg.get_str("network.control_target", "1.2.3.4:443");
-    let probe_ms = net::control_probe(&target, Duration::from_millis(2500));
-    util::log(format!("控制探测 {probe_ms:.0}ms"));
-    let min_ms = cfg.get_f64("network.control_min_ms", 1500.0);
-    if probe_ms < min_ms {
-        bail!("TUN 仍在拦截流量（控制探测过快），已中止");
-    }
-
     // 每个样本赋予唯一的临时名称，避免上游同名节点共用验证结果。
     let mut work: Vec<Node> = Vec::with_capacity(sel.len());
     let mut names = Vec::with_capacity(sel.len());
@@ -269,86 +241,135 @@ fn verify_selected(
     }
 
     let launch_started = Instant::now();
-    let alive: HashSet<String> = {
-        let mut slot = state.core.lock().unwrap_or_else(|err| err.into_inner());
-        state.tun.ensure_active()?;
-        let mut core = TempCore::new(
+    cores.start(0, tun, || {
+        TempCore::new(
             cfg,
             work,
             "verify",
             &run.path,
             &run.log_path("temp-core"),
             false,
-        )?;
-        core.prepare_while(|| state.tun.ensure_active())?;
-        if !core.dropped().is_empty() {
-            util::log(format!("内核剔除 {} 条", core.dropped().len()));
-        }
-        let alive = core
-            .nodes()
-            .iter()
-            .map(|node| util::nstr_or(node, "name", ""))
-            .collect();
-        state.tun.ensure_active()?;
-        core.start()?;
-        slot.replace(core);
-        alive
-    };
+        )
+    })?;
+    let profiles = cores.get(0)?.as_ref().unwrap().nodes().to_vec();
+    let alive: HashSet<_> = profiles
+        .iter()
+        .map(|node| util::nstr_or(node, "name", ""))
+        .collect();
+    let clients = cores.clients(
+        cfg,
+        run,
+        tun,
+        &profiles,
+        cfg.get_i64("verify.workers", 6),
+        build_proxy_client,
+    )?;
     util::log(format!(
         "临时内核校验及启动用时 {:.2}s",
         launch_started.elapsed().as_secs_f64()
     ));
 
-    let mixed_port = cfg.get_i64("temp_core.mixed_port", 7893);
-    let client = build_proxy_client(mixed_port)?;
+    let lanes = clients.len();
+    util::log(format!("验证内核数 {lanes}"));
     let check_workers = rayon::ThreadPoolBuilder::new()
-        .num_threads(plan.sites.len())
+        .num_threads(plan.sites.len() * lanes)
         .build()
         .context("无法创建 HTTPS 检查线程池")?;
     let checks_started = Instant::now();
-    for (idx, name) in names.iter().enumerate() {
-        if !alive.contains(name) {
-            sel[idx].insert("_https_ok".to_string(), Value::Bool(false));
-            let mut rejected = Map::new();
-            rejected.insert(
-                "error".to_string(),
-                Value::String("core-rejected".to_string()),
-            );
-            sel[idx].insert("_https".to_string(), Value::Object(rejected));
-            continue;
+    let retry = cfg.get_bool("verify.retry_transport", true);
+    let retries = std::sync::atomic::AtomicUsize::new(0);
+    let pending = Mutex::new(sel.iter_mut().enumerate().rev().collect::<Vec<_>>());
+    let progress = crate::progress::Progress::new("HTTPS", names.len());
+    let work = |lane: usize| -> Result<()> {
+        loop {
+            tun.ensure_active()?;
+            let Some((idx, node)) = pending.lock().unwrap_or_else(|e| e.into_inner()).pop() else {
+                return Ok(());
+            };
+            let name = &names[idx];
+            let client = &clients[lane];
+            if !alive.contains(name) {
+                node.insert("_https_ok".to_string(), Value::Bool(false));
+                let mut rejected = Map::new();
+                rejected.insert(
+                    "error".to_string(),
+                    Value::String("core-rejected".to_string()),
+                );
+                node.insert("_https".to_string(), Value::Object(rejected));
+                progress.tick();
+                continue;
+            }
+
+            if let Err(err) = cores.get(lane)?.as_ref().unwrap().api(
+                "/proxies/GLOBAL",
+                "PUT",
+                Some(&json!({"name":name})),
+                None,
+            ) {
+                if lane == 0 {
+                    return Err(err);
+                }
+                pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((idx, node));
+                util::log("辅助内核切换失败，交由主内核重试");
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(300));
+
+            // 等本节点的所有请求返回后才允许下一次 GLOBAL 切换。
+            let check =
+                || check_workers.install(|| run_checks(&plan.sites, |url| check_once(client, url)));
+            let mut res = check();
+            if retry && retryable(&res, plan.require) {
+                tun.ensure_active()?;
+                retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Repeat the whole check on the same GLOBAL. Never mix successful sites across attempts.
+                res = check();
+            }
+            let good = https_ok(&res, plan.require);
+
+            util::log(format!(
+                "  {} {:>5}ms {:<9} {}:{} exit={} g={} go={} cf={} gh={}",
+                if good { "OK " } else { "BAD" },
+                util::ni64_or(node, "_best", 0),
+                util::nstr_or(node, "type", "?"),
+                util::nstr_or(node, "server", "?"),
+                util::ni64_or(node, "port", 0),
+                node.get("_exit")
+                    .map(util::value_string)
+                    .unwrap_or_else(|| "None".to_string()),
+                status_of(&res, "gstatic"),
+                status_of(&res, "google"),
+                status_of(&res, "cf"),
+                status_of(&res, "github"),
+            ));
+
+            node.insert("_https_ok".to_string(), Value::Bool(good));
+            node.insert("_https".to_string(), Value::Object(res));
+            progress.tick();
         }
-
-        put_global(state, name)?;
-        std::thread::sleep(Duration::from_millis(300));
-
-        // 等本节点的所有请求返回后才允许下一次 GLOBAL 切换。
-        let res = check_workers.install(|| run_checks(&plan.sites, |url| check_once(&client, url)));
-        let good = https_ok(&res, plan.require);
-
-        util::log(format!(
-            "  {} {:>5}ms {:<9} {}:{} exit={} g={} go={} cf={} gh={}",
-            if good { "OK " } else { "BAD" },
-            util::ni64_or(&sel[idx], "_best", 0),
-            util::nstr_or(&sel[idx], "type", "?"),
-            util::nstr_or(&sel[idx], "server", "?"),
-            util::ni64_or(&sel[idx], "port", 0),
-            sel[idx]
-                .get("_exit")
-                .map(util::value_string)
-                .unwrap_or_else(|| "None".to_string()),
-            status_of(&res, "gstatic"),
-            status_of(&res, "google"),
-            status_of(&res, "cf"),
-            status_of(&res, "github"),
-        ));
-
-        sel[idx].insert("_https_ok".to_string(), Value::Bool(good));
-        sel[idx].insert("_https".to_string(), Value::Object(res));
-    }
-
-    state.tun.ensure_active()?;
-    util::write_json(&run.file("verified.json"), &sel)?;
+    };
+    crate::workers::drain(lanes, work)?;
+    tun.ensure_active()?;
     let ok = sel.iter().filter(|node| util::https_verified(node)).count();
+    let mut failures = std::collections::BTreeMap::<String, usize>::new();
+    for node in sel.iter() {
+        if let Some(results) = node.get("_https").and_then(Value::as_object) {
+            for (site, entry) in results {
+                if entry[0] == 0 {
+                    *failures
+                        .entry(format!("{site}/{}", entry[1].as_str().unwrap_or("unknown")))
+                        .or_default() += 1;
+                }
+            }
+        }
+    }
+    let metrics = json!({"retries":retries.into_inner(),"lanes":lanes,"https_ms":checks_started.elapsed().as_millis(),
+        "selected":sel.len(),"passed":ok,"transport_errors":failures});
+    util::write_json(&run.file("verify-metrics.json"), &metrics)?;
+    util::write_json(&run.file("verified.json"), &sel)?;
     util::log(format!("真实流量通过 {ok}/{}", sel.len()));
     util::log(format!(
         "HTTPS 检查用时 {:.1}s（每节点最多 {} 个并行请求）",
@@ -358,17 +379,22 @@ fn verify_selected(
     Ok(())
 }
 
-/// 把临时内核的 GLOBAL 选择器切到 `name`。
-///
-/// 与 Ctrl-C 处理器共享同一把锁：要么切换成功，要么内核已被中断流程关闭。
-fn put_global(state: &InterruptState, name: &str) -> Result<()> {
-    let body = json!({ "name": name });
-    let slot = state.core.lock().unwrap_or_else(|err| err.into_inner());
-    let Some(core) = slot.as_ref() else {
-        bail!("临时内核已被关闭（可能收到了中断信号）");
+fn retryable(results: &Map<String, Value>, require: &Value) -> bool {
+    let Some(rules) = require.as_object() else {
+        return false;
     };
-    core.api("/proxies/GLOBAL", "PUT", Some(&body), None)?;
-    Ok(())
+    let mut transport = false;
+    for (key, want) in rules {
+        let Some(entry) = results.get(key) else {
+            return false;
+        };
+        if entry[0] == 0 {
+            transport = true;
+        } else if !same_status(&entry[0], want) {
+            return false;
+        }
+    }
+    transport
 }
 
 /// 并发请求已选站点，按检查计划顺序返回 `_https` 结构。
@@ -452,42 +478,19 @@ fn build_proxy_client(mixed_port: i64) -> Result<reqwest::blocking::Client> {
 }
 
 // ---------------------------------------------------------------------------
-// TUN 与临时内核的 Ctrl-C 兜底
-// ---------------------------------------------------------------------------
-
-/// 进程级中断状态：Ctrl-C 时恢复 TUN 并停掉临时内核（对应 Python `finally`）。
-struct InterruptState {
-    tun: crate::tun::TunGuard,
-    /// 当前验证使用的临时内核；与 Ctrl-C 处理器共享，避免中断时泄漏子进程
-    /// 占用 9099/7893。
-    core: Mutex<Option<TempCore>>,
-}
-
-impl InterruptState {
-    fn close_core(&self) -> bool {
-        let mut slot = self.core.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(mut core) = slot.take() {
-            core.close();
-            true
-        } else {
-            false
-        }
-    }
-}
-
-/// 注册当前验证的中断清理：先恢复 TUN（最关键），再停掉临时内核。
-///
-/// 返回 `false` 表示进程级处理器注册失败，调用方在关闭 TUN 前中止。
-fn install_ctrl_c_state(state: Arc<InterruptState>) -> bool {
-    interrupt::set_handler(move || {
-        state.tun.restore_or_log();
-        state.close_core();
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_retry_transport_failures() {
+        let required = json!({"a":200,"b":204});
+        let check = |a, b| retryable(json!({"a":[a,0],"b":[b,0]}).as_object().unwrap(), &required);
+        assert!(check(0, 204));
+        assert!(check(0, 0));
+        assert!(!check(403, 0));
+        assert!(!check(200, 204));
+    }
 
     fn config() -> Config {
         Config {

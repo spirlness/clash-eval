@@ -93,6 +93,7 @@ pub struct StatusArgs {
 
 #[derive(Debug, Default, Clone)]
 pub struct MaintainArgs {
+    pub throughput: bool,
     pub sources: Option<String>,
     pub apply: bool,
     pub run: Option<String>,

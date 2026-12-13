@@ -203,3 +203,72 @@ fn status_check_passes_for_fresh_applied_summary_and_serving_port() {
     );
     drop(listener);
 }
+
+#[test]
+fn reject_missing_config_invalid_workers_and_conflicting_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        binary()
+            .env("CNODES_ROOT", tmp.path())
+            .env_remove("CNODES_CONFIG")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(!run(&["--config", "does-not-exist.yaml", "history"])
+        .status
+        .success());
+    assert!(!run(&["maintain", "--preview", "--apply"]).status.success());
+    assert!(!run(&["maintain", "--mode", "fastest"]).status.success());
+    std::fs::create_dir(tmp.path().join("config")).unwrap();
+    for invalid in [
+        "verify:\n  workers: 7",
+        "temp_core:\n  mixed_port: 9099",
+        "network:\n  fetch_proxy_first: 'false'",
+        "scan:\n  tcp_workers: -1",
+    ] {
+        std::fs::write(tmp.path().join("config/settings.yaml"), invalid).unwrap();
+        assert!(!run(&["history"]).status.success(), "{invalid}");
+    }
+    assert!(!tmp.path().join("data").exists());
+}
+#[test]
+fn read_only_reports_work_without_a_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [
+        &["history", "--last", "2"][..],
+        &["sources", "status"],
+        &["sources", "report"],
+        &["status", "--json"],
+    ] {
+        let result = binary()
+            .env("CNODES_ROOT", tmp.path())
+            .env_remove("CNODES_CONFIG")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        if args[0] == "status" {
+            assert!(String::from_utf8_lossy(&result.stdout).contains("\"healthy\":false"))
+        }
+    }
+    assert!(!tmp.path().join("data").exists());
+}
+
+#[test]
+fn failed_manual_step_is_recorded_without_poisoning_health() {
+    let tmp = tempfile::tempdir().unwrap();
+    let result = binary()
+        .env("CNODES_ROOT", tmp.path())
+        .env_remove("CNODES_CONFIG")
+        .args(["fetch", "--sources"])
+        .arg(tmp.path().join("missing.txt"))
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let run = runs(tmp.path()).remove(0);
+    let records = ops::manual_records(&run);
+    assert_eq!(records[0].name, "fetch");
+    assert_eq!(records[0].status, "failed");
+    assert!(ops::read_summary(&run).unwrap().is_none());
+}

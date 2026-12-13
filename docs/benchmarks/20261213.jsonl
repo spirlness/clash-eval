@@ -1,0 +1,12 @@
+{"label": "scan-A0", "stage": "scan", "seconds": 10.367500300000001, "peakMiB": 57.43359375, "cores": 2, "requests": 8, "sameNodePeak": 1}
+{"label": "scan-B0", "stage": "scan", "seconds": 10.3654768, "peakMiB": 57.421875, "cores": 2, "requests": 8, "sameNodePeak": 1}
+{"label": "verify-A0", "stage": "verify", "seconds": 12.088049400000003, "peakMiB": 33.94140625, "cores": 1, "requests": 24, "sameNodePeak": 3}
+{"label": "verify-B0", "stage": "verify", "seconds": 9.788445500000002, "peakMiB": 57.41796875, "cores": 2, "requests": 24, "sameNodePeak": 3}
+{"label": "scan-B1", "stage": "scan", "seconds": 10.3126584, "peakMiB": 57.3984375, "cores": 2, "requests": 8, "sameNodePeak": 1}
+{"label": "scan-A1", "stage": "scan", "seconds": 10.3682872, "peakMiB": 57.43359375, "cores": 2, "requests": 8, "sameNodePeak": 1}
+{"label": "verify-B1", "stage": "verify", "seconds": 9.703685500000008, "peakMiB": 57.40625, "cores": 2, "requests": 24, "sameNodePeak": 3}
+{"label": "verify-A1", "stage": "verify", "seconds": 12.08280889999999, "peakMiB": 34.17578125, "cores": 1, "requests": 24, "sameNodePeak": 3}
+{"label": "scan-A2", "stage": "scan", "seconds": 10.3061256, "peakMiB": 57.37109375, "cores": 2, "requests": 8, "sameNodePeak": 1}
+{"label": "scan-B2", "stage": "scan", "seconds": 10.339908199999991, "peakMiB": 57.6328125, "cores": 2, "requests": 8, "sameNodePeak": 1}
+{"label": "verify-A2", "stage": "verify", "seconds": 11.994547300000006, "peakMiB": 34.0234375, "cores": 1, "requests": 24, "sameNodePeak": 3}
+{"label": "verify-B2", "stage": "verify", "seconds": 9.720785399999993, "peakMiB": 57.57421875, "cores": 2, "requests": 24, "sameNodePeak": 3}

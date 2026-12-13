@@ -1,0 +1,221 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const http = require('node:http');
+const { spawn } = require('node:child_process');
+
+
+const root = path.resolve(__dirname,'../target');
+const samples=Number(process.env.CNODES_SAMPLES||8);
+assert(Number.isInteger(samples)&&samples>1&&samples<=1000);
+const fixture = path.join(root, 'fixture-core.exe');
+const oldExe = process.env.CNODES_BASELINE;
+const newExe = path.join(root, process.env.CNODES_PROFILE || 'debug', 'cnodes.exe');
+const dir = fs.mkdtempSync(path.join(root, 'fixture-'));
+const nodes = Array.from({ length: samples }, (_, i) => ({
+  name: 'sample-' + i, server: 'fixture.example', port: 4000 + i,
+  type: 'hysteria2', password: 'test', _best: 200 + i, _exit: 'US',
+}));
+let tun = true;
+let writes = [];
+const controller = http.createServer(async (req, res) => {
+  if(req.url==='/source'){
+    res.writeHead(200);res.end('proxies: '+JSON.stringify(nodes.map(({name,type,server,port,password})=>({name,type,server,port,password}))));return;
+  }
+  assert.equal(req.url, '/configs');
+  if (req.method === 'PATCH') {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const next = JSON.parse(Buffer.concat(chunks)).tun.enable;
+    writes.push(next);
+    tun = next;
+  }
+  res.writeHead(200, {'content-type': 'application/json'});
+  res.end(JSON.stringify({tun:{enable:tun}}));
+});
+
+function listen(server) {
+  return new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+}
+async function ports() {
+  const servers = [http.createServer(), http.createServer()];
+  await Promise.all(servers.map(listen));
+  const values = servers.map(server => server.address().port);
+  await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));
+  return values;
+}
+function run(exe, args, env, file) {
+  return new Promise((resolve, reject) => {
+    const log = fs.openSync(file, 'w');
+    const child = spawn(exe, args, { env, windowsHide:true, stdio:['ignore',log,log] });
+    fs.closeSync(log);
+    child.on('error', reject);
+    if(env.CNODES_MEASURE==='1' && child.pid) {
+      const sampler=spawn(fixture,['--measure',String(child.pid),path.dirname(file)],{windowsHide:true,stdio:'ignore'});
+      sampler.on('error', reject);
+      const exited=proc=>new Promise(done=>proc.once('exit',done));
+      Promise.all([exited(child),exited(sampler)]).then(([code,measured])=>{
+        if(measured!==0) reject(new Error('Working set sampler failed'));
+        else resolve(code);
+      });
+    } else child.on('exit', resolve);
+  });
+}
+function events(runDir, lane) {
+  const file = path.join(runDir, lane + '.tsv');
+  return fs.existsSync(file) ? fs.readFileSync(file,'utf8').trim().split(/\r?\n/).map(line => line.split('\t')) : [];
+}
+function checkClosed(rows) {
+  for (const row of rows.filter(row => row[0] === 'pid')) {
+    assert.throws(() => process.kill(+row[1], 0), err => err.code === 'ESRCH');
+  }
+}
+
+async function exercise(label, exe, stage, extra = {}) {
+  const batch=extra.large?Array.from({length:30},(_,i)=>({...nodes[0],name:'test-'+i,port:4000+i})):nodes;
+  const runDir = path.join(dir, label);
+  fs.mkdirSync(runDir);
+  const cfgFile = path.join(runDir, 'settings.json');
+  const work = path.join(runDir, 'coretest');
+  fs.mkdirSync(work);
+  fs.writeFileSync(path.join(runDir, 'pool.json'), JSON.stringify(batch));
+  fs.writeFileSync(path.join(runDir, 'scan.json'), JSON.stringify(batch));
+  const [port, mixed_port] = await ports();
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    paths:{coretest:work, data:runDir},
+    clash:{exe:fixture,controller:'http://127.0.0.1:'+controller.address().port},
+    verify:{retry_transport:!!extra.retry,workers:extra.large?6:2},scan:{exit_workers:extra.large?6:2,retry_exit:!!extra.large},
+    temp_core:{port,mixed_port},
+    network:{control_target:'127.0.0.1:1',control_min_ms:0},
+  }));
+  const env = {...process.env,CNODES_FIXTURE_DIR:runDir,CNODES_MEASURE:extra.interrupt?'0':'1',...extra.env};
+  const args = ['--config',cfgFile,stage,'--run',runDir];
+  if (stage === 'scan') args.push('--all','--no-sub');
+  if (extra.diagnostics) args.push('--diagnostics');
+  const before = performance.now();
+  writes = [];
+  const exit = extra.interrupt
+    ? await run(fixture, ['--interrupt-run', exe,
+      args.map(arg => '"'+arg+'"').join(' '), path.join(runDir,'secondary.tsv')], env, path.join(runDir,'signal.log'))
+    : await run(exe, args, env, path.join(runDir,'console.log'));
+  const seconds = (performance.now() - before) / 1000;
+  assert.equal(exit, extra.interrupt ? 130 : 0, runDir);
+  assert.deepEqual(writes, [false,true]);
+  assert.equal(tun, true);
+  assert(!fs.existsSync(path.join(runDir,'tun-recovery.json')));
+  assert(!fs.readdirSync(runDir).some(name => name.startsWith('scan-exit-')));
+  const first = events(runDir,'primary');
+  const second = ['secondary','secondary2','secondary3','secondary4','secondary5'].flatMap(lane=>events(runDir,lane));
+  if(extra.large) assert.equal(second.filter(r=>r[0]==='pid').length,5);
+  checkClosed(first.concat(second));
+  if (extra.interrupt) {
+    assert(first.some(row => row[0] === 'pid') && second.some(row => row[0] === 'begin'));
+    console.log(JSON.stringify({label, seconds, exit, restored:tun, cores:2}));
+    return;
+  }
+  const rows = first.concat(second);
+  assert(rows.filter(row => row[0] === 'switch').every(row => row[2] === '0'));
+  assert(rows.filter(row => row[0] === 'end').every(row => row[1] === row[2]));
+  const requests = rows.filter(row => row[0] === 'begin');
+  assert.equal(rows.filter(row=>row[0]==='end').length,requests.length);
+  assert.equal(new Set(requests.map(row => row[1])).size,batch.length);
+  const output = JSON.parse(fs.readFileSync(path.join(runDir, stage === 'verify' ? 'verified.json' : 'scan.json')));
+  assert.equal(output.length,batch.length);
+  assert.deepEqual(output.map(n=>n.port),batch.map(n=>n.port));
+  if (stage === 'verify') {
+    if(exe===newExe && !extra.env)assert(second.some(row=>row[0]==='begin'));
+    const expected = ['gstatic','google','cf'];
+    if (extra.diagnostics) expected.push('github');
+    for(const node of output) {
+      assert.equal(node._https_ok,false);
+      assert.deepEqual(Object.keys(node._https),expected);
+      assert(Object.values(node._https).every(value=>value[0]===0));
+    }
+    assert.equal(requests.length, batch.length*expected.length*(extra.retry?2:1));
+  } else {
+    assert(output.every(node=>node._exit===null));
+    assert.equal(requests.length,batch.length*(extra.large?3:1));
+    if (extra.env?.CNODES_FAIL_SWITCH) {
+      assert(second.some(row=>row[0]==='pid'));
+      assert.equal(second.filter(row=>row[0]==='begin').length,0);
+    } else if (!extra.env?.CNODES_FAIL_SECONDARY) {
+      assert(first.some(row=>row[0]==='begin') && second.some(row=>row[0]==='begin'));
+      assert.notEqual(first.find(row=>row[0]==='pid')[2],second.find(row=>row[0]==='pid')[2]);
+      assert.notEqual(first.find(row=>row[0]==='pid')[3],second.find(row=>row[0]==='pid')[3]);
+    } else assert.equal(second.length,0);
+  }
+  const sameNodePeak = Math.max(...requests.map(row=>+row[3]));
+  if(stage==='verify') assert.equal(sameNodePeak, extra.diagnostics ? 4 : 3);
+  const peakMiB=Number(fs.readFileSync(path.join(runDir,'peak.txt'),'utf8'))/1048576;
+  assert(peakMiB>0);
+  console.log(JSON.stringify({label, stage, seconds, peakMiB, cores:rows.filter(r=>r[0]==='pid').length, requests:requests.length, sameNodePeak}));
+}
+
+// The proxy intentionally returns 502. No unverified node may reach either publisher.
+async function recovery() {
+  const base=path.join(dir,'recovery');
+  fs.mkdirSync(base);
+  const cfg=path.join(base,'settings.json');
+  const source=path.join(base,'sources.txt');
+  const subscription=path.join(base,'online.yaml');
+  const output=path.join(base,'output');
+  const address='http://127.0.0.1:'+controller.address().port;
+  fs.writeFileSync(source,'fixture '+address+'/source\n');
+  fs.writeFileSync(subscription,'proxies: []\n');
+  const [port,mixed_port]=await ports();
+  fs.writeFileSync(cfg,JSON.stringify({
+    paths:{coretest:path.join(base,'core'),data:base,output},
+    clash:{exe:fixture,controller:address,subscription},
+    temp_core:{port,mixed_port},network:{fetch_proxy_first:false,control_target:'127.0.0.1:1',control_min_ms:0}
+  }));
+  const env={...process.env,CNODES_FIXTURE_DIR:base,CNODES_MEASURE:'0',CNODES_FIXTURE_DELAY:'150'};
+  const folder=path.join(base,'runs','case');
+  const summary=()=>JSON.parse(fs.readFileSync(path.join(folder,'summary.json')));
+  writes=[];
+  const invoke=(args,label)=>run(newExe,['--config',cfg,...args,'--run','case'],env,path.join(base,label+'.log'));
+  assert.equal(await invoke(['maintain','--preview','--sources',source],'first'),1,base);
+  assert.equal(summary().failed_stage,'phone',base);
+  assert.deepEqual(writes,[false,true,false,true]);
+  assert.equal(await invoke(['resume'],'retry'),1,base);
+  assert.deepEqual(writes,[false,true,false,true,false,true]);
+  const stages=summary().stages;
+  assert.equal(stages.filter(s=>s.name==='scan').length,1);
+  assert.equal(stages.filter(s=>s.name==='verify').length,2);
+  assert.equal(summary().failed_stage,'phone');
+  assert(!fs.existsSync(output));
+  assert.equal(fs.readFileSync(subscription,'utf8'),'proxies: []\n');
+  fs.appendFileSync(source,'# changed');
+  assert.equal(await invoke(['resume'],'changed'),1);
+  assert.equal(writes.length,6);
+  console.log(JSON.stringify({label:'checkpoint',restored:tun,scan:1,verify:2,published:false}));
+}
+
+(async () => {
+  await listen(controller);
+  try {
+    if (process.argv.includes('--smoke')) {
+      await recovery();
+      await exercise('six-verify',newExe,'verify',{large:true,retry:true,env:{CNODES_FIXTURE_DELAY:'250'}});
+      await exercise('six-scan',newExe,'scan',{large:true,env:{CNODES_FIXTURE_DELAY:'250'}});
+      await exercise('verify-B',newExe,'verify',{diagnostics:true});
+      await exercise('verify-fail',newExe,'verify',{env:{CNODES_FAIL_SECONDARY:'1'}});
+      await exercise('verify-switch',newExe,'verify',{env:{CNODES_FAIL_SWITCH:'1'}});
+      await exercise('scan-B',newExe,'scan');
+      await exercise('fallback-B',newExe,'scan',{env:{CNODES_FAIL_SECONDARY:'1'}});
+      await exercise('switch-fallback-B',newExe,'scan',{env:{CNODES_FAIL_SWITCH:'1'}});
+      await exercise('verify-ctrlc',newExe,'verify',{interrupt:true,env:{CNODES_FIXTURE_DELAY:'3000'}});
+      await exercise('ctrlc-B',newExe,'scan',{interrupt:true,env:{CNODES_FIXTURE_DELAY:'3000'}});
+      return;
+    }
+    assert(oldExe && fs.existsSync(oldExe),'Set CNODES_BASELINE to the previous cnodes.exe');
+    for (let i=0;i<3;i++) {
+      const order=i%2===0 ? [['A',oldExe],['B',newExe]] : [['B',newExe],['A',oldExe]];
+      for (const stage of ['scan','verify']) {
+        for (const [side,exe] of order) await exercise(stage+'-'+side+i,exe,stage);
+      }
+    }
+  } finally {
+    controller.closeAllConnections();
+    controller.close();
+  }
+})().catch(err => { console.error(err); process.exitCode=1; });

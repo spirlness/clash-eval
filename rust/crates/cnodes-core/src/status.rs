@@ -117,7 +117,14 @@ pub fn run(cfg: &Config, args: &StatusArgs) -> Result<()> {
     ));
 
     log("== 无人值守 ==");
-    let health = ops::health(cfg, listening)?;
+    let mut health = ops::health(cfg, listening)?;
+    if listening && active.join("shadowrocket-sub.txt").exists() {
+        let ok = phone_http(cfg).unwrap_or(false);
+        log(format!("  HTTP 内容与活动版本一致 {ok}"));
+        if !ok {
+            health.alerts.push("手机订阅 HTTP 内容异常".into())
+        }
+    }
     if let Some((name, summary)) = health.latest.as_ref() {
         log(format!(
             "  最近维护 {}：{}，{}",
@@ -262,6 +269,187 @@ fn count_pngs(dir: &Path) -> Result<usize> {
         }
     }
     Ok(count)
+}
+
+pub fn phone_http(cfg: &Config) -> Result<bool> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::io::Read;
+    let active = crate::phone_output::active_dir(&cfg.path("paths.output", None)?)?;
+    let expected = std::fs::read(active.join("shadowrocket-sub.txt"))?;
+    let decoded = STANDARD.decode(std::str::from_utf8(&expected)?.trim())?;
+    if decoded.is_empty()
+        || !std::str::from_utf8(&decoded)?
+            .lines()
+            .all(|l| l.contains("://"))
+    {
+        return Ok(false);
+    }
+    let port = cfg.get_i64("phone.port", 59192);
+    let response = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()?
+        .get(format!("http://127.0.0.1:{port}/shadowrocket-sub.txt"))
+        .send()?;
+    if response.status() != 200 {
+        return Ok(false);
+    }
+    let mut body = Vec::new();
+    response
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut body)?;
+    Ok(body == expected)
+}
+pub fn report(cfg: &Config, check: bool, json_mode: bool, verbose: bool) -> Result<()> {
+    let report = ops::health(cfg, port_open(cfg.get_i64("phone.port", 59192) as u16))?;
+    let http = phone_http(cfg).unwrap_or(false);
+    let controller = clash_summary(cfg).ok();
+    let ok = report.healthy() && http && controller.is_some() && subscription_summary(cfg).is_ok();
+    if json_mode {
+        let latest = report.latest.map(|(name, s)| {
+            let stages = s
+                .stages
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "name":r.name,"duration_ms":r.duration_ms,"status":r.status
+                    })
+                })
+                .collect::<Vec<_>>();
+            serde_json::json!({
+                "run":name,"status":s.status,"stage":s.current_stage,"duration_ms":s.duration_ms,
+                "counts":s.counts,"pc_applied":s.pc_applied,"phone_published":s.phone_published,
+                "failed_stage":s.failed_stage,"stages":stages
+            })
+        });
+        let snapshot = serde_json::json!({
+            "healthy":ok,"phone_http":http,"controller":controller.is_some(),
+            "latest":latest,"alerts":report.alerts.len()
+        });
+        println!("{snapshot}");
+    } else {
+        run(cfg, &StatusArgs { check: false })?;
+        if verbose {
+            history(cfg, 5)?;
+        }
+    }
+    if check && !ok {
+        bail!("详细健康检查失败")
+    }
+    Ok(())
+}
+fn yes_no(value: bool) -> &'static str {
+    if value {
+        "是"
+    } else {
+        "否"
+    }
+}
+
+pub fn history(cfg: &Config, last: usize) -> Result<()> {
+    for run in list_runs(cfg).into_iter().take(last) {
+        match ops::read_summary(&run) {
+            Ok(Some(s)) => {
+                use crate::pipeline::Mode;
+                let mode = match s.mode {
+                    Some(Mode::Daily) => "日常",
+                    Some(Mode::Quick) => "快速",
+                    Some(Mode::Full) => "全量",
+                    Some(Mode::Custom) => "自定义",
+                    None => "旧版",
+                };
+                let status = match s.status.as_str() {
+                    "success" => "成功",
+                    "failed" => "失败",
+                    "running" => "进行中或中断",
+                    other => other,
+                };
+                log(format!(
+                    "{} {} {mode}{} {:.1}s HTTPS {}/{} 手机发布 {} 电脑下发 {}",
+                    run.name(),
+                    status,
+                    if s.preview { "预览" } else { "" },
+                    s.duration_ms as f64 / 1000.,
+                    s.counts.https_ok,
+                    s.counts.verified,
+                    s.phone_published.map(yes_no).unwrap_or("未记录"),
+                    yes_no(s.pc_applied)
+                ));
+                for stage in s.stages {
+                    log(format!(
+                        "  {} {} {:.1}s",
+                        stage.name,
+                        stage.status,
+                        stage.duration_ms as f64 / 1000.
+                    ))
+                }
+            }
+            Ok(None) => log(format!(
+                "{} 分步运行或旧版，扫描 {} 验证 {}",
+                run.name(),
+                yes_no(run.file("scan.json").exists()),
+                yes_no(run.file("verified.json").exists())
+            )),
+            Err(_) => log(format!("{} 摘要损坏", run.name())),
+        }
+        for record in ops::manual_records(&run) {
+            log(format!(
+                "  手动 {} {} {:.1}s",
+                record.name,
+                record.status,
+                record.duration_ms as f64 / 1000.
+            ));
+        }
+    }
+    Ok(())
+}
+pub fn doctor(cfg: &Config) -> Result<()> {
+    let mut failures = 0;
+    let mut check = |label: &str, ok: bool| {
+        log(format!("[{}] {label}", if ok { "OK" } else { "FAIL" }));
+        if !ok {
+            failures += 1
+        }
+    };
+    check("配置文件", cfg.source.is_some());
+    for key in [
+        "clash.exe",
+        "clash.subscription",
+        "clash.profile",
+        "clash.runtime",
+    ] {
+        check(key, cfg.path(key, None)?.is_file());
+    }
+    check(
+        "Country.mmdb",
+        cfg.path("paths.coretest", None)?
+            .join("Country.mmdb")
+            .is_file(),
+    );
+    check("控制器", clash_summary(cfg).is_ok());
+    for key in ["temp_core.port", "temp_core.mixed_port"] {
+        check(
+            key,
+            std::net::TcpListener::bind(("127.0.0.1", cfg.get_i64(key, 0) as u16)).is_ok(),
+        )
+    }
+    check("手机订阅 HTTP 内容", phone_http(cfg).unwrap_or(false));
+    check(
+        "无待恢复 TUN",
+        !cfg.path("paths.data", None)?
+            .join("tun-recovery.json")
+            .exists(),
+    );
+    check(
+        "订阅源清单",
+        !crate::sources::load_sources(&cfg.root.join("config/sources.txt")).is_empty(),
+    );
+    check("无待恢复电脑事务", !crate::build_pc::pending(cfg)?);
+    if failures > 0 {
+        bail!("有 {failures} 项未通过，请核对配置、服务和恢复记录")
+    }
+    Ok(())
 }
 
 #[cfg(test)]

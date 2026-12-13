@@ -5,11 +5,12 @@
 //! Ctrl-C 时按原状态恢复一次并关闭临时内核，随后 `exit(130)`；guard 与
 //! ctrlc 共享「是否已恢复」标记，避免重复恢复。
 
-use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{Hash, Hasher};
+mod budget;
+use budget::{apply_budget, recent_verified};
+use std::collections::{HashMap, HashSet};
+
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
@@ -17,7 +18,6 @@ use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 
 use crate::core::TempCore;
-use crate::interrupt;
 use crate::net;
 use crate::parsing::is_valid;
 use crate::sanitize::clean_node;
@@ -25,6 +25,7 @@ use crate::types::{Config, Node, Run, ScanArgs};
 use crate::util::{
     self, endpoint_key, identity_key, log, nbool, nstr, read_json, value_string, write_json,
 };
+use crate::workers::{with_direct, CoreGuard};
 
 /// 走 UDP 的协议：不做 TCP 握手，直接塞进临时内核。
 const UDP_TYPES: [&str; 2] = ["hysteria2", "tuic"];
@@ -173,118 +174,6 @@ fn collect_candidates(run: &Run, args: &ScanArgs, sub_nodes: &[Node]) -> Result<
     Ok(picked)
 }
 
-fn daily_rank(day: &str, value: impl Hash) -> u64 {
-    let mut hash = DefaultHasher::new();
-    day.hash(&mut hash);
-    value.hash(&mut hash);
-    hash.finish()
-}
-
-/// Recent results only influence scheduling. A selected profile is still tested again.
-fn recent_verified(cfg: &Config) -> HashSet<String> {
-    let Ok(path) = crate::state::latest_file(cfg, "verified.json", None) else {
-        return HashSet::new();
-    };
-    let age = std::fs::metadata(&path)
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok());
-    if age.is_none_or(|age| age > Duration::from_secs(48 * 3600)) {
-        return HashSet::new();
-    }
-    match read_json(&path, Value::Null) {
-        Ok(nodes) => node_objects(nodes)
-            .iter()
-            .filter(|node| util::https_verified(node))
-            .map(identity_key)
-            .collect(),
-        Err(_) => HashSet::new(),
-    }
-}
-
-fn apply_budget(
-    candidates: Vec<Node>,
-    subscribed: &HashSet<String>,
-    recent: &HashSet<String>,
-    max_profiles: usize,
-    max_per_endpoint: usize,
-    day: &str,
-) -> Vec<Node> {
-    let mut selected = Vec::new();
-    let mut groups = HashMap::<_, Vec<_>>::new();
-    for node in candidates {
-        let identity = identity_key(&node);
-        if subscribed.contains(&identity) {
-            selected.push(node);
-            continue;
-        }
-        let priority = if recent.contains(&identity) {
-            0
-        } else if nstr(&node, "_why") == Some("new") {
-            1
-        } else {
-            2
-        };
-        let rank = daily_rank(day, &identity);
-        groups
-            .entry(endpoint_key(&node))
-            .or_default()
-            .push((priority, rank, node));
-    }
-    let mut groups: Vec<_> = groups
-        .into_iter()
-        .map(|(endpoint, mut profiles)| {
-            profiles.sort_by_key(|(priority, rank, _)| (*priority, *rank));
-            let has_recent = profiles[0].0 == 0;
-            if max_per_endpoint > 0 {
-                profiles.truncate(max_per_endpoint);
-            }
-            (
-                (!has_recent, daily_rank(day, &endpoint), endpoint),
-                profiles.into_iter(),
-            )
-        })
-        .collect();
-    groups.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-
-    // Give distinct endpoints a slot before adding another configuration at any one endpoint.
-    let mut queue: VecDeque<_> = groups.into_iter().map(|(_, profiles)| profiles).collect();
-    let mut remaining = if max_profiles == 0 {
-        usize::MAX
-    } else {
-        max_profiles.saturating_sub(selected.len())
-    };
-    if remaining < queue.len() && max_per_endpoint != 1 {
-        // When there is no room for every endpoint, reserve up to a fifth of the
-        // available slots for alternatives at endpoints already selected.
-        let first_pass = remaining - remaining / 5;
-        let mut alternatives = VecDeque::new();
-        for _ in 0..first_pass {
-            let mut profiles = queue.pop_front().expect("first pass fits in queue");
-            let (_, _, node) = profiles.next().expect("endpoint group is nonempty");
-            selected.push(node);
-            if profiles.len() != 0 {
-                alternatives.push_back(profiles);
-            }
-        }
-        remaining -= first_pass;
-        alternatives.append(&mut queue);
-        queue = alternatives;
-    }
-    for _ in 0..remaining {
-        let Some(mut profiles) = queue.pop_front() else {
-            break;
-        };
-        if let Some((_, _, node)) = profiles.next() {
-            selected.push(node);
-        }
-        if profiles.len() != 0 {
-            queue.push_back(profiles);
-        }
-    }
-    selected
-}
-
 // ---------------------------------------------------------------------------
 // tcp-cache.json：兼容新旧两种历史格式
 // ---------------------------------------------------------------------------
@@ -377,62 +266,6 @@ fn save_tcp_cache(path: &Path, rows: &[TcpRow]) -> Result<()> {
     }
     write_json(path, &Value::Object(out))?;
     Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// TUN 双保险：RAII guard + ctrlc
-// ---------------------------------------------------------------------------
-
-/// 临时内核与 Ctrl-C 回调共享；中断时先恢复 TUN，再关闭内核。
-#[derive(Default)]
-struct CoreGuard {
-    cores: Arc<[Mutex<Option<TempCore>>; 2]>,
-}
-
-impl CoreGuard {
-    fn get(&self, lane: usize) -> Result<std::sync::MutexGuard<'_, Option<TempCore>>> {
-        let guard = self.cores[lane]
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        if guard.is_none() {
-            bail!("临时内核未就绪或已被中断关闭");
-        }
-        Ok(guard)
-    }
-
-    fn start(
-        &self,
-        lane: usize,
-        tun: &crate::tun::TunGuard,
-        create: impl FnOnce() -> Result<TempCore>,
-    ) -> Result<()> {
-        let mut slot = self.cores[lane]
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        tun.ensure_active()?;
-        let mut core = create()?;
-        core.prepare_while(|| tun.ensure_active())?;
-        tun.ensure_active()?;
-        core.start()?;
-        slot.replace(core);
-        Ok(())
-    }
-}
-
-impl Drop for CoreGuard {
-    fn drop(&mut self) {
-        close_shared_cores(self.cores.as_ref());
-        std::thread::sleep(Duration::from_millis(400));
-    }
-}
-
-fn close_shared_cores(cores: &[Mutex<Option<TempCore>>]) {
-    for slot in cores {
-        let mut slot = slot.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(mut core) = slot.take() {
-            core.close();
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -634,6 +467,7 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
         }
         cleaned.push(q);
     }
+    let recent = recent_verified(cfg);
     let max_profiles = cfg.get_i64("scan.max_profiles", 6144).max(0) as usize;
     let max_per_endpoint = cfg.get_i64("scan.max_profiles_per_endpoint", 4).max(0) as usize;
     if !args.all && !cleaned.is_empty() && (max_profiles > 0 || max_per_endpoint > 0) {
@@ -651,7 +485,7 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
         cleaned = apply_budget(
             cleaned,
             &subscribed,
-            &recent_verified(cfg),
+            &recent,
             max_profiles,
             max_per_endpoint,
             &util::today(),
@@ -671,28 +505,9 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
     let (udp_c, tcp_c): (Vec<_>, Vec<_>) = cleaned.into_iter().partition(is_udp);
     log(format!("清洗后 TCP {} + UDP {}", tcp_c.len(), udp_c.len()));
 
-    let tun = Arc::new(crate::tun::TunGuard::new(cfg)?);
-    let core_guard = CoreGuard::default();
-    let interrupt_tun = Arc::clone(&tun);
-    let interrupt_cores = Arc::clone(&core_guard.cores);
-    let _interrupt_clear = interrupt::ClearGuard;
-    if !interrupt::set_handler(move || {
-        interrupt_tun.restore_or_log();
-        close_shared_cores(interrupt_cores.as_ref());
-    }) {
-        bail!("无法注册 Ctrl-C 清理处理器");
-    }
-    let tun_started = Instant::now();
-    let result = scan_with_tun(cfg, run_dir, &tcp_c, &udp_c, &core_guard, &tun);
-    drop(core_guard);
-    let result = tun.finish(result);
-    if result.is_ok() {
-        log(format!(
-            "扫描 TUN 操作窗口 {:.1}s",
-            tun_started.elapsed().as_secs_f64()
-        ));
-    }
-    result
+    with_direct(cfg, "扫描", |cores, tun| {
+        scan_with_tun(cfg, run_dir, &tcp_c, &udp_c, cores, tun, &recent)
+    })
 }
 
 fn scan_with_tun(
@@ -702,16 +517,8 @@ fn scan_with_tun(
     udp_c: &[Node],
     core_guard: &CoreGuard,
     tun: &crate::tun::TunGuard,
+    recent: &HashSet<String>,
 ) -> Result<Vec<Node>> {
-    tun.disable()?;
-    std::thread::sleep(Duration::from_millis(1500));
-    let target = cfg.get_str("network.control_target", "1.2.3.4:443");
-    let control_ms = net::control_probe(&target, Duration::from_millis(2500));
-    log(format!("控制探测 {control_ms:.0}ms"));
-    if control_ms < cfg.get_f64("network.control_min_ms", 1500.0) {
-        bail!("TUN 仍在拦截流量（控制探测过快），已中止");
-    }
-
     // --- TCP 探测（带缓存） -------------------------------------------------
     let cache_path = run_dir.file("tcp-cache.json");
     let cache = load_tcp_cache(&cache_path)?;
@@ -732,6 +539,8 @@ fn scan_with_tun(
     let started = Instant::now();
     let tcp_workers = cfg.get_i64("scan.tcp_workers", 200).max(1) as usize;
     let tcp_timeout = Duration::from_secs_f64(cfg.get_f64("scan.tcp_timeout", 2.2).max(0.001));
+    let dns = net::DnsCache::default();
+    let progress = crate::progress::Progress::new("TCP", todo.len());
     let probes: Vec<(&str, net::TcpProbe)> = if todo.is_empty() {
         Vec::new()
     } else {
@@ -740,7 +549,11 @@ fn scan_with_tun(
             .build()?;
         pool.install(|| {
             todo.par_iter()
-                .map(|(key, node)| (key.as_str(), net::tcp_probe_timed(node, tcp_timeout)))
+                .map(|(key, node)| {
+                    let probe = net::tcp_probe_timed(node, tcp_timeout, &dns);
+                    progress.tick();
+                    (key.as_str(), probe)
+                })
                 .collect()
         })
     };
@@ -750,6 +563,7 @@ fn scan_with_tun(
         .into_iter()
         .filter_map(|(key, probe)| probe.connected.map(|result| (key.to_owned(), result)))
         .collect();
+    let tcp_ms = started.elapsed().as_millis();
     log(format!(
         "TCP 开放 {}/{}，用时 {:.0}s",
         fresh.len(),
@@ -833,9 +647,14 @@ fn scan_with_tun(
         core.nodes().to_vec()
     };
 
+    let launch_ms = launch_started.elapsed().as_millis();
     let delay_timeout = cfg.get_i64("scan.delay_timeout", 6000).max(0) as u64;
     let started = Instant::now();
     let handshake_workers = cfg.get_i64("scan.handshake_workers", 80).max(1) as usize;
+    let progress = crate::progress::Progress::new("握手", core_nodes.len());
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let retries = AtomicUsize::new(0);
+    let recovered = AtomicUsize::new(0);
     let first: Vec<DelaySample> = {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(handshake_workers.min(core_nodes.len()).max(1))
@@ -846,7 +665,15 @@ fn scan_with_tun(
             core_nodes
                 .par_iter()
                 .map(|node| {
-                    let (rounds, best) = core.delay(&node_name(node), 1, delay_timeout);
+                    let name = node_name(node);
+                    let (rounds, best) = retry_recent(
+                        node,
+                        recent,
+                        || core.delay(&name, 1, delay_timeout),
+                        &retries,
+                        &recovered,
+                    );
+                    progress.tick();
                     DelaySample {
                         node: node.clone(),
                         rounds,
@@ -856,6 +683,9 @@ fn scan_with_tun(
                 .collect()
         })
     };
+    let retried = retries.load(Ordering::Relaxed);
+    let rescued = recovered.load(Ordering::Relaxed);
+    log(format!("近期通过的配置握手重试 {retried}，恢复 {rescued}"));
     let surv: Vec<(Node, i64)> = first
         .iter()
         .filter(|sample| sample.best > 0)
@@ -876,6 +706,7 @@ fn scan_with_tun(
     // --- 复测 ---------------------------------------------------------------
     let rounds = cfg.get_i64("scan.refine_rounds", 2).max(0) as usize;
     let refine_workers = cfg.get_i64("scan.refine_workers", 24).max(1) as usize;
+    let handshake_ms = started.elapsed().as_millis();
     let refine_started = Instant::now();
     let mut res: Vec<DelaySample> = if rounds == 0 || surv.is_empty() {
         surv.into_iter()
@@ -912,6 +743,7 @@ fn scan_with_tun(
         "握手复测用时 {:.1}s",
         refine_started.elapsed().as_secs_f64()
     ));
+    let refine_ms = refine_started.elapsed().as_millis();
     // 稳定排序：可用节点按最优延迟升序，失败（<=0）排最后。
     res.sort_by_key(|sample| (sample.best <= 0, sample.best));
 
@@ -967,8 +799,17 @@ fn scan_with_tun(
     // --- 逐节点切 GLOBAL 并探测真实出口 -------------------------------------
     let exit_started = Instant::now();
     ok.sort_by_key(|node| util::ni64_or(node, "_best", i64::MAX));
-    probe_exits(cfg, run_dir, core_guard, tun, &mut ok)?;
+    let exit_retries = probe_exits(cfg, run_dir, core_guard, tun, &mut ok)?;
     tun.ensure_active()?;
+    let metrics = json!({
+        "retried_handshakes":retried,"recovered_handshakes":rescued,
+        "exit_retries":exit_retries,"unknown_exits":ok.iter().filter(|n|unknown_exit(n)).count(),
+        "tcp_ms":tcp_ms,"tcp_attempts":todo.len(),"tcp_passed":fresh.len(),
+        "resolve_thread_ms":resolve_time.as_millis(),"connect_thread_ms":connect_time.as_millis(),
+        "core_ms":launch_ms,"handshake_ms":handshake_ms,"refine_ms":refine_ms,
+        "exit_ms":exit_started.elapsed().as_millis(),"candidates":tcp_c.len()+udp_c.len(),"passed":ok.len()
+    });
+    write_json(&run_dir.file("scan-metrics.json"), &metrics)?;
     write_json(&run_dir.file("scan.json"), &ok)?;
     log(format!(
         "出口探测完成：{} 条，用时 {:.1}s",
@@ -1004,43 +845,90 @@ fn probe_exits(
     cores: &CoreGuard,
     tun: &crate::tun::TunGuard,
     nodes: &mut [Node],
-) -> Result<()> {
+) -> Result<usize> {
     if nodes.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
-    let primary = exit_client(cfg.get_i64("temp_core.mixed_port", 7893))?;
-    let secondary = if nodes.len() > 1 && cfg.get_i64("scan.exit_workers", 2) >= 2 {
-        let profiles = nodes.iter().map(util::strip_meta).collect();
-        let started = cores.start(1, tun, || TempCore::isolated(cfg, profiles, run));
-        match started.and_then(|()| {
-            let slot = cores.get(1)?;
-            let core = slot.as_ref().expect("已检查内核");
-            if !core.dropped().is_empty() {
-                bail!("第二个临时内核拒绝了 {} 条配置", core.dropped().len());
-            }
-            exit_client(core.mixed_port())
-        }) {
-            Ok(client) => Some(client),
-            Err(err) => {
-                tun.ensure_active()?;
-                close_shared_cores(&cores.cores[1..]);
-                log(format!("出口并发内核不可用，使用单内核：{err:#}"));
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let profiles: Vec<_> = nodes.iter().map(util::strip_meta).collect();
+    let clients = cores.clients(
+        cfg,
+        run,
+        tun,
+        &profiles,
+        cfg.get_i64("scan.exit_workers", 6),
+        exit_client,
+    )?;
     log(format!(
         "出口探测开始：{} 条，{} 个临时内核",
         nodes.len(),
-        1 + usize::from(secondary.is_some())
+        clients.len()
     ));
-
-    // 每个内核串行切换自己的 GLOBAL。两个工作线程按完成速度领取下一个节点，
-    // 原地更新节点，产物顺序仍由调用端的延迟排序决定。
-    let pending = Mutex::new(nodes.iter_mut().rev().collect::<Vec<_>>());
-    let work = |lane, client: &reqwest::blocking::Client| -> Result<()> {
+    exit_pass(
+        cores,
+        tun,
+        &clients,
+        nodes.iter_mut().rev().collect(),
+        "出口",
+    )?;
+    if !cfg.get_bool("scan.retry_exit", true) {
+        return Ok(0);
+    }
+    let total = nodes.len();
+    let unresolved: Vec<_> = nodes.iter_mut().rev().filter(|n| unknown_exit(n)).collect();
+    let count = unresolved.len();
+    if count > 0 {
+        let burst = exit_burst(count, total);
+        if burst {
+            tun.ensure_active()?;
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        // A new GLOBAL selection and a fresh connection after the first queue is drained.
+        exit_pass(
+            cores,
+            tun,
+            &clients[..clients.len().min(if burst { 2 } else { 4 })],
+            unresolved,
+            "出口复核",
+        )?;
+        let mut remaining = nodes.iter().filter(|n| unknown_exit(n)).count();
+        if burst && remaining > 0 {
+            tun.ensure_active()?;
+            // Give transient outages time to clear. Only unresolved rows are eligible.
+            std::thread::sleep(Duration::from_secs(2));
+            let last = nodes.iter_mut().filter(|n| unknown_exit(n)).collect();
+            exit_pass(
+                cores,
+                tun,
+                &clients[..clients.len().min(2)],
+                last,
+                "出口集中失败复核",
+            )?;
+            remaining = nodes.iter().filter(|n| unknown_exit(n)).count();
+        }
+        log(format!(
+            "出口复核 {count}，恢复 {}，仍未知 {remaining}",
+            count - remaining
+        ));
+    }
+    Ok(count)
+}
+fn exit_burst(missing: usize, total: usize) -> bool {
+    missing >= 3 && missing >= total.div_ceil(3)
+}
+fn unknown_exit(node: &Node) -> bool {
+    nstr(node, "_exit").is_none_or(|cc| cc.is_empty())
+}
+fn exit_pass(
+    cores: &CoreGuard,
+    tun: &crate::tun::TunGuard,
+    clients: &[reqwest::blocking::Client],
+    nodes: Vec<&mut Node>,
+    label: &'static str,
+) -> Result<()> {
+    let progress = crate::progress::Progress::new(label, nodes.len());
+    let pending = Mutex::new(nodes);
+    let work = |lane: usize| -> Result<()> {
+        let client = &clients[lane];
         loop {
             tun.ensure_active()?;
             let next = pending.lock().unwrap_or_else(|err| err.into_inner()).pop();
@@ -1052,32 +940,45 @@ fn probe_exits(
                 None,
             );
             match (lane, switched) {
-                (1, Err(err)) => {
+                (i, Err(err)) if i > 0 => {
                     log(format!("出口并发内核切换失败，剩余节点交由主内核：{err:#}"));
                     pending
                         .lock()
                         .unwrap_or_else(|err| err.into_inner())
                         .push(node);
-                    close_shared_cores(&cores.cores[1..]);
+
                     return Ok(());
                 }
-                (_, switched) => probe_node_exit(client, node, switched),
+                (_, switched) => {
+                    probe_node_exit(client, node, switched);
+                    progress.tick();
+                }
             }
         }
     };
-    if let Some(secondary) = secondary {
-        std::thread::scope(|scope| {
-            let second = scope.spawn(|| work(1, &secondary));
-            let first = work(0, &primary);
-            first.and(second.join().expect("出口探测线程异常终止"))
-        })?;
-        // 第二个内核在首个工作线程结束后仍可能退回一个尚未探测的节点。
-        work(0, &primary)
-    } else {
-        work(0, &primary)
-    }
+    crate::workers::drain(clients.len(), work)
 }
 
+// Historical evidence buys one fresh measurement, never a pass.
+fn retry_recent(
+    node: &Node,
+    recent: &HashSet<String>,
+    mut probe: impl FnMut() -> (Vec<i64>, i64),
+    retries: &std::sync::atomic::AtomicUsize,
+    recovered: &std::sync::atomic::AtomicUsize,
+) -> (Vec<i64>, i64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let first = probe();
+    if first.1 > 0 || !recent.contains(&identity_key(node)) {
+        return first;
+    }
+    retries.fetch_add(1, Relaxed);
+    let second = probe();
+    if second.1 > 0 {
+        recovered.fetch_add(1, Relaxed);
+    }
+    second
+}
 fn probe_node_exit(client: &reqwest::blocking::Client, node: &mut Node, switched: Result<String>) {
     let kind = nstr(node, "type").unwrap_or_default().to_string();
     let server = server_string(node);
@@ -1118,6 +1019,53 @@ fn probe_node_exit(client: &reqwest::blocking::Client, node: &mut Node, switched
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn burst_recovery_is_bounded_to_correlated_failures() {
+        assert!(!exit_burst(2, 2));
+        assert!(!exit_burst(7, 62));
+        assert!(!exit_burst(3, 10));
+        assert!(exit_burst(3, 9));
+        assert!(exit_burst(10, 13));
+    }
+    #[test]
+    fn only_missing_exits_are_retried() {
+        let mut n = Node::new();
+        assert!(unknown_exit(&n));
+        for value in [Value::Null, json!("")] {
+            n.insert("_exit".into(), value);
+            assert!(unknown_exit(&n));
+        }
+        n.insert("_exit".into(), json!("FI"));
+        assert!(!unknown_exit(&n));
+    }
+
+    #[test]
+    fn prior_success_only_allows_one_new_attempt() {
+        let n=serde_json::json!({"type":"trojan","name":"temporary","server":"fixture.example","port":443,"password":"a"}).as_object().unwrap().clone();
+        let mut changed = n.clone();
+        changed.insert("password".into(), "b".into());
+        let recent = HashSet::from([identity_key(&n)]);
+        for (node, answers, want) in [
+            (&n, vec![30], 30),
+            (&n, vec![-1, 50], 50),
+            (&n, vec![-1, -1], -1),
+            (&changed, vec![-1], -1),
+        ] {
+            let mut iter = answers.into_iter();
+            let actual = retry_recent(
+                node,
+                &recent,
+                || {
+                    let ms = iter.next().unwrap();
+                    (vec![ms], ms)
+                },
+                &Default::default(),
+                &Default::default(),
+            );
+            assert_eq!(actual.1, want);
+            assert_eq!(iter.next(), None);
+        }
+    }
     use std::fs;
     use tempfile::tempdir;
 

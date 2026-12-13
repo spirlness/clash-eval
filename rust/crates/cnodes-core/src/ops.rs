@@ -47,6 +47,14 @@ pub struct RunSummary {
     pub status: String,
     pub apply: bool,
     pub pc_applied: bool,
+    #[serde(default)]
+    pub phone_published: Option<bool>,
+    #[serde(default)]
+    pub preview: bool,
+    #[serde(default)]
+    pub mode: Option<crate::pipeline::Mode>,
+    #[serde(default)]
+    pub current_stage: Option<String>,
     pub started_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
@@ -69,6 +77,10 @@ impl RunSummary {
             status: "running".to_string(),
             apply,
             pc_applied: false,
+            phone_published: None,
+            preview: false,
+            mode: None,
+            current_stage: None,
             started_at: Local::now().to_rfc3339(),
             finished_at: None,
             duration_ms: 0,
@@ -86,6 +98,8 @@ impl RunSummary {
         name: &str,
         action: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        self.current_stage = Some(name.to_owned());
+        self.write(run)?;
         let started = Instant::now();
         match action() {
             Ok(value) => {
@@ -95,6 +109,14 @@ impl RunSummary {
                     duration_ms: started.elapsed().as_millis() as u64,
                     error: None,
                 });
+                self.current_stage = None;
+                if name == "phone" {
+                    self.phone_published = Some(!self.preview);
+                }
+                if name == "pc" {
+                    self.pc_applied = self.apply;
+                }
+                self.write(run)?;
                 Ok(value)
             }
             Err(err) => {
@@ -117,9 +139,10 @@ impl RunSummary {
     }
 
     pub fn finish(&mut self, run: &Run, status: &str, error: Option<String>, pc_applied: bool) {
+        self.current_stage = None;
         self.status = status.to_string();
         self.error = error;
-        self.pc_applied = pc_applied;
+        self.pc_applied |= pc_applied;
         self.finished_at = Some(Local::now().to_rfc3339());
         self.duration_ms = elapsed_since(&self.started_at);
         self.counts.pool_new = number(&run.file("pool-stats.json"), "new");
@@ -190,6 +213,16 @@ impl HealthReport {
 pub fn health(cfg: &Config, phone_listening: bool) -> Result<HealthReport> {
     let runs = list_runs(cfg);
     let mut report = HealthReport::default();
+    if crate::build_pc::pending(cfg)? {
+        report.alerts.push("存在待恢复电脑下发事务".to_owned());
+    }
+    if cfg
+        .path("paths.data", None)?
+        .join("tun-recovery.json")
+        .try_exists()?
+    {
+        report.alerts.push("存在待恢复 TUN 状态".to_owned());
+    }
     let mut newer_without_summary = Vec::new();
     for run in &runs {
         let summary = match read_summary(run) {
@@ -207,6 +240,9 @@ pub fn health(cfg: &Config, phone_listening: bool) -> Result<HealthReport> {
                 continue;
             }
         };
+        if summary.preview {
+            continue;
+        }
         if report.latest.is_none() {
             report.latest = Some((run.name(), summary.clone()));
         }
@@ -238,6 +274,12 @@ pub fn health(cfg: &Config, phone_listening: bool) -> Result<HealthReport> {
         }
     }
     if let Some((_, latest)) = report.latest.as_ref() {
+        if latest.status == "running" {
+            report.alerts.push(format!(
+                "维护进行中或中断，阶段 {}",
+                latest.current_stage.as_deref().unwrap_or("切换中")
+            ));
+        }
         if latest.status == "failed" {
             report.alerts.push(format!(
                 "最近一次维护失败于 {}：{}",
@@ -291,6 +333,42 @@ fn online_nodes(cfg: &Config) -> Option<usize> {
     let path = cfg.path("clash.subscription", None).ok()?;
     let data = crate::util::load_yaml(&path).ok()?;
     data.get("proxies").and_then(Value::as_array).map(Vec::len)
+}
+
+/// 每个手动命令独立写入，避免覆盖无人值守维护的健康状态。
+pub fn manual_stage(run: &Run, name: &str, action: impl FnOnce() -> Result<()>) -> Result<()> {
+    let path = run.file(&format!("stage-{name}.json"));
+    let mut record = StageRecord {
+        name: name.to_owned(),
+        status: "running".into(),
+        duration_ms: 0,
+        error: None,
+    };
+    write_json(&path, &record)?;
+    let start = Instant::now();
+    let result = action();
+    record.status = if result.is_ok() { "success" } else { "failed" }.into();
+    record.duration_ms = start.elapsed().as_millis() as u64;
+    let saved = write_json(&path, &record);
+    result?;
+    saved.map(drop)
+}
+pub fn manual_records(run: &Run) -> Vec<StageRecord> {
+    [
+        "fetch",
+        "pool",
+        "geo",
+        "scan",
+        "verify",
+        "build-phone",
+        "build-pc",
+    ]
+    .iter()
+    .filter_map(|name| {
+        let bytes = std::fs::read(run.file(&format!("stage-{name}.json"))).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    })
+    .collect()
 }
 
 #[cfg(test)]

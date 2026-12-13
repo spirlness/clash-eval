@@ -9,8 +9,7 @@ cargo run --locked -p cnodes-cli --manifest-path rust\Cargo.toml -- --help
 ```
 
 `cnodes.cmd` 从仓库根执行；cargo 命令带 `--manifest-path rust\Cargo.toml`（根目录没有
-Cargo.toml）。数据契约、选点策略与运行目录见根目录 README 与 `docs/ARCHITECTURE.md`；
-本文只记录实现层面的约定。
+Cargo.toml）。数据契约、选点策略与运行目录见 [架构说明](../docs/ARCHITECTURE.md)。
 
 ## 布局
 
@@ -52,10 +51,10 @@ rust/
 
 ## 设计决策
 
-1. **同步 + rayon，而不是 tokio。** 与旧实现的线程池模型一一对应，避免 async 着色
-   到全部模块；HTTP 用 `reqwest::blocking`，并发用 rayon。
-2. **`serde_yaml_ng` 而不是 `serde_yml`。** 同为 serde_yaml 的维护分支，API 与 0.10 一致。
-3. **`tiny_http` 而不是 axum。** 只需静态文件服务，线程模型也更简单。
+1. HTTP 请求使用 `reqwest::blocking`。下载、TCP、握手、复测和同节点的 HTTPS 检查使用
+   有界 rayon 线程池。出口探测内核各自串行处理节点，空闲时从同一个队列取任务。
+2. `serde_yaml_ng` 解析与生成 YAML，写出时兼容 mihomo 使用的 YAML 1.1 字符串规则。
+3. `tiny_http` 提供静态订阅服务，按每次请求读取活动发布版本。
 
 ## 语义约定
 
@@ -67,6 +66,8 @@ rust/
 - JSON 缩进 2 空格；YAML 不要求逐字节一致，只要求语义一致且通过 `mihomo -t`。
 
 ## 测试
+
+推荐从仓库根运行 `.\rust\check.ps1 -Suite Fast` 或 `.\rust\check.ps1 -Suite Full`。见[测试开发指南](../docs/TESTING.md)。
 
 测试样本在 `rust/fixtures/`。完整测试需要 Windows 上默认安装位置的 mihomo
 （`C:\Program Files\Clash Verge\verge-mihomo.exe`）。内核集成测试会从
@@ -115,5 +116,13 @@ cargo test --locked --workspace --manifest-path rust\Cargo.toml
 握手通过数为 10 → 7。每 200ms 采样一次，CLI 和临时内核的工作集之和峰值为
 54.2 → 87.8 MiB。`scan.exit_workers: 1` 可减少并发内核占用。
 
-`scan` 日志记录 TCP 工作线程累计解析和建连时间、握手复测时间、出口内核数及
-TUN 操作窗口。`verify` 日志记录临时内核校验和启动时间、HTTPS 检查及 TUN 操作窗口。
+本机对比归档在 `data/compare/perf-20261211/`。`paired.jsonl` 保存三轮固定负载结果，
+`real-cold.jsonl`、`real-quality.jsonl` 和 `warm.jsonl` 保存真实网络对照，`smoke.jsonl`
+记录诊断请求、内核回退和 Ctrl-C 恢复。已有归档时可从仓库根运行以下命令复跑本地负载。
+脚本使用归档中的编译产物和模拟控制器，本机维护任务空闲时执行即可。
+
+```powershell
+node data\compare\perf-20261211\replay.cjs
+```
+
+运行日志的计时字段和查看方法见 [查看维护耗时](../docs/RUNBOOK.md#查看维护耗时)。

@@ -76,6 +76,22 @@ where
     let mut index_name = outdir.file_name().context("源目录缺少名称")?.to_os_string();
     index_name.push(".index.json");
     let filenames = source_filenames(sources);
+    let deferred = if cfg.get_bool("fetch.backoff", false) {
+        history(cfg)
+            .into_iter()
+            .filter_map(|(file, h)| {
+                let age = h.latest?.elapsed().ok()?;
+                (h.streak >= 3 && age.as_secs() < 3600 * (1 << h.streak.saturating_sub(3).min(4)))
+                    .then_some(file)
+            })
+            .collect::<HashSet<_>>()
+    } else {
+        HashSet::new()
+    };
+    let skip = filenames.iter().filter(|f| deferred.contains(*f)).count();
+    if skip > 0 && skip < sources.len() {
+        log(format!("历史失败退避 {skip} 个源"))
+    }
     let workers = match workers {
         Some(workers) if workers > 0 => workers,
         _ => cfg.get_i64("fetch.workers", 6).max(1) as usize,
@@ -90,8 +106,11 @@ where
             .par_iter()
             .zip(filenames.par_iter())
             .enumerate()
+            .filter(|(_, (_, file))| skip == sources.len() || !deferred.contains(*file))
             .map(|(index, ((name, url), file))| {
+                let start = std::time::Instant::now();
                 let mut row = SourceResult {
+                    elapsed_ms: 0,
                     input_index: index + 1,
                     name,
                     file,
@@ -107,6 +126,7 @@ where
                     Ok(bytes) => row.written_bytes = Some(bytes),
                     Err(error) => row.error = Some(format!("{error:#}")),
                 }
+                row.elapsed_ms = start.elapsed().as_millis() as u64;
                 row
             })
             .collect()
@@ -149,6 +169,7 @@ where
 
 #[derive(Serialize)]
 struct SourceResult<'a> {
+    elapsed_ms: u64,
     input_index: usize,
     name: &'a str,
     file: &'a str,
@@ -474,5 +495,118 @@ mod tests {
         assert_eq!(std::fs::read(out.join("exact")).unwrap(), b"abcdefgh");
         assert_eq!(std::fs::read(out.join("over")).unwrap(), b"previous");
         assert_eq!(std::fs::read_dir(out).unwrap().count(), 2);
+    }
+}
+
+#[derive(Default)]
+struct Health {
+    attempts: usize,
+    failures: usize,
+    streak: usize,
+    latest: Option<std::time::SystemTime>,
+    ms: u64,
+    timed: usize,
+    passed: usize,
+    verified: usize,
+}
+fn history(cfg: &Config) -> HashMap<String, Health> {
+    use serde_json::Value;
+    let mut stats = HashMap::<String, Health>::new();
+    for run in crate::state::list_runs(cfg).into_iter().take(20) {
+        let path = run.file("sources.index.json");
+        let Ok(Value::Array(rows)) = crate::util::read_json(&path, Value::Null) else {
+            continue;
+        };
+        let at = path.metadata().and_then(|m| m.modified()).ok();
+        for row in rows {
+            let Some(file) = row["file"].as_str() else {
+                continue;
+            };
+            let entry = stats.entry(file.to_string()).or_default();
+            if entry.attempts == 0 {
+                entry.latest = at
+            }
+            if !row["error"].is_null() {
+                entry.failures += 1;
+                if entry.attempts == entry.streak {
+                    entry.streak += 1
+                }
+            }
+            if let Some(ms) = row["elapsed_ms"].as_u64() {
+                entry.ms = entry.ms.saturating_add(ms);
+                entry.timed += 1
+            }
+            entry.attempts += 1;
+        }
+        if let Ok(Value::Array(nodes)) =
+            crate::util::read_json(&run.file("verified.json"), Value::Null)
+        {
+            for n in nodes {
+                if let Some(h) = n["_src"].as_str().and_then(|key| stats.get_mut(key)) {
+                    h.verified += 1;
+                    h.passed += usize::from(n["_https_ok"] == true)
+                }
+            }
+        }
+    }
+    stats
+}
+pub fn report(cfg: &Config, detailed: bool) {
+    let mut rows: Vec<_> = history(cfg).into_iter().collect();
+    rows.sort_by(|a, b| b.1.streak.cmp(&a.1.streak).then(a.0.cmp(&b.0)));
+    log(format!(
+        "近 20 次运行 {} 个源，连续失败至少 3 次 {}",
+        rows.len(),
+        rows.iter().filter(|(_, s)| s.streak >= 3).count()
+    ));
+    for (name, h) in rows {
+        if detailed || h.streak > 0 {
+            log(format!(
+                "{} 成功 {}/{} 连败 {} 平均耗时 {} HTTPS {}/{}",
+                name,
+                h.attempts - h.failures,
+                h.attempts,
+                h.streak,
+                h.ms.checked_div(h.timed as u64)
+                    .map(|v| format!("{v}ms"))
+                    .unwrap_or_else(|| "未记录".to_string()),
+                h.passed,
+                h.verified
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod scheduling_tests {
+    use super::*;
+    #[test]
+    fn backoff_preserves_source_indexes_and_recovers() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config {
+            root: temp.path().to_owned(),
+            source: None,
+            data: crate::config::defaults(),
+        };
+        cfg.data["fetch"]["backoff"] = true.into();
+        let items = vec![
+            ("bad".to_owned(), "a".to_owned()),
+            ("good".to_owned(), "b".to_owned()),
+        ];
+        for i in 0..4 {
+            let run = crate::state::new_run(&cfg, None)?;
+            let stats = fetch_all_with(&cfg, &items, &run.file("sources"), None, |url, dir, _| {
+                if url == "a" {
+                    bail!("offline")
+                }
+                Ok((tempfile::NamedTempFile::new_in(dir)?, 0))
+            })?;
+            assert_eq!(stats.ok, 1);
+            assert_eq!(stats.fail, usize::from(i < 3));
+            let rows: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(run.file("sources.index.json"))?)?;
+            assert_eq!(rows.as_array().unwrap().last().unwrap()["input_index"], 2);
+        }
+        Ok(())
     }
 }

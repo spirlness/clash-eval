@@ -1,0 +1,108 @@
+# 测试与开发
+
+在 Windows PowerShell 7 中从仓库根运行。依赖 Rust 1.88 或更新版本、rustfmt、Clippy。
+CI、Full 和 Bench 还使用 Node.js 22 或更新版本及 Windows .NET Framework 4 的 csc.exe。
+所有 Cargo 命令读取仓库中的锁文件。测试脚本临时隔离本机 CNODES_CONFIG、CNODES_ROOT 和编译目录设置，退出时恢复。
+避免与维护、扫描、验证或并行测试同时运行，它们共用系统维护锁。
+
+## 开发循环
+
+1. 从 bug 或行为变化提炼一个可重放的输入，在对应模块加入单元测试。跨模块的业务契约写在 crates/cnodes-core/tests，命令退出码和文件副作用写在 crates/cnodes-cli/tests。
+2. 用最小测试复现问题，再改实现。样本使用合成凭据和保留域名，控制器使用随机回环端口。仓库中不保存真实订阅、控制器密钥和运行目录。
+3. 运行 Fast，检查工作区差异和错误路径。改动网络并发、生命周期、发布或恢复时运行 Full。性能改动另跑 Bench。
+4. 记录版本、样本大小、配置、各轮原值、输出差异及无法覆盖的情况。更新配置模板和运维手册。提交前检查 git diff --check，禁止提交本机产物。
+
+```powershell
+cargo test --locked --manifest-path rust\Cargo.toml -p cnodes-core checkpoint_invalidates
+.\rust\check.ps1 -Suite Fast
+.\rust\check.ps1 -Suite Full
+```
+
+| 套件 | 范围 |
+| --- | --- |
+| Fast | 格式、Clippy 全目标零警告、可移植单元与集成测试 |
+| CI | Fast、独立 release 构建、模拟故障回放。Windows GitHub Actions 在 push、PR 或手动触发时运行 |
+| Full | 包含 CI 全部检查，另执行依赖本机 mihomo 的两个内核测试和一个电脑端预览测试 |
+| Bench | Fast、独立 release 构建和指定基线的三轮交替对照 |
+
+Full 使用默认安装位置的 mihomo 和 coretest/Country.mmdb，后者可以用 CNODES_TEST_COUNTRY_MMDB 指定。
+真实联网用例 ip_api_live_lookup 保持忽略。脚本每步检查退出码。只有全部通过时才可把构建标为已验证。
+
+## 运行隔离版本
+
+```powershell
+.\rust\target\candidate\release\cnodes.exe doctor
+.\rust\target\candidate\release\cnodes.exe status --json --check
+```
+
+仓库根的 `.\cnodes-dev.cmd` 是上述候选程序的快捷入口，使用本机配置。它指向最近一次构建，请先确认测试成功。
+测试构建使用独立目录，避免 Windows 正在运行的 serve 锁住默认 release 文件。
+可以在当前进程临时设置 CNODES_EXE 指向候选程序后使用 cnodes.cmd。若切换程序版本，请为新维护创建新目录。
+替换程序前先备份已有可执行文件。已启动的服务继续使用原程序直到重启。
+
+## 回放与性能判断
+
+```powershell
+.\rust\check.ps1 -Suite Bench -Baseline .\rust\target\release\cnodes.exe -Samples 8
+```
+
+基线应为已有双内核出口及同节点并行站点检查的版本。可用 8、48、160 三档样本。
+每轮请求延迟固定 550 ms，序列为 AB、BA、AB。输出位于 rust/target/benchmark.jsonl，
+A 是指定基线，B 是候选。peakMiB 每 200 ms 采样 CLI 及已启动模拟内核的合计工作集，可能漏掉短暂尖峰。采样器进程本身不计入。回放日志位于 rust/target/fixture-*。失败时先查看断言标明的运行目录。
+模拟代理故意返回 502，检验请求数量、节点身份与顺序、切换时无在途请求、失败不能通过 HTTPS 门槛、
+辅助内核降级、TUN 恢复以及子进程清理。续跑测试还会修改源清单并确认旧检查点被拒绝。
+
+该负载不会评估公网成功率、真实 TCP 长尾或电脑端热加载。禁止把该结果当作完整维护加速比。
+真实网络对比应固定候选、预算和缓存状态，交替顺序，统计 TUN 窗口、HTTPS 合格集、地区、最终入选、
+CLI 与子进程合计工作集。若出现跨节点串用、恢复失败、未验证节点被发布或结果质量明显退化，停止推广。
+
+## 排障和回退
+
+辅助内核受限时设置 verify.workers 和 scan.exit_workers 为 1。复核异常时将 pc.recheck_workers 设为 1。
+fetch.backoff 默认关闭。失败后先看 history、doctor 及运行目录内的 summary.json，恢复约束见 RUNBOOK.md。
+测试期间不要使用线上 maintain --apply 代替模拟环境。
+
+## 本机回放记录 · 2026-12-13
+
+[12 个样本的原始记录](benchmarks/20261213.jsonl)只含模拟负载统计，均为 Windows release。
+每次使用 8 个候选，模拟代理等待 550 ms 后拒绝连接。每组 3 次，表中取中位数。
+包含控制探测、模拟内核启动和退出以及采样器退出等待。CLI 与模拟内核合计工作集采用峰值的中位数。
+
+| 命令 | 旧版耗时 | 重构版耗时 | 旧版工作集 | 重构版工作集 |
+| --- | ---: | ---: | ---: | ---: |
+| scan | 10.37 s | 10.34 s | 57.43 MiB | 57.42 MiB |
+| verify | 12.08 s | 9.72 s | 34.02 MiB | 57.42 MiB |
+
+verify 时长降低约 19.5%，内存增加约 23.4 MiB。两版各发出 24 次验证请求。
+scan 的差异很小。这批节点走 UDP 协议，不能据此评估 TCP、DNS 缓存或电脑端复核。
+基线程序 SHA-256 为 `31B8ED53F690DFB9AA9025048D0F7DB49CAD4542E2739DADDF44A2D376E42ED8`。
+重构版程序 SHA-256 为 `E8E51A370156D21B038024A6ADD33D4EE6FA2529D6320636E4ED47506D9C61F7`。
+此后调整了 history 和 sources 的文本显示。后续重建的二进制哈希会变化。
+
+## 实网验收
+
+`rust/test-support/live_gate.py` 是只读验收工具，使用 Python 3 标准库。常规 CI 只运行规则的反例测试，不执行真实维护。每次候选推广前，在本地对隔离测试证据运行检查。退出码非零时不推广。缺失证据、性能未达标和质量下降都阻止验收。
+
+```powershell
+python -B rust/test-support/test_live_gate.py
+python -B rust/test-support/live_gate.py data/compare/live-gate-20261213/burst/trial6
+if ($LASTEXITCODE -ne 0) { throw "实网验收未通过" }
+```
+
+### 实测口径
+
+- A 为优化之前的双内核版本，B 为待验收版本。记录 SHA-256。B 执行一条完整的 daily 维护并包含正式电脑复核。保持 77 个源、6,144 份扫描预算、两轮电脑复核及原必需站点规则。使用全新目录、独立的电脑实例、手机发布目录和文件副本。保留 TUN 的真实切换、读回及恢复检查，严禁将热加载或写入发往线上。不能用预览耗时加复核时间替代整轮实测。
+- 进程启动到退出的实测墙钟时间及 summary.json 时长都必须小于 420 秒。两者相差达到 5 秒拒收。包含下载失败和重试、手机发布、电脑热加载、剔除以及事务提交。四次额外质量复测不属于日常任务计时。
+- 从日常送验样本去掉 HTTPS 结果字段，使用固定随机种子 20261213 打乱，按地区各取一份后补到 30 份。抽样不看通过与否。按 A、B、B、A 复测，所有输入必须逐字节相同，按不含名称和元数据的连接配置识别节点。每次结果必须与 gstatic 204、google 204、cf 200 同时匹配的判断一致。
+- A 两轮都成功的连接必须在 B 至少成功一次。A 两轮都覆盖的已知地区必须至少出现一次，B 的两轮合计成功次数不得低于 A。基线没有稳定连接或地区则拒收。地区取自冻结的扫描结果，衡量的是相应配置是否通过 HTTPS，不能据此证明出口 IP 始终不变。
+- 同一试验目录保存 runs/live 下的阶段数据、backups 下的单个 committed 事务、phone 的活动指针、隔离的 profile.yaml 和 subscription.yaml 以及 q1A、q2B、q3B、q4A 四组 scan.json 和 verified.json。父目录中 baseline.json 记录程序哈希，metrics.jsonl 连续记录整轮及四次复测的 slot、side、stage、rc、unchanged、seconds、peakMiB 和验证 passed、fallback。原始证据含凭据，只保存在忽略目录内。
+
+### 出口缺失回归
+
+2026-12-13 的第三轮出现了 21 份握手成功、出口未确认的配置。它们形成独立的本地回归样本。
+从该轮 missing1A/pool.json 获取固定输入，复用同一份文件，禁止交换节点或使用热缓存。
+按 A、B、B、A 在四个独立目录 missing1A、missing2B、missing3B、missing4A 复查，
+将这四条 scan 记录按顺序追加到上述 metrics.jsonl。必须使用相同的基线与候选程序。
+验收校验样本文件摘要，要求基线两次均能识别的所有连接在候选版至少一次也能识别出口。
+此门槛检查连接身份，不要求运营商分配的出口 IP 或地区恒定。缺少本机私有样本不能宣称此项通过。
+既有时间和 HTTPS 门槛继续生效。线上自动维护不运行此测试，验收在推广候选版本前单独执行。

@@ -1,0 +1,25 @@
+name: Rust checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rust-checks-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install stable Rust components
+        run: rustup component add rustfmt clippy
+      - name: Check offline acceptance rules
+        run: python -B rust/test-support/test_live_gate.py
+      - name: Run portable tests and isolated regression suite
+        shell: pwsh
+        run: ./rust/check.ps1 -Suite CI

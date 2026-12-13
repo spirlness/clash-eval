@@ -6,7 +6,7 @@ proxypool 类项目即使已经做过测活，也只当作**预筛选建议**，
 
 ## 已接入的 proxypool / 聚合类项目
 
-| 项目 | 入口 | 当前源名 | 说明 |
+| 项目 | 入口 | `config/sources.txt` 中的名称 | 说明 |
 | --- | --- | --- | --- |
 | `snakem982/proxypool` | `source/clash-meta-2.yaml` | `snakem982` | Clash 产物 |
 | `snakem982/proxypool` | `source/v2ray-2.txt` | `snakem982_uri` | URI/base64 产物，与 YAML 互补 |
@@ -14,13 +14,16 @@ proxypool 类项目即使已经做过测活，也只当作**预筛选建议**，
 | `yy1588133/proxy-pool` | `v2ray.txt` | `yy1588_uri` | URI/base64 产物，与 YAML 互补 |
 | `chengaopan/AutoMergePublicNodes` | `list.yml` | `chengaopan` | 自动合并公开节点 |
 | `Mahdibland/V2RayAggregator` | `sub/sub_merge_yaml.yml` | `mahdi` | 聚合 YAML |
+| `Mahdibland/V2RayAggregator` | `sub/sub_merge.txt` | `mahdi` | 同名 URI 源，下载时分配独立文件名 |
 | `peasoft/NoMoreWalls` | `list.yml` | `peasoft` | 聚合 YAML |
 | `anaer/Sub` | `clash.yaml` | `anaer` | 聚合 YAML |
 | `ermaozi/get_subscribe` | `subscribe/clash.yml` | `ermaozi` | 聚合 YAML |
 | `ripaojiedian/freenode` | `clash` | `ripaojiedian` | 聚合 YAML |
-| `Barabama/FreeNodes` | `nodes/*.yaml` | `barabama1/2` | 聚合 YAML |
-| `learnLi/free-nodes` | release 资产 | `learnli` / `learnli_us` | 聚合 YAML |
+| `Barabama/FreeNodes` | `nodes/freeclashnode.yaml`、`nodes/clashnode.yaml` | `barabama1`、`barabama2` | 聚合 YAML |
+| `learnLi/free-nodes` | release 资产 `list.meta.yml`、`list.meta.us.yml` | `learnli`、`learnli_us` | 聚合 YAML |
 | `Leechuihui/FreeHarbor` | `sub/all.txt` | `freeharbor` | URI 列表 |
+| `735754647/Free-Nodes` | GitHub Pages 上的 `clash.yaml` | `free_nodes_735` | Mihomo 测速后的候选 YAML。[上游说明](https://github.com/735754647/Free-Nodes) |
+| `TelegaVPN/free-vpn-keys` | `sub/clash/all.yaml` | `telegavpn_all` | 多地区候选 YAML。[上游说明](https://github.com/TelegaVPN/free-vpn-keys) |
 
 同一项目同时提供 YAML 与 URI 时，可以拉取两种格式，因为各自保留的字段可能不同。
 `pool` 按完整连接身份合并等价配置。同一地址使用不同凭据或协议参数时，各配置可独立送测。

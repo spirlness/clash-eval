@@ -22,6 +22,22 @@ if (-not (Test-Path config\settings.yaml)) {
 `coretest/Country.mmdb`，然后用 `.\cnodes.cmd status` 核对本机配置。分步维护、
 电脑下发和计划任务见 [运维手册](docs/RUNBOOK.md)。构建检查见 [Rust 实现说明](rust/README.md#测试)。
 
+## 日常入口
+
+开发期间可以用 `.\cnodes-dev.cmd` 运行独立构建。它与 `.\cnodes.cmd` 共享本机配置和数据，
+不会自动替换计划任务使用的程序。两者执行维护时都可能改变线上状态。
+
+
+```powershell
+.\cnodes.cmd doctor
+.\cnodes.cmd status --json --check
+.\cnodes.cmd history --last 5
+.\cnodes.cmd sources status
+```
+
+首次开发先执行 `.\rust\check.ps1 -Suite Fast`。完整验证、模拟故障、基准和独立构建见
+[测试开发指南](docs/TESTING.md)。维护模式和恢复限制见[运维手册](docs/RUNBOOK.md#维护模式和续跑)。
+
 ## 命令
 
 | 命令 | 作用 | 关键参数 |
@@ -29,25 +45,29 @@ if (-not (Test-Path config\settings.yaml)) {
 | `fetch` | 下载候选源并生成 `sources.index.json` | `--sources` `--workers` |
 | `pool` | 解析源并合并候选池 | `--dir` `--base` |
 | `geo` | 标注服务器国别（按国家扫描前使用） | `--country` |
-| `scan` | 按预算选样，依次 TCP → 握手 → 复测 → 出口 | `--country` `--all` `--no-sub` `--limit` |
-| `verify` | 请求 `verify.require` 指定的 HTTPS 站点 | `--limit` `--diagnostics` |
+| `scan` | 按预算选样，依次 TCP → 握手 → 复测 → 并发出口探测 | `--country` `--all` `--no-sub` `--limit` |
+| `verify` | 并发请求同一节点的必需 HTTPS 站点 | `--limit` `--diagnostics` |
 | `build-pc` | 构建电脑订阅（默认 dry-run） | `--apply` `--no-prune` |
 | `build-phone` | 生成手机端产物 | `--out` |
 | `serve` | 启动订阅 HTTP 服务 | `--port` `--bind` `--dir` |
 | `status` | 只读汇总：运行目录、订阅、控制器、服务、健康 | `--check`（异常时非零退出） |
-| `maintain` | 依次执行 fetch→pool→scan→verify→phone→pc | `--sources` `--apply` |
+| `doctor` / `history` | 环境检查、历史阶段耗时 | `--last 5` |
+| `sources` | 统计近期源健康，check 会实际下载 | `status` / `report` / `check` |
+| `resume` | 在原目录中续跑未完成的维护 | `--run` / `--apply` |
+| `maintain` | 恢复中断事务后执行 fetch → pool → scan → verify → phone → pc | `--sources` `--mode` `--throughput` `--apply` `--preview` |
 | `ops install` | 安装每日维护与登录启动服务任务 | `--apply` `--daily-at 03:17` |
 | `ops status` / `ops uninstall` | 查看 / 卸载本工具的计划任务 | — |
 
-全局参数：`--config <路径>`（同 `CNODES_CONFIG`）；根目录由 `CNODES_ROOT` 或当前目录
-决定；`cnodes.cmd` 使用的二进制可用 `CNODES_EXE` 覆盖。完整参数以 `cnodes --help` 为准。
+配置依次取显式 `--config`、`CNODES_CONFIG` 和 `config/settings.yaml`。根目录由
+`CNODES_ROOT` 或当前目录决定。用 `CNODES_EXE` 可覆盖 `cnodes.cmd` 选择的二进制，
+用 `.\cnodes.cmd help <命令>` 查看完整参数。
 
 `--run` 分两类：`fetch` / `maintain` 每次**新建**运行目录（`--run` 只用于命名，重名
 自动追加 `-2` / `-3`）；`pool` / `geo` / `scan` / `verify` / `build-pc` /
 `build-phone` **默认按目录创建时间取最近一次**，`--run` 可指定已有运行；`serve` / `status` / `ops` 不接受
 `--run`。
 
-正常完成或报错退出的 `maintain` 会写 `<run>/summary.json`。`status` 据此显示维护
+`maintain` 创建运行目录后，正常完成或报错退出都会写 `<run>/summary.json`。`status` 据此显示维护
 结果和电脑下发状态。`status --check` 在无人值守部分有告警时返回非零，可用于外部监控。
 
 `build-pc --apply` 与 `maintain --apply` 会下发新电脑订阅。`build-pc` 和 `maintain`
@@ -66,10 +86,10 @@ config/sources.txt
       │ pool
       ▼
 pool.json（全量）  new.json（相对 base 的新连接配置）
-      │ scan        TUN 关闭 → 控制探测 → TCP → 临时内核握手/复测 → 逐节点出口
+      │ scan        TUN 关闭 → 控制探测 → TCP → 临时内核握手/复测 → 并发查询出口
       ▼
 scan.json                     可用节点 + 延迟 + 真实出口
-      │ verify      TUN 关闭 → 逐节点真实 HTTPS
+      │ verify      TUN 关闭 → 最多六个独立内核验证 HTTPS，各内核逐节点切换
       ▼
 verified.json                 只有 _https_ok=true 才允许下发
       ├─ build-pc    ──► 线上订阅 / profile / runtime（仅 --apply）
@@ -84,6 +104,8 @@ verified.json                 只有 _https_ok=true 才允许下发
 
 默认扫描会保留当前订阅里的有效候选，之后优先安排近期通过的连接配置，再按端点
 轮流选择候选。同端点的连接配置各自验证，延后的候选可用 `scan --all` 补测。
+出口探测默认最多使用六个隔离的临时内核。设 `scan.exit_workers: 1` 可减少内存占用。
+阶段耗时、样本数量和日志位置见 [运维手册](docs/RUNBOOK.md#查看维护耗时)。
 
 所有源（包括 proxypool / 聚合项目）都只是**候选源**：它们自己的“可用”结论不参与
 下发，必须重新 `pool → scan → verify`。各项目的入口、边界与新增源的方法见
@@ -93,17 +115,25 @@ verified.json                 只有 _https_ok=true 才允许下发
 
 ```
 clash-eval/
-├── rust/               # Rust workspace（唯一实现）
-├── cnodes.cmd          # 入口：优先 release，回退 debug
+├── cnodes.cmd                   # 命令入口，优先使用 release
+├── rust/                        # Rust workspace
+│   ├── crates/cnodes-cli/       # 命令行与跨进程锁
+│   ├── crates/cnodes-core/      # 下载、候选池、扫描、验证和发布
+│   ├── fixtures/                # 测试样本
+│   └── target/release/cnodes.exe # 本机运行程序
 ├── config/
-│   ├── settings.yaml   # 本机配置（含密钥，不入库）
+│   ├── settings.yaml            # 本机配置（含密钥，不入库）
 │   ├── settings.example.yaml
-│   └── sources.txt     # 源清单：名称<TAB>URL
-├── data/               # runs/ 运行记录、pools/ 历史基线、ops/ 计划任务
-├── output/shadowrocket/ # 手机端发布根目录
-├── coretest/           # 临时内核工作目录（Country.mmdb）
-├── docs/               # 架构、运维文档
-└── legacy/             # 旧脚本与数据归档（只读）
+│   └── sources.txt              # 订阅源清单
+├── data/
+│   ├── runs/                    # 每轮维护的输入、结果、摘要和日志
+│   ├── pools/                   # 历史候选基线
+│   ├── ops/                     # 计划任务脚本与日志
+│   └── compare/                 # 基准对比和验证归档
+├── output/shadowrocket/         # 手机订阅发布根目录
+├── coretest/                    # 临时内核工作目录（Country.mmdb）
+├── docs/                        # 架构、运维文档
+└── legacy/                      # 旧脚本与数据归档（只读）
 ```
 
 `data/`、`output/`、`coretest/`、`legacy/`、`docs/reports/` 与 `config/settings.yaml`
@@ -116,6 +146,7 @@ clash-eval/
 - [文件保留与清理](docs/RUNBOOK.md#文件保留与清理)：可重建文件、运行证据和恢复数据
 - [docs/SOURCES.md](docs/SOURCES.md)：候选源与 proxypool 类项目、新增源的方法
 - [rust/README.md](rust/README.md)：实现说明与设计决策
+- [性能验证](rust/README.md#性能验证)：固定负载回放、真实网络对照与内存开销
 
 ## 注意
 

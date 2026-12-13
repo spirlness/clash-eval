@@ -40,14 +40,17 @@ pub fn api(
     body: Option<&Value>,
     timeout: Option<Duration>,
 ) -> Result<String> {
-    let client = direct_builder()
-        .timeout(timeout.unwrap_or(DEFAULT_API_TIMEOUT))
-        .build()?;
+    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    if CLIENT.get().is_none() {
+        let _ = CLIENT.set(direct_builder().build()?);
+    }
+    let client = CLIENT.get().expect("已初始化");
     let mut request = client
         .request(
             Method::from_bytes(method.as_bytes())?,
             format!("{}{path}", controller_endpoint(cfg)),
         )
+        .timeout(timeout.unwrap_or(DEFAULT_API_TIMEOUT))
         .header(
             "Authorization",
             format!("Bearer {}", cfg.get_str("clash.secret", "")),
@@ -136,7 +139,7 @@ pub fn control_probe(target: &str, timeout: Duration) -> f64 {
 /// TCP 探测：解析 IPv4，连接两次取最小延迟；全部失败返回 `None`。
 /// 返回 `(ip, best_ms)`。
 pub fn tcp_probe(node: &Node, timeout: Duration) -> Option<(String, i64)> {
-    tcp_probe_timed(node, timeout).connected
+    tcp_probe_timed(node, timeout, &DnsCache::default()).connected
 }
 
 pub(crate) struct TcpProbe {
@@ -145,9 +148,10 @@ pub(crate) struct TcpProbe {
     pub connect_time: Duration,
 }
 
-pub(crate) fn tcp_probe_timed(node: &Node, timeout: Duration) -> TcpProbe {
+pub(crate) type DnsCache = std::sync::Mutex<std::collections::HashMap<String, std::net::Ipv4Addr>>;
+pub(crate) fn tcp_probe_timed(node: &Node, timeout: Duration, dns: &DnsCache) -> TcpProbe {
     let started = Instant::now();
-    let target = resolve_tcp_target(node);
+    let target = resolve_tcp_target(node, dns);
     let resolve_time = started.elapsed();
     let started = Instant::now();
     let connected = target.and_then(|target| connect_twice(target, timeout));
@@ -158,7 +162,7 @@ pub(crate) fn tcp_probe_timed(node: &Node, timeout: Duration) -> TcpProbe {
     }
 }
 
-fn resolve_tcp_target(node: &Node) -> Option<SocketAddrV4> {
+fn resolve_tcp_target(node: &Node, dns: &DnsCache) -> Option<SocketAddrV4> {
     let host = node
         .get("server")
         .map(util::value_string)
@@ -167,6 +171,12 @@ fn resolve_tcp_target(node: &Node) -> Option<SocketAddrV4> {
     if host.is_empty() {
         return None;
     }
+    if let Ok(ip) = host.parse() {
+        return Some(SocketAddrV4::new(ip, port));
+    }
+    if let Some(ip) = dns.lock().ok()?.get(&host) {
+        return Some(SocketAddrV4::new(*ip, port));
+    }
     let ip = (host.as_str(), port)
         .to_socket_addrs()
         .ok()?
@@ -174,6 +184,7 @@ fn resolve_tcp_target(node: &Node) -> Option<SocketAddrV4> {
             SocketAddr::V4(v4) => Some(*v4.ip()),
             SocketAddr::V6(_) => None,
         })?;
+    dns.lock().ok()?.insert(host, ip);
     Some(SocketAddrV4::new(ip, port))
 }
 

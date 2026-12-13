@@ -24,7 +24,7 @@ $run = '<已有运行目录名称>'
 .\cnodes.cmd build-pc --run $run           # 生成电脑端预览
 ```
 
-静态检查（均带 `--manifest-path rust\Cargo.toml`）：
+构建与测试检查（均带 `--manifest-path rust\Cargo.toml`）：
 
 ```powershell
 cargo fmt --all --manifest-path rust\Cargo.toml -- --check
@@ -52,8 +52,10 @@ sources → parsing/sanitize → pool → scan → verify → build_pc / build_p
    `network.control_target`（默认 `1.2.3.4:443`）控制探测，耗时低于
    `network.control_min_ms`（默认 1500ms）则中止；恢复必须写回**读到的原状态**
    并向控制器读回核对。恢复失败要返回错误并保留 `tun-recovery.json` 供下次尝试。
-2. **临时内核与线上隔离。** 候选节点绝不进入线上 9097；临时内核默认 9099/7893
-   （`temp_core.*`），`coretest/` 为工作目录（依赖其中 `Country.mmdb`）。
+2. **临时内核与线上隔离。** 主临时内核默认使用 9099/7893（`temp_core.*`）和
+   `paths.coretest`。辅助实例使用独立临时数据目录和独立回环端口。
+   每个内核串行切换自己的 GLOBAL。HTTPS 验证要等待当前节点的站点请求全部完成，
+   才切换 GLOBAL；两个阶段的代理客户端均禁用连接复用。
 3. **`-t` 报错按 `proxy N:` 删除。** mihomo 索引 0-based；删后重建含 GLOBAL 的配置，
    循环到 `test is successful`；上限：扫描 300 次、下发校验 60 次。
 4. **下发只走 CLI。** `build-pc` 默认 dry-run。显式加 `--apply` 才会下发新配置，写前
@@ -72,8 +74,10 @@ sources → parsing/sanitize → pool → scan → verify → build_pc / build_p
 - `rust/crates/cnodes-core/src/`：全部业务逻辑；模块清单与职责见 `docs/ARCHITECTURE.md`。
   唯一必须记住的编辑陷阱：新增协议要同步的清单见 ARCHITECTURE「扩展点」，漏一处
   会被静默过滤。
-- `rust/crates/cnodes-cli/src/main.rs`：clap 子命令定义。
-- `config/settings.yaml`：所有阈值、地区、路径与凭据（键表见 RUNBOOK）。
+- `rust/crates/cnodes-cli/src/main.rs`：clap 子命令。维护和续跑编排在 `cnodes-core/src/pipeline.rs`。
+- `rust/crates/cnodes-cli/src/maintenance_lock.rs`：跨进程维护锁。
+- `config/settings.example.yaml` 和 `cnodes-core/src/config.rs`：配置模板与内置默认值。
+  `config/settings.yaml` 存放本机覆盖项，键表见 [运维手册](docs/RUNBOOK.md#配置键)。
 
 ## 本机事实
 
