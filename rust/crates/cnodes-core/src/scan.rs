@@ -453,6 +453,10 @@ fn scan_with_tun(
     log(format!("握手样本 {}", nodes.len()));
     if nodes.is_empty() {
         log("没有可达候选，本次扫描为空");
+        let empty = json!({"candidates":tcp_c.len()+udp_c.len(),"raw_candidates":raw_candidates,
+            "tcp_ms":tcp_ms,"tcp_attempts":todo.len(),"tcp_passed":fresh.len(),"passed":0,
+            "tcp_workers":tcp_workers.min(todo.len()),"latency_ms":latency,"unknown_exits":0});
+        write_json(&run_dir.file("scan-metrics.json"), &empty)?;
         write_json(&run_dir.file("scan.json"), &Value::Array(Vec::new()))?;
         return Ok(Vec::new());
     }
@@ -497,6 +501,14 @@ fn scan_with_tun(
         retried,
         rescued,
     } = handshake::measure(cfg, &core_nodes, core_guard, recent)?;
+    let handshake_passed = res.len();
+    let handshake_latency = crate::metrics::distribution(
+        res.iter()
+            .map(|sample| sample.best)
+            .filter(|ms| *ms > 0)
+            .map(|ms| ms as u64)
+            .collect(),
+    );
     let mut ok: Vec<Node> = Vec::new();
     for sample in res {
         if sample.best <= 0 {
@@ -559,9 +571,11 @@ fn scan_with_tun(
     let metrics = json!({
         "retried_handshakes":retried,"recovered_handshakes":rescued,
         "exit_retries":exit_retries,"unknown_exits":ok.iter().filter(|n|unknown_exit(n)).count(),
+        "handshake_latency_ms":handshake_latency,"handshake_attempts":core_nodes.len(),
+        "handshake_passed":handshake_passed,"rejected_by_core":meta.len().saturating_sub(core_nodes.len()),
         "raw_candidates":raw_candidates,"tcp_workers":tcp_workers.min(todo.len()),"latency_ms":latency,
         "cache_hits":tcp_c.iter().map(cache_key).filter(|k|cache.contains_key(k)).collect::<HashSet<_>>().len(),
-        "handshake_workers":cfg.get_i64("scan.handshake_workers",80),"refine_workers":cfg.get_i64("scan.refine_workers",24),
+        "handshake_workers":cfg.concurrency()?.scan.handshake_workers.min(core_nodes.len()),"refine_workers":cfg.concurrency()?.scan.refine_workers.min(handshake_passed),
         "exit_workers":core_guard.started(),"switch_failures":core_guard.failures(),
         "tcp_ms":tcp_ms,"tcp_attempts":todo.len(),"tcp_passed":fresh.len(),
         "resolve_thread_ms":resolve_time.as_millis(),"connect_thread_ms":connect_time.as_millis(),

@@ -88,7 +88,7 @@ async function exercise(label, exe, stage, extra = {}) {
     temp_core:{port,mixed_port},
     network:{control_target:'127.0.0.1:1',control_min_ms:0},
   }));
-  const env = {...process.env,CNODES_FIXTURE_DIR:runDir,CNODES_MEASURE:extra.interrupt?'0':'1',...extra.env};
+  const env = {...process.env,CNODES_ROOT:runDir,CNODES_FIXTURE_DIR:runDir,CNODES_MEASURE:extra.interrupt?'0':'1',...extra.env};
   const args = ['--config',cfgFile,stage,'--run',runDir];
   if (stage === 'scan') args.push('--all','--no-sub');
   if (extra.diagnostics) args.push('--diagnostics');
@@ -166,15 +166,21 @@ async function recovery() {
   fs.writeFileSync(cfg,JSON.stringify({
     paths:{coretest:path.join(base,'core'),data:base,output},
     clash:{exe:fixture,controller:address,subscription},
-    temp_core:{port,mixed_port},network:{fetch_proxy_first:false,control_target:'127.0.0.1:1',control_min_ms:0}
+    temp_core:{port,mixed_port},network:{proxy:"",fetch_proxy_first:false,control_target:'127.0.0.1:1',control_min_ms:0}
   }));
-  const env={...process.env,CNODES_FIXTURE_DIR:base,CNODES_MEASURE:'0',CNODES_FIXTURE_DELAY:'150'};
+  const env={...process.env,CNODES_ROOT:base,CNODES_FIXTURE_DIR:base,CNODES_MEASURE:'0',CNODES_FIXTURE_DELAY:'150'};
   const folder=path.join(base,'runs','case');
   const summary=()=>JSON.parse(fs.readFileSync(path.join(folder,'summary.json')));
   writes=[];
   const invoke=(args,label)=>run(newExe,['--config',cfg,...args,'--run','case'],env,path.join(base,label+'.log'));
   assert.equal(await invoke(['maintain','--preview','--sources',source],'first'),1,base);
   assert.equal(summary().failed_stage,'phone',base);
+  const metrics=JSON.parse(fs.readFileSync(path.join(folder,'metrics.json')));
+  assert.equal(metrics.status,'failed');
+  assert.equal(metrics.verify.passed,0);
+  assert(metrics.tun_ms.scan>0 && metrics.tun_ms.verify>0);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(folder,'checkpoint.json'))).version,2);
+  assert(!JSON.stringify(metrics).includes('fixture.example'));
   assert.deepEqual(writes,[false,true,false,true]);
   assert.equal(await invoke(['resume'],'retry'),1,base);
   assert.deepEqual(writes,[false,true,false,true,false,true]);

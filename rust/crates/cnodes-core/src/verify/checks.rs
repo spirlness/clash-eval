@@ -85,3 +85,54 @@ pub(super) fn error_name(err: &reqwest::Error) -> String {
         "URLError".to_string()
     }
 }
+
+/// The second attempt replaces the entire first attempt, including its successes.
+pub(super) fn attempt_group(
+    required: &Value,
+    retry: bool,
+    mut attempt: impl FnMut() -> Map<String, Value>,
+    ensure_active: impl FnOnce() -> Result<()>,
+) -> Result<(Map<String, Value>, bool)> {
+    let first = attempt();
+    if !retry || !retryable(&first, required) {
+        return Ok((first, false));
+    }
+    ensure_active()?;
+    Ok((attempt(), true))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mixed_outcomes_never_merge_and_stop_on_cancel() {
+        let required = json!({"a":204,"b":200});
+        for (second, pass) in [
+            (json!({"a":[204,3],"b":[200,2]}), true),
+            (json!({"a":[0,"TimeoutError"],"b":[200,2]}), false),
+        ] {
+            let first = json!({"a":[204,3],"b":[0,"TimeoutError"]});
+            let mut responses = [first, second].into_iter();
+            let (result, retried) = attempt_group(
+                &required,
+                true,
+                || responses.next().unwrap().as_object().unwrap().clone(),
+                || Ok(()),
+            )
+            .unwrap();
+            assert!(retried);
+            assert_eq!(https_ok(&result, &required), pass);
+        }
+        let failed = || {
+            json!({"a":[0,"URLError"],"b":[200,4]})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        assert!(attempt_group(&required, true, failed, || bail!("cancelled")).is_err());
+        assert!(
+            !attempt_group(&required, false, failed, || panic!())
+                .unwrap()
+                .1
+        );
+    }
+}

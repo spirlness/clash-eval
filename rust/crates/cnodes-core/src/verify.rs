@@ -265,12 +265,9 @@ fn verify_selected(
                     })
                 })
             };
-            let mut res = check();
-            if retry && retryable(&res, plan.require) {
-                tun.ensure_active()?;
+            let (res, retried) = attempt_group(plan.require, retry, check, || tun.ensure_active())?;
+            if retried {
                 retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // Repeat the whole check on the same GLOBAL. Never mix successful sites across attempts.
-                res = check();
                 if https_ok(&res, plan.require) {
                     recovered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }

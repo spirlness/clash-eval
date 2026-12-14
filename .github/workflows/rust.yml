@@ -18,8 +18,15 @@ jobs:
           persist-credentials: false
       - name: Install stable Rust components
         run: rustup component add rustfmt clippy
-      - name: Check offline acceptance rules
-        run: python -B rust/test-support/test_live_gate.py
       - name: Run portable tests and isolated regression suite
         shell: pwsh
         run: ./rust/check.ps1 -Suite CI
+      - name: Save aggregate test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-checks
+          path: |
+            rust/target/check-CI.json
+            rust/target/smoke.jsonl
+          if-no-files-found: ignore

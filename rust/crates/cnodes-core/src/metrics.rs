@@ -58,8 +58,15 @@ fn stage(run: &Run, name: &str) -> Result<Value> {
         return Ok(Value::Null);
     }
     ensure!(v.is_object(), "invalid stage metrics");
-    let mut result=numeric(&v,"candidates raw_candidates passed selected tcp_attempts tcp_passed cache_hits tcp_workers handshake_workers refine_workers exit_workers exit_retries unknown_exits retried_handshakes recovered_handshakes tcp_ms handshake_ms refine_ms core_ms exit_ms https_ms lanes retries recovered transport_failures http_failures core_rejected switch_failures");
-    result["latency_ms"] = numeric(&v["latency_ms"], "count p50 p90 p95 p99");
+    let mut result=numeric(&v,"candidates raw_candidates handshake_attempts handshake_passed rejected_by_core passed selected tcp_attempts tcp_passed cache_hits tcp_workers handshake_workers refine_workers exit_workers exit_retries unknown_exits retried_handshakes recovered_handshakes tcp_ms handshake_ms refine_ms core_ms exit_ms https_ms lanes retries recovered transport_failures http_failures core_rejected switch_failures");
+    for k in ["latency_ms", "handshake_latency_ms"] {
+        if v[k].is_object() {
+            result[k] = numeric(&v[k], "count p50 p90 p95 p99");
+        }
+    }
+    if let (Some(total), Some(good)) = (v["tcp_attempts"].as_u64(), v["tcp_passed"].as_u64()) {
+        result["tcp_failed"] = total.saturating_sub(good).into();
+    }
     Ok(result)
 }
 fn snapshot(run: &Run) -> Result<Value> {
@@ -71,6 +78,8 @@ fn snapshot(run: &Run) -> Result<Value> {
             "running" => "running",
             _ => "unknown",
         });
+        out["publish"] = json!({"preview":s.preview,"phone":s.phone_published,"pc":s.pc_applied,
+            "partial":s.status=="failed" && s.phone_published==Some(true) && s.apply && !s.pc_applied});
         out["duration_ms"] = s.duration_ms.into();
         out["counts"] = json!(s.counts);
         for step in s.stages {

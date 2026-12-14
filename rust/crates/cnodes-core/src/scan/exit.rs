@@ -113,43 +113,59 @@ pub(super) fn probe_exits(
     if !cfg.concurrency()?.scan.retry_exit {
         return Ok(0);
     }
-    let total = nodes.len();
-    let unresolved: Vec<_> = nodes.iter_mut().rev().filter(|n| unknown_exit(n)).collect();
-    let count = unresolved.len();
-    if count > 0 {
-        let burst = exit_burst(count, total);
-        if burst {
+    retry_unknown(
+        nodes,
+        clients.len(),
+        || {
             tun.ensure_active()?;
             std::thread::sleep(Duration::from_secs(2));
-        }
-        // A new GLOBAL selection and a fresh connection after the first queue is drained.
-        exit_pass(
-            cores,
-            tun,
-            &clients[..clients.len().min(if burst { 2 } else { 4 })],
-            unresolved,
-            "出口复核",
-        )?;
-        let mut remaining = nodes.iter().filter(|n| unknown_exit(n)).count();
-        if burst && remaining > 0 {
-            tun.ensure_active()?;
-            // Give transient outages time to clear. Only unresolved rows are eligible.
-            std::thread::sleep(Duration::from_secs(2));
-            let last = nodes.iter_mut().filter(|n| unknown_exit(n)).collect();
-            exit_pass(
-                cores,
-                tun,
-                &clients[..clients.len().min(2)],
-                last,
-                "出口集中失败复核",
-            )?;
-            remaining = nodes.iter().filter(|n| unknown_exit(n)).count();
-        }
-        log(format!(
-            "出口复核 {count}，恢复 {}，仍未知 {remaining}",
-            count - remaining
-        ));
+            tun.ensure_active()
+        },
+        |width, items, label| exit_pass(cores, tun, &clients[..width], items, label),
+    )
+}
+
+fn retry_unknown(
+    nodes: &mut [Node],
+    lanes: usize,
+    mut wait: impl FnMut() -> Result<()>,
+    mut pass: impl FnMut(usize, Vec<&mut Node>, &'static str) -> Result<()>,
+) -> Result<usize> {
+    let count = nodes.iter().filter(|n| unknown_exit(n)).count();
+    if count == 0 {
+        return Ok(0);
     }
+    let burst = exit_burst(count, nodes.len());
+    let width = lanes.min(if burst { 2 } else { 4 });
+    for round in 0..=usize::from(burst) {
+        let mut jobs = nodes
+            .iter_mut()
+            .filter(|n| unknown_exit(n))
+            .collect::<Vec<_>>();
+        if jobs.is_empty() {
+            break;
+        }
+        if burst {
+            wait()?;
+        }
+        if round == 0 {
+            jobs.reverse()
+        }
+        pass(
+            width,
+            jobs,
+            if round == 0 {
+                "出口复核"
+            } else {
+                "出口集中失败复核"
+            },
+        )?;
+    }
+    let remaining = nodes.iter().filter(|n| unknown_exit(n)).count();
+    log(format!(
+        "出口复核 {count}，恢复 {}，仍未知 {remaining}",
+        count - remaining
+    ));
     Ok(count)
 }
 pub(super) fn exit_burst(missing: usize, total: usize) -> bool {
@@ -235,4 +251,47 @@ fn probe_node_exit(client: &reqwest::blocking::Client, node: &mut Node, switched
         }
     }
     std::thread::sleep(Duration::from_millis(150));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn retries_only_unresolved_and_stops_on_success() {
+        for (missing, width, passes) in [(0, 0, 0), (2, 4, 1), (4, 2, 2)] {
+            let mut nodes = vec![Node::new(); 9];
+            for n in &mut nodes[missing..] {
+                n.insert("_exit".into(), json!("DE"));
+            }
+            let mut attempts = 0;
+            let mut waits = 0;
+            let n = retry_unknown(
+                &mut nodes,
+                6,
+                || {
+                    waits += 1;
+                    Ok(())
+                },
+                |w, mut jobs, _| {
+                    assert_eq!(w, width);
+                    assert_eq!(jobs.len(), if attempts == 0 { missing } else { 1 });
+                    assert!(jobs.iter().all(|n| unknown_exit(n)));
+                    if passes == 2 && attempts == 0 {
+                        jobs.pop();
+                    }
+                    for node in jobs {
+                        node.insert("_exit".into(), json!("JP"));
+                    }
+                    attempts += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(n, missing);
+            assert_eq!(attempts, passes);
+            assert_eq!(waits, if passes == 2 { 2 } else { 0 });
+            assert!(nodes.iter().all(|n| !unknown_exit(n)));
+            assert!(nodes[missing..].iter().all(|n| n["_exit"] == "DE"));
+        }
+    }
 }

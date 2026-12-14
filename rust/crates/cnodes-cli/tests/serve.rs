@@ -53,6 +53,8 @@ fn serve_static_files_and_reject_traversal() {
 
     let port = free_port();
     let child = Command::new(env!("CARGO_BIN_EXE_cnodes"))
+        .env("CNODES_ROOT", dir.path())
+        .env_remove("CNODES_CONFIG")
         .args([
             "serve",
             "--port",

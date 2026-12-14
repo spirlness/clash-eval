@@ -31,7 +31,7 @@ fn runs(cfg_root: &Path) -> Vec<Run> {
 
 #[test]
 fn maintain_failure_writes_failed_summary() {
-    let _serial = MAINTENANCE_TEST.lock().unwrap();
+    let _serial = MAINTENANCE_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().expect("临时目录");
     let missing = tmp.path().join("missing-sources.txt");
     let output = binary()
@@ -58,7 +58,7 @@ fn maintain_failure_writes_failed_summary() {
 
 #[test]
 fn active_scan_blocks_other_cli_and_failed_tun_restore_is_retried() {
-    let _serial = MAINTENANCE_TEST.lock().unwrap();
+    let _serial = MAINTENANCE_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempfile::tempdir().unwrap();
     let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
     let conf = root.path().join("settings.yaml");
@@ -121,13 +121,28 @@ fn active_scan_blocks_other_cli_and_failed_tun_restore_is_retried() {
             .arg(&conf);
         command
     };
-    let scan = command()
+    let mut scan = command()
         .args(["scan", "--no-sub", "--run"])
         .arg(&run)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    disabled_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    for _ in 0..100 {
+        if disabled_rx.recv_timeout(Duration::from_millis(100)).is_ok() {
+            break;
+        }
+        if scan.try_wait().unwrap().is_some() {
+            let out = scan.wait_with_output().unwrap();
+            panic!(
+                "mock scan exited before TUN change: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+    }
+    assert!(
+        !enabled.load(Ordering::SeqCst),
+        "mock controller did not receive request"
+    );
 
     let competing = command()
         .args(["build-pc", "--run"])

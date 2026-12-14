@@ -47,7 +47,6 @@ impl Checkpoint {
             run.file("pool.json"),
             run.file("pool-stats.json"),
             run.file("new.json"),
-            cfg.path("paths.data", None)?.join("pools/base.json"),
             cfg.path("clash.subscription", None)?,
             cfg.path("clash.exe", None)?,
             std::env::current_exe()?,
@@ -57,13 +56,15 @@ impl Checkpoint {
         }
         let mut buffer = vec![0; 65536];
         let base = cfg.path("paths.data", None)?.join("pools/base.json");
-        for (index, path) in paths.into_iter().enumerate() {
+        let files = paths
+            .into_iter()
+            .map(|path| (path, false))
+            .chain(std::iter::once((base, true)));
+        for (path, optional) in files {
             hash.update(digest(&SHA256, &serde_json::to_vec(&path)?).as_ref());
             let mut file = match fs::File::open(&path) {
                 Ok(f) => f,
-                Err(e)
-                    if index == 5 && path == base && e.kind() == std::io::ErrorKind::NotFound =>
-                {
+                Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => {
                     hash.update(&[0]);
                     continue;
                 }
