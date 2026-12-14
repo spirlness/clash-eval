@@ -95,7 +95,7 @@ pub(super) fn probe_exits(
         run,
         tun,
         &profiles,
-        cfg.get_i64("scan.exit_workers", 6),
+        cfg.concurrency()?.scan.exit_workers,
         exit_client,
     )?;
     log(format!(
@@ -110,7 +110,7 @@ pub(super) fn probe_exits(
         nodes.iter_mut().rev().collect(),
         "出口",
     )?;
-    if !cfg.get_bool("scan.retry_exit", true) {
+    if !cfg.concurrency()?.scan.retry_exit {
         return Ok(0);
     }
     let total = nodes.len();

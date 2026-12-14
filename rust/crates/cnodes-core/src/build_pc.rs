@@ -497,7 +497,7 @@ fn apply_online(
         .filter_map(node_name)
         .collect();
     let mut bad: Vec<String> = Vec::new();
-    let workers = cfg.get_i64("pc.recheck_workers", 4).clamp(1, 16) as usize;
+    let workers = usize::from(cfg.concurrency()?.pc.recheck_workers.clamp(1, 16));
     let results = recheck(&names, workers, |name| {
         _delay(cfg, name, PRUNE_ROUNDS, PRUNE_TIMEOUT_MS)
     })?;

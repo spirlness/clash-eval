@@ -7,6 +7,7 @@ license.workspace = true
 description = "免费节点流水线核心库（Rust 对等实现）"
 
 [dependencies]
+ring = "0.17"
 anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true

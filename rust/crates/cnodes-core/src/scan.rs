@@ -373,7 +373,7 @@ fn scan_with_tun(
     ));
 
     let started = Instant::now();
-    let tcp_workers = cfg.get_i64("scan.tcp_workers", 200).max(1) as usize;
+    let tcp_workers = cfg.concurrency()?.scan.tcp_workers.max(1);
     let tcp_timeout = Duration::from_secs_f64(cfg.get_f64("scan.tcp_timeout", 2.2).max(0.001));
     let dns = net::DnsCache::default();
     let progress = crate::progress::Progress::new("TCP", todo.len());

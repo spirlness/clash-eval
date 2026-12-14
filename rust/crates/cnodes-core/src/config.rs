@@ -327,17 +327,38 @@ pub fn expand_vars(raw: &str) -> String {
 }
 
 #[derive(serde::Deserialize)]
-struct Concurrency {
+pub(crate) struct Concurrency {
+    pub scan: ScanSettings,
+    pub fetch: FetchSettings,
     pub verify: VerifySettings,
     pub pc: PcSettings,
 }
 #[derive(serde::Deserialize)]
-struct VerifySettings {
+pub(crate) struct VerifySettings {
     pub workers: u8,
 }
 #[derive(serde::Deserialize)]
-struct PcSettings {
+pub(crate) struct PcSettings {
     pub recheck_workers: u8,
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct ScanSettings {
+    pub tcp_workers: usize,
+    pub handshake_workers: usize,
+    pub refine_workers: usize,
+    pub exit_workers: i64,
+    pub retry_exit: bool,
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct FetchSettings {
+    pub workers: usize,
+}
+impl Config {
+    pub(crate) fn concurrency(&self) -> Result<Concurrency> {
+        Ok(<Concurrency as serde::Deserialize>::deserialize(
+            &self.data,
+        )?)
+    }
 }
 pub fn validate(cfg: &Config) -> Result<()> {
     let known = defaults();
@@ -400,7 +421,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
             bail!("{key} 应在 1 到 {max} 之间")
         }
     }
-    let limits: Concurrency = serde_json::from_value(cfg.data.clone())?;
+    let limits = cfg.concurrency()?;
     if limits.verify.workers == 0 || limits.pc.recheck_workers == 0 {
         bail!("并发数必须大于零")
     }

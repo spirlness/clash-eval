@@ -14,7 +14,7 @@ pub(super) fn measure(
 ) -> Result<Report> {
     let delay_timeout = cfg.get_i64("scan.delay_timeout", 6000).max(0) as u64;
     let started = Instant::now();
-    let handshake_workers = cfg.get_i64("scan.handshake_workers", 80).max(1) as usize;
+    let handshake_workers = cfg.concurrency()?.scan.handshake_workers.max(1);
     let progress = crate::progress::Progress::new("握手", core_nodes.len());
     use std::sync::atomic::{AtomicUsize, Ordering};
     let retries = AtomicUsize::new(0);
@@ -69,7 +69,7 @@ pub(super) fn measure(
 
     // --- 复测 ---------------------------------------------------------------
     let rounds = cfg.get_i64("scan.refine_rounds", 2).max(0) as usize;
-    let refine_workers = cfg.get_i64("scan.refine_workers", 24).max(1) as usize;
+    let refine_workers = cfg.concurrency()?.scan.refine_workers.max(1);
     let handshake_ms = started.elapsed().as_millis();
     let refine_started = Instant::now();
     let mut res: Vec<DelaySample> = if rounds == 0 || surv.is_empty() {

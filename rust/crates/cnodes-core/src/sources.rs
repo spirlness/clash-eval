@@ -94,7 +94,7 @@ where
     }
     let workers = match workers {
         Some(workers) if workers > 0 => workers,
-        _ => cfg.get_i64("fetch.workers", 6).max(1) as usize,
+        _ => cfg.concurrency()?.fetch.workers.max(1),
     };
 
     let pool = rayon::ThreadPoolBuilder::new()

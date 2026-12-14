@@ -191,7 +191,7 @@ fn verify_selected(
         run,
         tun,
         &profiles,
-        cfg.get_i64("verify.workers", 6),
+        i64::from(cfg.concurrency()?.verify.workers),
         build_proxy_client,
     )?;
     util::log(format!(

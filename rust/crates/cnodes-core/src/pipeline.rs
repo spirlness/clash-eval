@@ -4,11 +4,10 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::hash_map::DefaultHasher,
-    fs,
-    hash::{Hash, Hasher},
-};
+mod checkpoint;
+use checkpoint::Checkpoint;
+#[cfg(test)]
+use std::fs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -40,67 +39,6 @@ impl Mode {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Checkpoint {
-    #[serde(default)]
-    throughput: bool,
-    mode: Mode,
-    preview: bool,
-    apply: bool,
-    source: std::path::PathBuf,
-    scanned: bool,
-    fingerprint: u64,
-    created: i64,
-}
-impl Checkpoint {
-    fn fingerprint(&self, cfg: &Config, run: &Run) -> Result<u64> {
-        let mut hash = DefaultHasher::new();
-        cfg.data.to_string().hash(&mut hash);
-        self.mode.hash(&mut hash);
-        (self.apply, self.preview, self.scanned, self.created).hash(&mut hash);
-        let mut paths = vec![
-            self.source.clone(),
-            run.file("sources.txt"),
-            run.file("pool.json"),
-            run.file("pool-stats.json"),
-            run.file("new.json"),
-            cfg.path("paths.data", None)?.join("pools/base.json"),
-            cfg.path("clash.subscription", None)?,
-            cfg.path("clash.exe", None)?,
-            std::env::current_exe()?,
-        ];
-        if self.scanned {
-            paths.push(run.file("scan.json"));
-        }
-        for path in paths {
-            path.hash(&mut hash);
-            match fs::read(&path) {
-                Ok(bytes) => bytes.hash(&mut hash),
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::NotFound
-                        && path.ends_with("pools/base.json") =>
-                {
-                    0u8.hash(&mut hash)
-                }
-                Err(e) => return Err(e).context("检查点输入不可读"),
-            }
-        }
-        Ok(hash.finish())
-    }
-    fn save(&mut self, cfg: &Config, run: &Run) -> Result<()> {
-        self.fingerprint = self.fingerprint(cfg, run)?;
-        util::write_json(&run.file("checkpoint.json"), self)?;
-        Ok(())
-    }
-    fn valid(&self, cfg: &Config, run: &Run) -> Result<()> {
-        if !(0..=3600).contains(&(chrono::Utc::now().timestamp() - self.created))
-            || self.fingerprint(cfg, run)? != self.fingerprint
-        {
-            bail!("检查点已过期或输入变化，请重新 maintain")
-        }
-        Ok(())
-    }
-}
 pub fn resume(cfg: &Config, name: Option<&str>, apply: bool) -> Result<()> {
     crate::tun::recover_pending(cfg)?;
     build_pc::recover_pending(cfg)?;
@@ -109,8 +47,7 @@ pub fn resume(cfg: &Config, name: Option<&str>, apply: bool) -> Result<()> {
         bail!("仅支持本项目维护目录")
     }
     let old = ops::read_summary(&run)?.context("无维护摘要")?;
-    let cp: Checkpoint =
-        serde_json::from_slice(&fs::read(run.file("checkpoint.json")).context("缺少可用检查点")?)?;
+    let cp = Checkpoint::load(&run)?;
     if old.is_success()
         || old.preview != cp.preview
         || old.mode != Some(cp.mode)
@@ -143,7 +80,8 @@ pub fn maintain(cfg: &Config, args: MaintainArgs, mode: Mode, preview: bool) -> 
         source,
         created: chrono::Utc::now().timestamp(),
         scanned: false,
-        fingerprint: 0,
+        version: checkpoint::VERSION,
+        fingerprint: String::new(),
     };
     execute(&cfg, run, cp, false)
 }
@@ -301,6 +239,21 @@ fn execute(cfg: &Config, run: Run, mut cp: Checkpoint, resuming: bool) -> Result
 mod tests {
     use super::*;
     #[test]
+    fn rejects_legacy_or_broken_checkpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run = Run {
+            path: tmp.path().into(),
+        };
+        for (raw, msg) in [("{}", "旧版"), ("{", "损坏")] {
+            fs::write(run.file("checkpoint.json"), raw).unwrap();
+            assert!(Checkpoint::load(&run)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains(msg));
+        }
+    }
+    #[test]
     fn throughput_preserves_quality_policy() {
         let cfg = Config {
             root: ".".into(),
@@ -352,11 +305,13 @@ mod tests {
             apply: false,
             source: cfg.root.join("sources"),
             scanned: true,
-            fingerprint: 0,
+            version: checkpoint::VERSION,
+            fingerprint: String::new(),
             created: chrono::Utc::now().timestamp(),
         };
         cp.save(&cfg, &run)?;
-        cp.valid(&cfg, &run)?;
+        assert_eq!(cp.fingerprint.len(), 64);
+        Checkpoint::load(&run)?.valid(&cfg, &run)?;
         let mut summary = ops::RunSummary::new(&run, false);
         summary.mode = Some(cp.mode);
         summary.preview = true;
