@@ -1,6 +1,7 @@
 name: Rust checks
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -16,17 +17,73 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Install stable Rust components
-        run: rustup component add rustfmt clippy
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
       - name: Run portable tests and isolated regression suite
         shell: pwsh
         run: ./rust/check.ps1 -Suite CI
+      - name: Write CI summary
+        if: always()
+        shell: pwsh
+        run: |
+          $lines = @('## Rust CI Summary (Windows)', '')
+          if (Test-Path -LiteralPath 'rust/target/check-CI.json') {
+            $ci = Get-Content -Raw 'rust/target/check-CI.json' | ConvertFrom-Json
+            $lines += "- **Suite**: ``$($ci.suite)``"
+            $lines += "- **Passed**: ``$($ci.passed)``"
+            if ($ci.candidate) { $lines += "- **Candidate SHA-256**: ``$($ci.candidate)``" }
+            $lines += ''
+          }
+          if (Test-Path -LiteralPath 'rust/target/smoke.jsonl') {
+            $lines += '### Isolated Smoke Scenarios'
+            $lines += ''
+            $lines += '| Label | Stage | Seconds | Peak MiB | Result |'
+            $lines += '| --- | --- | ---: | ---: | --- |'
+            foreach ($raw in (Get-Content 'rust/target/smoke.jsonl')) {
+              if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+              $r = $raw | ConvertFrom-Json
+              $sec = if ($null -ne $r.seconds) { '{0:N3}' -f [double]$r.seconds } else { '-' }
+              $mib = if ($null -ne $r.peakMiB) { '{0:N2}' -f [double]$r.peakMiB } else { '-' }
+              $stage = if ($r.stage) { $r.stage } else { '-' }
+              $state = if ($null -ne $r.state) { $r.state } elseif ($null -ne $r.restored) { "restored=$($r.restored)" } else { 'ok' }
+              $lines += "| ``$($r.label)`` | $stage | $sec | $mib | $state |"
+            }
+          }
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
       - name: Save aggregate test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: offline-checks
+          retention-days: 14
           path: |
             rust/target/check-CI.json
             rust/target/smoke.jsonl
           if-no-files-found: ignore
+
+  linux-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+      - name: Check Rust workspace compilation on Linux
+        run: cargo check --locked --workspace --all-targets --manifest-path rust/Cargo.toml
+      - name: Check Python test-support syntax and unit tests
+        run: |
+          python3 -B -m py_compile rust/test-support/*.py
+          python3 -B rust/test-support/test_live_gate.py
+          python3 -B rust/test-support/test_live_unit.py

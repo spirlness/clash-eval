@@ -446,7 +446,7 @@ fn lpt_queue(sel: &mut [Node]) -> Vec<(usize, &mut Node)> {
             (wave, lpt_rank, idx, node)
         })
         .collect();
-    ranked.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    ranked.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
     ranked
         .into_iter()
         .map(|(_, _, idx, node)| (idx, node))

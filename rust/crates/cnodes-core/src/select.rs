@@ -390,7 +390,7 @@ pub fn summarize_regions(nodes: &[Node]) -> String {
         }
     }
     // 稳定排序：计数相同保持首次出现顺序（与 Counter.most_common 一致）。
-    pairs.sort_by(|a, b| b.1.cmp(&a.1));
+    pairs.sort_by_key(|a| std::cmp::Reverse(a.1));
     pairs
         .iter()
         .map(|(key, count)| format!("{key}:{count}"))

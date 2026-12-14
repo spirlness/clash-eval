@@ -1,0 +1,97 @@
+name: Release
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag (e.g. v1.0.1) to publish; leave empty for dry-run artifact build'
+        required: false
+        default: ''
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+      - name: Run pre-release CI checks
+        shell: pwsh
+        run: ./rust/check.ps1 -Suite CI
+      - name: Build release binary
+        shell: pwsh
+        run: cargo build --locked --release --manifest-path rust\Cargo.toml
+      - name: Package release assets and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inputTag = '${{ inputs.tag }}'
+          $tag = if ($inputTag) { $inputTag } elseif ('${{ github.event_name }}' -eq 'push') { $env:GITHUB_REF_NAME } else { "dryrun-${{ github.run_number }}" }
+          $stage = Join-Path 'dist' 'stage'
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          New-Item -ItemType Directory -Force (Join-Path $stage 'config') | Out-Null
+          New-Item -ItemType Directory -Force (Join-Path $stage 'docs') | Out-Null
+          Copy-Item -LiteralPath 'rust/target/release/cnodes.exe' -Destination (Join-Path $stage 'cnodes.exe')
+          Copy-Item -LiteralPath 'cnodes.cmd' -Destination (Join-Path $stage 'cnodes.cmd')
+          Copy-Item -LiteralPath 'README.md' -Destination (Join-Path $stage 'README.md')
+          Copy-Item -LiteralPath 'docs/RUNBOOK.md' -Destination (Join-Path $stage 'docs/RUNBOOK.md')
+          Copy-Item -LiteralPath 'config/settings.example.yaml' -Destination (Join-Path $stage 'config/settings.example.yaml')
+          Copy-Item -LiteralPath 'config/sources.txt' -Destination (Join-Path $stage 'config/sources.txt')
+          $zipPath = "dist/cnodes-$tag-windows-x86_64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
+          Copy-Item -LiteralPath 'rust/target/release/cnodes.exe' -Destination 'dist/cnodes.exe' -Force
+          $sums = @()
+          foreach ($asset in @($zipPath, 'dist/cnodes.exe')) {
+            $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = Split-Path -Leaf $asset
+            $sums += "$hash  $name"
+          }
+          $sums | Set-Content -LiteralPath 'dist/SHA256SUMS.txt' -Encoding ascii
+          Remove-Item -LiteralPath $stage -Recurse -Force
+          @('## Release Artifacts', '', "- **Tag**: ``$tag``", '', '```text') + $sums + @('```') | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cnodes-windows-release
+          retention-days: 14
+          path: |
+            dist/cnodes-*-windows-x86_64.zip
+            dist/cnodes.exe
+            dist/SHA256SUMS.txt
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' || inputs.tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inputTag = '${{ inputs.tag }}'
+          $tag = if ($inputTag) { $inputTag } else { $env:GITHUB_REF_NAME }
+          $zipPath = "dist/cnodes-$tag-windows-x86_64.zip"
+          $prev = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prev
+          if ($exists) {
+            gh release upload $tag $zipPath dist/cnodes.exe dist/SHA256SUMS.txt --clobber
+          } else {
+            gh release create $tag $zipPath dist/cnodes.exe dist/SHA256SUMS.txt --title $tag --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release failed with exit code $LASTEXITCODE" }

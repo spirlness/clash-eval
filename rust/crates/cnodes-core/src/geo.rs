@@ -165,7 +165,7 @@ pub fn country_distribution(pool: &[Node]) -> Vec<(String, usize)> {
             (cc, count)
         })
         .collect();
-    dist.sort_by(|a, b| b.1.cmp(&a.1));
+    dist.sort_by_key(|a| std::cmp::Reverse(a.1));
     dist
 }
 
