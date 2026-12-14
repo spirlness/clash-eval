@@ -507,10 +507,43 @@ fn tcp_probe_returns_ip_and_min_latency() {
         "tcp_probe should connect twice"
     );
 
-    let closed = closed_port_addr();
+    // Reserve the port until the assertion completes, without listening on it.
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    socket.bind(&addr.into()).unwrap();
+    let closed = socket.local_addr().unwrap().as_socket().unwrap();
     let node = json!({"server": "127.0.0.1", "port": closed.port()})
         .as_object()
         .expect("node should be an object")
         .clone();
     assert!(net::tcp_probe(&node, Duration::from_millis(200)).is_none());
+}
+
+#[test]
+fn fetch_all_reuses_clients_across_sources_and_fallbacks() {
+    let origin = MockServer::start(|req| match req.url.as_str() {
+        "/a.txt" => (200, "vmess://a\n".into()),
+        "/b.txt" => (200, "trojan://b\n".into()),
+        _ => (404, "missing".into()),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(&closed_port_url(), &closed_port_url(), true);
+    cfg.root = dir.path().to_path_buf();
+    let sources = vec![
+        ("a".into(), format!("{}/a.txt", origin.base_url)),
+        ("b".into(), format!("{}/b.txt", origin.base_url)),
+        ("missing".into(), format!("{}/missing.txt", origin.base_url)),
+    ];
+    let outdir = dir.path().join("sources");
+    let stats = cnodes_core::sources::fetch_all(&cfg, &sources, &outdir, Some(4)).unwrap();
+    assert_eq!(stats.ok, 2);
+    assert_eq!(stats.fail, 1);
+    assert_eq!(
+        std::fs::read_to_string(outdir.join("a")).unwrap(),
+        "vmess://a\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outdir.join("b")).unwrap(),
+        "trojan://b\n"
+    );
 }

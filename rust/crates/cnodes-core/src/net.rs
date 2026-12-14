@@ -9,9 +9,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
+use rayon::prelude::*;
 use reqwest::blocking::{Client, ClientBuilder, Response};
 use reqwest::{Method, Proxy};
 use serde_json::{json, Value};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::types::{Config, Node};
 use crate::util;
@@ -162,6 +164,295 @@ pub(crate) fn tcp_probe_timed(node: &Node, timeout: Duration, dns: &DnsCache) ->
     }
 }
 
+/// 批量并发 TCP 探活：先并发完成 DNS 解析，再通过非阻塞事件循环批量探测端口连通性。
+pub(crate) fn tcp_probe_batch<'a>(
+    todo: &[(&'a str, &Node)],
+    timeout: Duration,
+    dns: &DnsCache,
+    workers: usize,
+    on_done: &(impl Fn() + Sync),
+) -> Vec<(&'a str, TcpProbe)> {
+    if todo.is_empty() {
+        return Vec::new();
+    }
+    let resolve_threads = workers.clamp(1, 128).min(todo.len());
+    let resolved: Vec<(Option<SocketAddrV4>, Duration)> = rayon::ThreadPoolBuilder::new()
+        .num_threads(resolve_threads)
+        .build()
+        .map(|pool| {
+            pool.install(|| {
+                todo.par_iter()
+                    .map(|(_, node)| {
+                        let started = Instant::now();
+                        let target = resolve_tcp_target(node, dns);
+                        let elapsed = started.elapsed();
+                        if target.is_none() {
+                            on_done();
+                        }
+                        (target, elapsed)
+                    })
+                    .collect()
+            })
+        })
+        .unwrap_or_else(|_| {
+            todo.iter()
+                .map(|(_, node)| {
+                    let started = Instant::now();
+                    let target = resolve_tcp_target(node, dns);
+                    let elapsed = started.elapsed();
+                    if target.is_none() {
+                        on_done();
+                    }
+                    (target, elapsed)
+                })
+                .collect()
+        });
+
+    let targets: Vec<Option<SocketAddrV4>> = resolved.iter().map(|(t, _)| *t).collect();
+    let connected = connect_batch(&targets, non_zero(timeout), workers, on_done);
+    todo.iter()
+        .zip(resolved)
+        .zip(connected)
+        .map(|(((key, _), (_, resolve_time)), (conn, connect_time))| {
+            (
+                *key,
+                TcpProbe {
+                    connected: conn,
+                    resolve_time,
+                    connect_time,
+                },
+            )
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn connect_batch(
+    targets: &[Option<SocketAddrV4>],
+    timeout: Duration,
+    workers: usize,
+    on_done: &(impl Fn() + Sync),
+) -> Vec<(Option<(String, i64)>, Duration)> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{WSAPoll, POLLERR, POLLOUT, WSAPOLLFD};
+
+    enum StartOutcome {
+        Pending(Socket),
+        Immediate(i64),
+        Failed,
+    }
+
+    struct Inflight {
+        idx: usize,
+        target: SocketAddrV4,
+        socket: Socket,
+        attempt: u8,
+        first_ms: Option<i64>,
+        attempt_started: Instant,
+        total_started: Instant,
+    }
+
+    fn start_nonblocking(target: SocketAddrV4) -> StartOutcome {
+        let Ok(sock) = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)) else {
+            return StartOutcome::Failed;
+        };
+        if sock.set_nonblocking(true).is_err() {
+            return StartOutcome::Failed;
+        }
+        match sock.connect(&SockAddr::from(SocketAddr::V4(target))) {
+            Ok(()) => StartOutcome::Immediate(0),
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || matches!(err.raw_os_error(), Some(10035 | 10036)) =>
+            {
+                StartOutcome::Pending(sock)
+            }
+            Err(_) => StartOutcome::Failed,
+        }
+    }
+
+    // 确保 Winsock 已初始化。
+    let _ = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP));
+
+    let mut out: Vec<(Option<(String, i64)>, Duration)> =
+        vec![(None, Duration::ZERO); targets.len()];
+    let mut queue: Vec<usize> = targets
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, target)| target.map(|_| idx))
+        .rev()
+        .collect();
+    let max_inflight = workers.clamp(64, 256);
+    let mut inflight: Vec<Inflight> = Vec::with_capacity(max_inflight.min(queue.len()));
+
+    let finish = |out: &mut [(Option<(String, i64)>, Duration)],
+                  idx: usize,
+                  target: SocketAddrV4,
+                  ms: Option<i64>,
+                  total_started: Instant| {
+        out[idx] = (
+            ms.map(|v| (target.ip().to_string(), v)),
+            total_started.elapsed(),
+        );
+        on_done();
+    };
+
+    let refill = |queue: &mut Vec<usize>,
+                  inflight: &mut Vec<Inflight>,
+                  out: &mut [(Option<(String, i64)>, Duration)]| {
+        while inflight.len() < max_inflight {
+            let Some(idx) = queue.pop() else { break };
+            let target = targets[idx].expect("队列只包含合法目标");
+            let total_started = Instant::now();
+            match start_nonblocking(target) {
+                StartOutcome::Pending(socket) => inflight.push(Inflight {
+                    idx,
+                    target,
+                    socket,
+                    attempt: 1,
+                    first_ms: None,
+                    attempt_started: total_started,
+                    total_started,
+                }),
+                StartOutcome::Immediate(ms) => {
+                    let second_started = Instant::now();
+                    match start_nonblocking(target) {
+                        StartOutcome::Pending(socket) => inflight.push(Inflight {
+                            idx,
+                            target,
+                            socket,
+                            attempt: 2,
+                            first_ms: Some(ms),
+                            attempt_started: second_started,
+                            total_started,
+                        }),
+                        StartOutcome::Immediate(ms2) => {
+                            finish(out, idx, target, Some(ms.min(ms2)), total_started);
+                        }
+                        StartOutcome::Failed => {
+                            finish(out, idx, target, Some(ms), total_started);
+                        }
+                    }
+                }
+                StartOutcome::Failed => finish(out, idx, target, None, total_started),
+            }
+        }
+    };
+
+    refill(&mut queue, &mut inflight, &mut out);
+    while !inflight.is_empty() {
+        let mut fds: Vec<WSAPOLLFD> = inflight
+            .iter()
+            .map(|slot| WSAPOLLFD {
+                fd: slot.socket.as_raw_socket() as usize,
+                events: POLLOUT,
+                revents: 0,
+            })
+            .collect();
+        let ready = unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, 25) };
+        if ready < 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        for pos in (0..inflight.len()).rev() {
+            let revents = if ready >= 0 { fds[pos].revents } else { 0 };
+            let timed_out = inflight[pos].attempt_started.elapsed() >= timeout;
+            if revents == 0 && !timed_out {
+                continue;
+            }
+            let succeeded = revents != 0
+                && (revents & POLLOUT) != 0
+                && (revents & POLLERR) == 0
+                && matches!(inflight[pos].socket.take_error(), Ok(None));
+
+            if succeeded {
+                let ms = (inflight[pos].attempt_started.elapsed().as_secs_f64() * 1000.0) as i64;
+                if inflight[pos].attempt == 1 {
+                    let second_started = Instant::now();
+                    let target = inflight[pos].target;
+                    match start_nonblocking(target) {
+                        StartOutcome::Pending(socket) => {
+                            inflight[pos].socket = socket;
+                            inflight[pos].attempt = 2;
+                            inflight[pos].first_ms = Some(ms);
+                            inflight[pos].attempt_started = second_started;
+                        }
+                        StartOutcome::Immediate(ms2) => {
+                            let done = inflight.swap_remove(pos);
+                            finish(
+                                &mut out,
+                                done.idx,
+                                done.target,
+                                Some(ms.min(ms2)),
+                                done.total_started,
+                            );
+                        }
+                        StartOutcome::Failed => {
+                            let done = inflight.swap_remove(pos);
+                            finish(
+                                &mut out,
+                                done.idx,
+                                done.target,
+                                Some(ms),
+                                done.total_started,
+                            );
+                        }
+                    }
+                } else {
+                    let done = inflight.swap_remove(pos);
+                    let best = done.first_ms.map_or(ms, |first| first.min(ms));
+                    finish(
+                        &mut out,
+                        done.idx,
+                        done.target,
+                        Some(best),
+                        done.total_started,
+                    );
+                }
+            } else {
+                let done = inflight.swap_remove(pos);
+                let result = if done.attempt == 1 {
+                    None
+                } else {
+                    done.first_ms
+                };
+                finish(&mut out, done.idx, done.target, result, done.total_started);
+            }
+        }
+        refill(&mut queue, &mut inflight, &mut out);
+    }
+
+    out
+}
+
+#[cfg(not(windows))]
+fn connect_batch(
+    targets: &[Option<SocketAddrV4>],
+    timeout: Duration,
+    workers: usize,
+    on_done: &(impl Fn() + Sync),
+) -> Vec<(Option<(String, i64)>, Duration)> {
+    let run = || {
+        targets
+            .par_iter()
+            .map(|target| {
+                let Some(target) = target else {
+                    return (None, Duration::ZERO);
+                };
+                let started = Instant::now();
+                let res = connect_twice(*target, timeout);
+                on_done();
+                (res, started.elapsed())
+            })
+            .collect()
+    };
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(workers.max(1).min(targets.len().max(1)))
+        .build()
+        .map(|pool| pool.install(run))
+        .unwrap_or_else(|_| run())
+}
+
 fn resolve_tcp_target(node: &Node, dns: &DnsCache) -> Option<SocketAddrV4> {
     let host = node
         .get("server")
@@ -190,22 +481,31 @@ fn resolve_tcp_target(node: &Node, dns: &DnsCache) -> Option<SocketAddrV4> {
 
 fn connect_twice(target: SocketAddrV4, timeout: Duration) -> Option<(String, i64)> {
     let timeout = non_zero(timeout);
-    let mut best: Option<i64> = None;
-    for _ in 0..2 {
+    let addr = SocketAddr::V4(target);
+    // Python 用 `int()` 截断毫秒；首次失败直接短路，避免对不可达端口再等一次完整超时。
+    connect_twice_with(|| {
         let start = Instant::now();
-        if TcpStream::connect_timeout(&SocketAddr::V4(target), timeout).is_ok() {
-            // Python 用 `int()` 截断毫秒。
-            let ms = (start.elapsed().as_secs_f64() * 1000.0) as i64;
-            best = Some(best.map_or(ms, |current| current.min(ms)));
-        }
-    }
-    best.map(|ms| (target.ip().to_string(), ms))
+        TcpStream::connect_timeout(&addr, timeout)
+            .ok()
+            .map(|_| (start.elapsed().as_secs_f64() * 1000.0) as i64)
+    })
+    .map(|best| (target.ip().to_string(), best))
+}
+
+fn connect_twice_with(mut try_connect: impl FnMut() -> Option<i64>) -> Option<i64> {
+    let first = try_connect()?;
+    Some(match try_connect() {
+        Some(second) => first.min(second),
+        None => first,
+    })
 }
 
 /// 抓取 URL：按配置决定先走本机代理还是先直连，全部失败返回错误。
 pub fn fetch(url: &str, cfg: &Config, timeout: Option<Duration>) -> Result<Vec<u8>> {
     let limit = download_limit(cfg)?;
-    fetch_into(url, cfg, timeout, limit, || Ok(Vec::new())).map(|(bytes, _)| bytes)
+    FetchClients::new(cfg, timeout)
+        .fetch_into(url, limit, || Ok(Vec::new()))
+        .map(|(bytes, _)| bytes)
 }
 
 pub(crate) fn size_limit(cfg: &Config, key: &str, default: u64) -> Result<u64> {
@@ -222,75 +522,97 @@ pub(crate) fn download_limit(cfg: &Config) -> Result<u64> {
     size_limit(cfg, "fetch.max_download_bytes", 8 * 1024 * 1024)
 }
 
-pub(crate) fn fetch_file(
-    url: &str,
-    cfg: &Config,
-    directory: &Path,
-    limit: u64,
-) -> Result<(tempfile::NamedTempFile, u64)> {
-    fetch_into(url, cfg, None, limit, || {
-        tempfile::NamedTempFile::new_in(directory)
-    })
+/// 复用同一批次的代理与直连 HTTP 客户端，减少反复初始化 TLS 上下文并限制连接握手超时。
+pub(crate) struct FetchClients {
+    order: Vec<(&'static str, std::result::Result<Client, String>)>,
 }
 
-fn fetch_into<W: Write>(
-    url: &str,
-    cfg: &Config,
-    timeout: Option<Duration>,
-    limit: u64,
-    mut sink: impl FnMut() -> io::Result<W>,
-) -> Result<(W, u64)> {
-    let timeout = match timeout {
-        Some(value) if !value.is_zero() => value,
-        _ => {
-            // Python: `timeout or int(cfg.get("fetch.timeout", 30))`
-            Duration::from_secs(cfg.get_i64("fetch.timeout", 30).max(0) as u64)
-        }
-    };
-    let proxy = cfg
-        .get("network.proxy")
-        .filter(|value| util::truthy(value))
-        .map(util::value_string);
-    let proxy_first = cfg.get_bool("network.fetch_proxy_first", true);
-    // 与 Python 一致：没有代理时两种顺序都退化成（可能重复的）直连尝试。
-    let order: Vec<Option<String>> = if proxy_first && proxy.is_some() {
-        vec![proxy.clone(), None]
-    } else {
-        vec![None, proxy.clone()]
-    };
-
-    let mut errors = Vec::new();
-    for entry in order {
-        let label = if entry.is_some() { "proxy" } else { "direct" };
-        let mut response = match fetch_response(url, entry.as_deref(), timeout) {
-            Ok(response) => response,
-            Err(error) => {
-                errors.push(format!("{label}:{}", failure_kind(&error)));
-                continue;
+impl FetchClients {
+    pub(crate) fn new(cfg: &Config, timeout: Option<Duration>) -> Self {
+        let timeout = match timeout {
+            Some(value) if !value.is_zero() => value,
+            _ => {
+                // Python: `timeout or int(cfg.get("fetch.timeout", 30))`
+                Duration::from_secs(cfg.get_i64("fetch.timeout", 30).max(0) as u64)
             }
         };
-        if response
-            .content_length()
-            .is_some_and(|length| length > limit)
-        {
-            bail!("下载响应超过 {limit} 字节（Content-Length）");
-        }
-        let mut output = sink().context("创建下载临时文件失败")?;
-        match copy_limited(&mut response, &mut output, limit) {
-            Ok(bytes) => return Ok((output, bytes)),
-            Err(CopyError::Limit) => bail!("下载响应超过 {limit} 字节"),
-            Err(CopyError::Write(err)) => return Err(err).context("写入下载临时文件失败"),
-            Err(CopyError::Read(err)) => {
-                let reason = err
-                    .get_ref()
-                    .and_then(|source| source.downcast_ref::<reqwest::Error>())
-                    .map(failure_kind)
-                    .unwrap_or_else(|| "读响应体失败".into());
-                errors.push(format!("{label}:{reason}"));
+        let proxy = cfg
+            .get("network.proxy")
+            .filter(|value| util::truthy(value))
+            .map(util::value_string);
+        let proxy_first = cfg.get_bool("network.fetch_proxy_first", true);
+        let direct = build_fetch_client(None, timeout).map_err(|err| failure_kind(&err));
+        let order = match (proxy_first, proxy) {
+            (true, Some(p)) => {
+                let proxied =
+                    build_fetch_client(Some(&p), timeout).map_err(|err| failure_kind(&err));
+                vec![("proxy", proxied), ("direct", direct)]
+            }
+            (false, Some(p)) => {
+                let proxied =
+                    build_fetch_client(Some(&p), timeout).map_err(|err| failure_kind(&err));
+                vec![("direct", direct), ("proxy", proxied)]
+            }
+            // 与 Python 一致：没有代理时两种顺序都退化成（可能重复的）直连尝试。
+            (_, None) => vec![("direct", direct.clone()), ("direct", direct)],
+        };
+        Self { order }
+    }
+
+    pub(crate) fn fetch_file(
+        &self,
+        url: &str,
+        directory: &Path,
+        limit: u64,
+    ) -> Result<(tempfile::NamedTempFile, u64)> {
+        self.fetch_into(url, limit, || tempfile::NamedTempFile::new_in(directory))
+    }
+
+    pub(crate) fn fetch_into<W: Write>(
+        &self,
+        url: &str,
+        limit: u64,
+        mut sink: impl FnMut() -> io::Result<W>,
+    ) -> Result<(W, u64)> {
+        let mut errors = Vec::new();
+        for (label, client_result) in &self.order {
+            let client = match client_result {
+                Ok(client) => client,
+                Err(kind) => {
+                    errors.push(format!("{label}:{kind}"));
+                    continue;
+                }
+            };
+            let mut response = match fetch_with_client(client, url) {
+                Ok(response) => response,
+                Err(error) => {
+                    errors.push(format!("{label}:{}", failure_kind(&error)));
+                    continue;
+                }
+            };
+            if response
+                .content_length()
+                .is_some_and(|length| length > limit)
+            {
+                bail!("下载响应超过 {limit} 字节（Content-Length）");
+            }
+            let mut output = sink().context("创建下载临时文件失败")?;
+            match copy_limited(&mut response, &mut output, limit) {
+                Ok(bytes) => return Ok((output, bytes)),
+                Err(CopyError::Limit) => bail!("下载响应超过 {limit} 字节"),
+                Err(CopyError::Write(err)) => return Err(err).context("写入下载临时文件失败"),
+                Err(CopyError::Read(err)) => {
+                    let reason = err
+                        .get_ref()
+                        .and_then(|source| source.downcast_ref::<reqwest::Error>())
+                        .map(failure_kind)
+                        .unwrap_or_else(|| "读响应体失败".into());
+                    errors.push(format!("{label}:{reason}"));
+                }
             }
         }
+        Err(anyhow!(errors.join(" / ")))
     }
-    Err(anyhow!(errors.join(" / ")))
 }
 
 fn failure_kind(error: &reqwest::Error) -> String {
@@ -308,14 +630,21 @@ fn failure_kind(error: &reqwest::Error) -> String {
     }
 }
 
-fn fetch_response(url: &str, proxy: Option<&str>, timeout: Duration) -> reqwest::Result<Response> {
+fn build_fetch_client(proxy: Option<&str>, timeout: Duration) -> reqwest::Result<Client> {
     let builder = match proxy {
         // `.proxy()` 会自动关闭系统代理；显式代理优先且不叠加环境代理。
         Some(proxy) => Client::builder().proxy(Proxy::all(proxy)?),
         None => direct_builder(),
     };
     // 关闭自动 gzip：Python 的 fetch 返回服务器原始字节，由 sources 判断 magic。
-    let client = builder.gzip(false).timeout(timeout).build()?;
+    builder
+        .gzip(false)
+        .connect_timeout(timeout.min(Duration::from_secs(8)))
+        .timeout(timeout)
+        .build()
+}
+
+fn fetch_with_client(client: &Client, url: &str) -> reqwest::Result<Response> {
     client
         .get(url)
         .header("User-Agent", UA)
@@ -354,5 +683,102 @@ pub(crate) fn copy_limited(
             .write_all(&buffer[..size])
             .map_err(CopyError::Write)?;
         bytes += size as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_twice_short_circuits_after_first_failure() {
+        let mut calls = 0;
+        let result = connect_twice_with(|| {
+            calls += 1;
+            None
+        });
+        assert_eq!(result, None);
+        assert_eq!(calls, 1, "首次失败后不应发起第二次连接");
+
+        let mut calls = 0;
+        let result = connect_twice_with(|| {
+            calls += 1;
+            if calls == 1 {
+                Some(42)
+            } else {
+                None
+            }
+        });
+        assert_eq!(result, Some(42));
+        assert_eq!(calls, 2);
+
+        let mut calls = 0;
+        let result = connect_twice_with(|| {
+            calls += 1;
+            Some(if calls == 1 { 50 } else { 18 })
+        });
+        assert_eq!(result, Some(18));
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn tcp_probe_batch_handles_live_and_closed_ports() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = listener.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+        let accepted_bg = std::sync::Arc::clone(&accepted);
+        let accept_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((stream, _)) = listener.accept() {
+                    accepted_bg.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+            }
+        });
+
+        let live_node = json!({"server": "127.0.0.1", "port": live_port})
+            .as_object()
+            .unwrap()
+            .clone();
+
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        socket.bind(&addr.into()).unwrap();
+        let closed_port = socket.local_addr().unwrap().as_socket().unwrap().port();
+        let dead_node = json!({"server": "127.0.0.1", "port": closed_port})
+            .as_object()
+            .unwrap()
+            .clone();
+        let bad_node = json!({"server": "", "port": 443})
+            .as_object()
+            .unwrap()
+            .clone();
+
+        let dns = DnsCache::default();
+        let done = AtomicUsize::new(0);
+        let todo = vec![
+            ("live", &live_node),
+            ("dead", &dead_node),
+            ("bad", &bad_node),
+        ];
+        let results = tcp_probe_batch(&todo, Duration::from_millis(250), &dns, 8, &|| {
+            done.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(done.load(Ordering::SeqCst), 3);
+        assert_eq!(results.len(), 3);
+        let (ip, ms) = results[0]
+            .1
+            .connected
+            .clone()
+            .expect("live port should succeed");
+        assert_eq!(ip, "127.0.0.1");
+        assert!(ms >= 0);
+        assert!(results[1].1.connected.is_none());
+        assert!(results[2].1.connected.is_none());
+        accept_thread.join().unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 }

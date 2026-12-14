@@ -1,0 +1,9 @@
+[project]
+name = "cnodes-test-support"
+version = "0.1.0"
+description = "Test support harnesses and live acceptance gates for cnodes"
+requires-python = ">=3.10"
+dependencies = [
+    "psutil>=5.9",
+    "pyyaml>=6.0",
+]

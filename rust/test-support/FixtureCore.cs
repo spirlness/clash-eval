@@ -130,10 +130,12 @@ class FixtureCore {
     }
 
     static void Respond(NetworkStream stream, string status, string body) {
-        var message = "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
-                      body.Length + "\r\n\r\n" + body;
-        var data = Encoding.UTF8.GetBytes(message);
-        stream.Write(data, 0, data.Length);
+        var bodyBytes = Encoding.UTF8.GetBytes(body);
+        var header = "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+                     bodyBytes.Length + "\r\n\r\n";
+        var headerBytes = Encoding.ASCII.GetBytes(header);
+        stream.Write(headerBytes, 0, headerBytes.Length);
+        if (bodyBytes.Length > 0) stream.Write(bodyBytes, 0, bodyBytes.Length);
     }
 
     static void Event(params string[] parts) {

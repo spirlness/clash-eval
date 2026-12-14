@@ -17,21 +17,54 @@ const nodes = Array.from({ length: samples }, (_, i) => ({
   type: 'hysteria2', password: 'test', _best: 200 + i, _exit: 'US',
 }));
 let tun = true;
+let mode = 'global';
+let globalNow = 'DIRECT';
+let reloads = 0;
 let writes = [];
 const controller = http.createServer(async (req, res) => {
-  if(req.url==='/source'){
-    res.writeHead(200);res.end('proxies: '+JSON.stringify(nodes.map(({name,type,server,port,password})=>({name,type,server,port,password}))));return;
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const rawBody = Buffer.concat(chunks).toString('utf8');
+  if (req.url === '/source') {
+    res.writeHead(200);
+    res.end('proxies: ' + JSON.stringify(nodes.map(({ name, type, server, port, password }) => ({ name, type, server, port, password }))));
+    return;
   }
-  assert.equal(req.url, '/configs');
+  if (req.url === '/configs?force=true' && req.method === 'PUT') {
+    reloads += 1;
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+  if (req.url === '/proxies/GLOBAL') {
+    if (req.method === 'PUT') {
+      globalNow = JSON.parse(rawBody).name;
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ now: globalNow }));
+    return;
+  }
+  if (req.url.startsWith('/proxies/') && req.url.includes('/delay?') && req.method === 'GET') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ delay: 120 }));
+    return;
+  }
+  assert.equal(req.url, '/configs', `Unexpected controller request: ${req.method} ${req.url}`);
   if (req.method === 'PATCH') {
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const next = JSON.parse(Buffer.concat(chunks)).tun.enable;
-    writes.push(next);
-    tun = next;
+    const patch = JSON.parse(rawBody);
+    if (patch.tun && typeof patch.tun.enable === 'boolean') {
+      writes.push(patch.tun.enable);
+      tun = patch.tun.enable;
+    }
+    if (typeof patch.mode === 'string') {
+      mode = patch.mode;
+    }
   }
-  res.writeHead(200, {'content-type': 'application/json'});
-  res.end(JSON.stringify({tun:{enable:tun}}));
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({ tun: { enable: tun }, mode }));
 });
 
 function listen(server) {
@@ -64,6 +97,12 @@ function run(exe, args, env, file) {
 function events(runDir, lane) {
   const file = path.join(runDir, lane + '.tsv');
   return fs.existsSync(file) ? fs.readFileSync(file,'utf8').trim().split(/\r?\n/).map(line => line.split('\t')) : [];
+}
+function secondaryEvents(runDir) {
+  const names = fs.readdirSync(runDir)
+    .filter(name => /^secondary\d*\.tsv$/.test(name))
+    .sort();
+  return names.flatMap(name => events(runDir, name.slice(0, -4)));
 }
 function checkClosed(rows) {
   for (const row of rows.filter(row => row[0] === 'pid')) {
@@ -105,7 +144,7 @@ async function exercise(label, exe, stage, extra = {}) {
   assert(!fs.existsSync(path.join(runDir,'tun-recovery.json')));
   assert(!fs.readdirSync(runDir).some(name => name.startsWith('scan-exit-')));
   const first = events(runDir,'primary');
-  const second = ['secondary','secondary2','secondary3','secondary4','secondary5'].flatMap(lane=>events(runDir,lane));
+  const second = secondaryEvents(runDir);
   if(extra.large) assert.equal(second.filter(r=>r[0]==='pid').length,5);
   checkClosed(first.concat(second));
   if (extra.interrupt) {
@@ -123,7 +162,9 @@ async function exercise(label, exe, stage, extra = {}) {
   assert.equal(output.length,batch.length);
   assert.deepEqual(output.map(n=>n.port),batch.map(n=>n.port));
   if (stage === 'verify') {
-    if(exe===newExe && !extra.env)assert(second.some(row=>row[0]==='begin'));
+    if (exe === newExe && !extra.env?.CNODES_FAIL_SECONDARY && !extra.env?.CNODES_FAIL_SWITCH) {
+      assert(second.some(row => row[0] === 'begin'));
+    }
     const expected = ['gstatic','google','cf'];
     if (extra.diagnostics) expected.push('github');
     for(const node of output) {
@@ -181,9 +222,9 @@ async function recovery() {
   assert(metrics.tun_ms.scan>0 && metrics.tun_ms.verify>0);
   assert.equal(JSON.parse(fs.readFileSync(path.join(folder,'checkpoint.json'))).version,2);
   assert(!JSON.stringify(metrics).includes('fixture.example'));
-  assert.deepEqual(writes,[false,true,false,true]);
+  assert.deepEqual(writes,[false,true]);
   assert.equal(await invoke(['resume'],'retry'),1,base);
-  assert.deepEqual(writes,[false,true,false,true,false,true]);
+  assert.deepEqual(writes,[false,true,false,true]);
   const stages=summary().stages;
   assert.equal(stages.filter(s=>s.name==='scan').length,1);
   assert.equal(stages.filter(s=>s.name==='verify').length,2);
@@ -192,8 +233,87 @@ async function recovery() {
   assert.equal(fs.readFileSync(subscription,'utf8'),'proxies: []\n');
   fs.appendFileSync(source,'# changed');
   assert.equal(await invoke(['resume'],'changed'),1);
-  assert.equal(writes.length,6);
+  assert.equal(writes.length,4);
   console.log(JSON.stringify({label:'checkpoint',restored:tun,scan:1,verify:2,published:false}));
+}
+
+async function applyFlow() {
+  const base = path.join(dir, 'apply');
+  fs.mkdirSync(base);
+  const runDir = path.join(base, 'runs', 'case');
+  fs.mkdirSync(runDir, { recursive: true });
+  const backups = path.join(base, 'backups');
+  const output = path.join(base, 'phone');
+  const sub = path.join(base, 'subscription.yaml');
+  const profile = path.join(base, 'profile.yaml');
+  const runtime = path.join(base, 'runtime.yaml');
+  const initialSub = [
+    'proxies:',
+    '  - name: old-node',
+    '    type: vless',
+    '    server: old.example',
+    '    port: 443',
+    '    uuid: 11111111-1111-4111-8111-111111111111',
+    'proxy-groups: []',
+    'rules:',
+    '  - MATCH,DIRECT',
+    '',
+  ].join('\n');
+  fs.writeFileSync(sub, initialSub);
+  fs.writeFileSync(profile, initialSub);
+  fs.writeFileSync(runtime, 'proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\nmode: global\ntun:\n  enable: true\n');
+
+  const verified = [
+    {
+      name: 'US01-vless-direct-0.12s',
+      type: 'vless',
+      server: 'us.example',
+      port: 443,
+      uuid: '00000000-0000-4000-8000-000000000001',
+      _https_ok: true,
+      _best: 120,
+      _exit: 'US',
+    },
+    {
+      name: 'JP01-vless-direct-0.15s',
+      type: 'vless',
+      server: 'jp.example',
+      port: 443,
+      uuid: '00000000-0000-4000-8000-000000000002',
+      _https_ok: true,
+      _best: 150,
+      _exit: 'JP',
+    },
+  ];
+  fs.writeFileSync(path.join(runDir, 'verified.json'), JSON.stringify(verified));
+
+  const cfg = path.join(base, 'settings.json');
+  const address = 'http://127.0.0.1:' + controller.address().port;
+  fs.writeFileSync(cfg, JSON.stringify({
+    paths: { coretest: path.join(base, 'core'), data: base, backup: backups, output },
+    clash: { exe: fixture, controller: address, subscription: sub, profile, runtime, tun: true },
+  }));
+  const env = { ...process.env, CNODES_ROOT: base, CNODES_FIXTURE_DIR: base, CNODES_MEASURE: '0' };
+
+  const phoneRc = await run(newExe, ['--config', cfg, 'build-phone', '--run', 'case'], env, path.join(base, 'phone.log'));
+  assert.equal(phoneRc, 0, base);
+  const currentPtr = path.join(output, '.cnodes-current');
+  assert(fs.existsSync(currentPtr), 'phone pointer missing');
+  const activeId = fs.readFileSync(currentPtr, 'utf8').trim();
+  assert(fs.existsSync(path.join(output, '.cnodes-generations', activeId, 'shadowrocket-sub.txt')));
+
+  reloads = 0;
+  const pcRc = await run(newExe, ['--config', cfg, 'build-pc', '--run', 'case', '--apply'], env, path.join(base, 'pc.log'));
+  assert.equal(pcRc, 0, base);
+  assert(reloads >= 1, 'expected controller reload during apply');
+  const subText = fs.readFileSync(sub, 'utf8');
+  assert.equal(subText, fs.readFileSync(profile, 'utf8'));
+  assert(subText.includes('us.example') && subText.includes('jp.example'));
+  const backupDirs = fs.readdirSync(backups);
+  assert.equal(backupDirs.length, 1);
+  const journal = JSON.parse(fs.readFileSync(path.join(backups, backupDirs[0], 'apply-journal.json'), 'utf8'));
+  assert.equal(journal.state, 'committed');
+  console.log(JSON.stringify({ label: 'apply-commit', reloads, state: journal.state }));
 }
 
 (async () => {
@@ -201,6 +321,7 @@ async function recovery() {
   try {
     if (process.argv.includes('--smoke')) {
       await recovery();
+      await applyFlow();
       await exercise('six-verify',newExe,'verify',{large:true,retry:true,env:{CNODES_FIXTURE_DELAY:'250'}});
       await exercise('six-scan',newExe,'scan',{large:true,env:{CNODES_FIXTURE_DELAY:'250'}});
       await exercise('verify-B',newExe,'verify',{diagnostics:true});
@@ -223,5 +344,8 @@ async function recovery() {
   } finally {
     controller.closeAllConnections();
     controller.close();
+    if (!process.exitCode && process.env.CNODES_KEEP_FIXTURE !== '1') {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }
 })().catch(err => { console.error(err); process.exitCode=1; });

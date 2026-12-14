@@ -1,4 +1,9 @@
 use super::*;
+use crate::tun::TunGuard;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const DUAL_HANDSHAKE_MIN: usize = 400;
+
 pub(super) struct Report {
     pub res: Vec<DelaySample>,
     pub handshake_ms: u128,
@@ -6,47 +11,216 @@ pub(super) struct Report {
     pub retried: usize,
     pub rescued: usize,
 }
+
+struct LaneLease<'a>(&'a CoreGuard, usize);
+
+impl Drop for LaneLease<'_> {
+    fn drop(&mut self) {
+        self.0.close_lane(self.1);
+    }
+}
+
+fn split_for_dual_core(len: usize, exit_workers: i64) -> Option<usize> {
+    (len >= DUAL_HANDSHAKE_MIN && exit_workers >= 2).then_some(len / 2)
+}
+
+/// 奇偶交错切分：把升序排列的 TCP 节点与末尾 UDP 节点均匀分配到两个临时内核，避免单核尾部集中堆积慢节点。
+fn interleave_split(nodes: &[Node]) -> (Vec<Node>, Vec<Node>) {
+    let mut left = Vec::with_capacity(nodes.len().div_ceil(2));
+    let mut right = Vec::with_capacity(nodes.len() / 2);
+    for (idx, node) in nodes.iter().enumerate() {
+        if idx % 2 == 0 {
+            left.push(node.clone());
+        } else {
+            right.push(node.clone());
+        }
+    }
+    (left, right)
+}
+
+/// 按奇偶拉链还原交错切分后的原顺序。
+fn interleave_merge<T>(left: Vec<T>, right: Vec<T>) -> Vec<T> {
+    let mut out = Vec::with_capacity(left.len() + right.len());
+    let mut left = left.into_iter();
+    let mut right = right.into_iter();
+    loop {
+        match (left.next(), right.next()) {
+            (Some(a), Some(b)) => {
+                out.push(a);
+                out.push(b);
+            }
+            (Some(a), None) => {
+                out.push(a);
+                out.extend(left);
+                break;
+            }
+            (None, Some(b)) => {
+                out.push(b);
+                out.extend(right);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_slice(
+    core_guard: &CoreGuard,
+    lane: usize,
+    nodes: &[Node],
+    workers: usize,
+    delay_timeout: u64,
+    recent: &HashSet<String>,
+    progress: &crate::progress::Progress,
+    retries: &AtomicUsize,
+    recovered: &AtomicUsize,
+) -> Result<Vec<DelaySample>> {
+    if nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers.min(nodes.len()).max(1))
+        .build()?;
+    let core = core_guard.get(lane)?;
+    let core = core.as_ref().expect("已检查内核");
+    let mut samples: Vec<DelaySample> = pool.install(|| {
+        // 逆序派发：让末尾的慢 TCP 与 UDP 节点优先进入握手池，减少尾部空转；收集后再恢复切片原序。
+        nodes
+            .par_iter()
+            .rev()
+            .map(|node| {
+                let name = node_name(node);
+                let (rounds, best) = retry_recent(
+                    node,
+                    recent,
+                    || core.delay(&name, 1, delay_timeout),
+                    retries,
+                    recovered,
+                );
+                progress.tick();
+                DelaySample {
+                    node: node.clone(),
+                    rounds,
+                    best,
+                }
+            })
+            .collect()
+    });
+    samples.reverse();
+    Ok(samples)
+}
+
+fn try_start_handshake_lane<'a>(
+    cfg: &Config,
+    run: &Run,
+    core_guard: &'a CoreGuard,
+    tun: &TunGuard,
+    nodes: &[Node],
+) -> Result<Option<LaneLease<'a>>> {
+    let profiles: Vec<Node> = nodes.iter().map(util::strip_meta).collect();
+    let started = core_guard
+        .start(1, tun, || TempCore::isolated_handshake(cfg, profiles, run))
+        .and_then(|()| {
+            let slot = core_guard.get(1)?;
+            let core = slot.as_ref().expect("已检查内核");
+            if !core.dropped().is_empty() {
+                bail!("握手辅助实例剔除了部分节点");
+            }
+            Ok(())
+        });
+    match started {
+        Ok(()) => Ok(Some(LaneLease(core_guard, 1))),
+        Err(err) => {
+            tun.ensure_active()?;
+            core_guard.close_lane(1);
+            log(format!("握手辅助内核不可用，回退单核探测：{err:#}"));
+            Ok(None)
+        }
+    }
+}
+
 pub(super) fn measure(
     cfg: &Config,
+    run: &Run,
     core_nodes: &[Node],
     core_guard: &CoreGuard,
+    tun: &TunGuard,
     recent: &HashSet<String>,
 ) -> Result<Report> {
     let delay_timeout = cfg.get_i64("scan.delay_timeout", 6000).max(0) as u64;
     let started = Instant::now();
-    let handshake_workers = cfg.concurrency()?.scan.handshake_workers.max(1);
+    let concurrency = cfg.concurrency()?;
+    let handshake_workers = concurrency.scan.handshake_workers.max(1);
     let progress = crate::progress::Progress::new("握手", core_nodes.len());
-    use std::sync::atomic::{AtomicUsize, Ordering};
     let retries = AtomicUsize::new(0);
     let recovered = AtomicUsize::new(0);
-    let first: Vec<DelaySample> = {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(handshake_workers.min(core_nodes.len()).max(1))
-            .build()?;
-        let core = core_guard.get(0)?;
-        let core = core.as_ref().expect("已检查内核");
-        pool.install(|| {
-            core_nodes
-                .par_iter()
-                .map(|node| {
-                    let name = node_name(node);
-                    let (rounds, best) = retry_recent(
-                        node,
+
+    let first: Vec<DelaySample> =
+        if split_for_dual_core(core_nodes.len(), concurrency.scan.exit_workers).is_some() {
+            let (left, right) = interleave_split(core_nodes);
+            if let Some(lease) = try_start_handshake_lane(cfg, run, core_guard, tun, &right)? {
+                let per_lane = handshake_workers.clamp(1, 96);
+                let (left_res, right_res) = std::thread::scope(|scope| {
+                    let right_handle = scope.spawn(|| {
+                        probe_slice(
+                            core_guard,
+                            1,
+                            &right,
+                            per_lane,
+                            delay_timeout,
+                            recent,
+                            &progress,
+                            &retries,
+                            &recovered,
+                        )
+                    });
+                    let left_res = probe_slice(
+                        core_guard,
+                        0,
+                        &left,
+                        per_lane,
+                        delay_timeout,
                         recent,
-                        || core.delay(&name, 1, delay_timeout),
+                        &progress,
                         &retries,
                         &recovered,
                     );
-                    progress.tick();
-                    DelaySample {
-                        node: node.clone(),
-                        rounds,
-                        best,
-                    }
-                })
-                .collect()
-        })
-    };
+                    let right_res = right_handle
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow!("握手辅助线程异常")));
+                    (left_res, right_res)
+                });
+                drop(lease);
+                interleave_merge(left_res?, right_res?)
+            } else {
+                probe_slice(
+                    core_guard,
+                    0,
+                    core_nodes,
+                    handshake_workers,
+                    delay_timeout,
+                    recent,
+                    &progress,
+                    &retries,
+                    &recovered,
+                )?
+            }
+        } else {
+            probe_slice(
+                core_guard,
+                0,
+                core_nodes,
+                handshake_workers,
+                delay_timeout,
+                recent,
+                &progress,
+                &retries,
+                &recovered,
+            )?
+        };
+
     let retried = retries.load(Ordering::Relaxed);
     let rescued = recovered.load(Ordering::Relaxed);
     log(format!("近期通过的配置握手重试 {retried}，恢复 {rescued}"));
@@ -69,7 +243,7 @@ pub(super) fn measure(
 
     // --- 复测 ---------------------------------------------------------------
     let rounds = cfg.get_i64("scan.refine_rounds", 2).max(0) as usize;
-    let refine_workers = cfg.concurrency()?.scan.refine_workers.max(1);
+    let refine_workers = concurrency.scan.refine_workers.max(1);
     let handshake_ms = started.elapsed().as_millis();
     let refine_started = Instant::now();
     let mut res: Vec<DelaySample> = if rounds == 0 || surv.is_empty() {
@@ -138,4 +312,38 @@ pub(super) fn retry_recent(
         recovered.fetch_add(1, Relaxed);
     }
     second
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_for_dual_core_respects_threshold_and_worker_limit() {
+        assert_eq!(split_for_dual_core(0, 6), None);
+        assert_eq!(split_for_dual_core(399, 6), None);
+        assert_eq!(split_for_dual_core(400, 1), None);
+        assert_eq!(split_for_dual_core(400, 2), Some(200));
+        assert_eq!(split_for_dual_core(1975, 6), Some(987));
+    }
+
+    #[test]
+    fn interleave_split_balances_fast_and_slow_nodes() {
+        let nodes: Vec<Node> = (0..7)
+            .map(|i| {
+                json!({"name": format!("m{i:04}"), "idx": i})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            })
+            .collect();
+        let (left, right) = interleave_split(&nodes);
+        let left_idx: Vec<i64> = left.iter().map(|n| n["idx"].as_i64().unwrap()).collect();
+        let right_idx: Vec<i64> = right.iter().map(|n| n["idx"].as_i64().unwrap()).collect();
+        assert_eq!(left_idx, vec![0, 2, 4, 6]);
+        assert_eq!(right_idx, vec![1, 3, 5]);
+        let merged = interleave_merge(left, right);
+        let merged_idx: Vec<i64> = merged.iter().map(|n| n["idx"].as_i64().unwrap()).collect();
+        assert_eq!(merged_idx, vec![0, 1, 2, 3, 4, 5, 6]);
+    }
 }

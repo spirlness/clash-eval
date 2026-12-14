@@ -22,11 +22,11 @@ impl Mode {
         let mut cfg = cfg.clone();
         if throughput {
             // Only scheduling limits change. Keep budgets, deadlines and eligibility intact.
-            cfg.data["fetch"]["workers"] = 16.into();
+            cfg.data["fetch"]["workers"] = 24.into();
             cfg.data["scan"]["tcp_workers"] = 256.into();
             cfg.data["scan"]["handshake_workers"] = 96.into();
             cfg.data["scan"]["refine_workers"] = 32.into();
-            cfg.data["pc"]["recheck_workers"] = 6.into();
+            cfg.data["pc"]["recheck_workers"] = 10.into();
         }
         if self == Self::Full {
             cfg.data["fetch"]["backoff"] = false.into();
@@ -90,7 +90,7 @@ fn execute(cfg: &Config, run: Run, mut cp: Checkpoint, resuming: bool) -> Result
     util::log(format!("=== 维护运行 {} ===", run.name()));
 
     if cp.throughput {
-        util::log("高并发调度：下载 16，TCP 256，握手 96，复测 32，电脑复核 6");
+        util::log("高并发调度：下载 24，TCP 256，握手 96，复测 32，电脑复核 10");
     }
     let mut summary = ops::RunSummary::new(&run, cp.apply);
     summary.preview = cp.preview;
@@ -139,7 +139,7 @@ fn execute(cfg: &Config, run: Run, mut cp: Checkpoint, resuming: bool) -> Result
 
             cp.save(cfg, &run)?;
         }
-        if !cp.scanned {
+        let verified = if !cp.scanned {
             if resuming && run.file("tcp-cache.json").exists() {
                 // Failed attempts may have left a cache without a completed scan.
                 std::fs::rename(
@@ -150,26 +150,35 @@ fn execute(cfg: &Config, run: Run, mut cp: Checkpoint, resuming: bool) -> Result
                     )),
                 )?;
             }
-            util::log("[3/6] 直连扫描");
-            let scanned = summary.stage(&run, "scan", || {
-                scan::run(
-                    cfg,
-                    &run,
-                    &ScanArgs {
-                        all: cp.mode == Mode::Full,
-                        ..Default::default()
-                    },
-                )
-            })?;
-            summary.counts.scanned = scanned.len();
-            cp.scanned = true;
-            cp.save(cfg, &run)?;
-        }
+            crate::workers::with_direct_session(cfg, |cores, tun| {
+                util::log("[3/6] 直连扫描");
+                let scanned = summary.stage(&run, "scan", || {
+                    scan::run_in_window(
+                        cfg,
+                        &run,
+                        &ScanArgs {
+                            all: cp.mode == Mode::Full,
+                            ..Default::default()
+                        },
+                        cores,
+                        tun,
+                    )
+                })?;
+                summary.counts.scanned = scanned.len();
+                cp.scanned = true;
+                cp.save(cfg, &run)?;
 
-        util::log("[4/6] 真实流量验证");
-        let verified = summary.stage(&run, "verify", || {
-            verify::run(cfg, &run, &VerifyArgs::default())
-        })?;
+                util::log("[4/6] 真实流量验证");
+                summary.stage(&run, "verify", || {
+                    verify::run_in_window(cfg, &run, &VerifyArgs::default(), cores, tun)
+                })
+            })?
+        } else {
+            util::log("[4/6] 真实流量验证");
+            summary.stage(&run, "verify", || {
+                verify::run(cfg, &run, &VerifyArgs::default())
+            })?
+        };
         summary.counts.verified = verified.len();
         summary.counts.https_ok = verified
             .iter()
@@ -263,11 +272,11 @@ mod tests {
         let mut tuned = Mode::Daily.configure(&cfg, true);
         crate::config::validate(&tuned).unwrap();
         for (section, key, value) in [
-            ("fetch", "workers", 16),
+            ("fetch", "workers", 24),
             ("scan", "tcp_workers", 256),
             ("scan", "handshake_workers", 96),
             ("scan", "refine_workers", 32),
-            ("pc", "recheck_workers", 6),
+            ("pc", "recheck_workers", 10),
         ] {
             assert_eq!(tuned.data[section][key], value);
             tuned.data[section][key] = cfg.data[section][key].clone();

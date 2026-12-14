@@ -60,7 +60,7 @@ fn ipapi_exit(client: &reqwest::blocking::Client) -> Result<Value> {
             .and_then(|text| serde_json::from_str::<Value>(&text).map_err(anyhow::Error::from));
         match parsed {
             Ok(value) => return Ok(value),
-            Err(_) if attempt == 0 => std::thread::sleep(Duration::from_secs(3)),
+            Err(_) if attempt == 0 => std::thread::sleep(Duration::from_millis(800)),
             Err(err) => return Err(err.context("出口查询重试失败")),
         }
     }
@@ -103,13 +103,8 @@ pub(super) fn probe_exits(
         nodes.len(),
         clients.len()
     ));
-    exit_pass(
-        cores,
-        tun,
-        &clients,
-        nodes.iter_mut().rev().collect(),
-        "出口",
-    )?;
+    // 传入 nodes 已按 `_best` 升序排列；不反转装栈，使 `pop()` 从尾部先派出最慢节点（LPT）。
+    exit_pass(cores, tun, &clients, nodes.iter_mut().collect(), "出口")?;
     if !cfg.concurrency()?.scan.retry_exit {
         return Ok(0);
     }
@@ -293,5 +288,20 @@ mod tests {
             assert!(nodes.iter().all(|n| !unknown_exit(n)));
             assert!(nodes[missing..].iter().all(|n| n["_exit"] == "DE"));
         }
+    }
+
+    #[test]
+    fn lpt_stack_pops_slowest_first_without_reordering_slice() {
+        let mut nodes: Vec<Node> = [100, 500, 1200]
+            .into_iter()
+            .map(|ms| json!({"_best": ms}).as_object().unwrap().clone())
+            .collect();
+        let mut stack: Vec<&mut Node> = nodes.iter_mut().collect();
+        let popped: Vec<i64> = std::iter::from_fn(|| stack.pop())
+            .map(|n| n["_best"].as_i64().unwrap())
+            .collect();
+        assert_eq!(popped, vec![1200, 500, 100]);
+        let original: Vec<i64> = nodes.iter().map(|n| n["_best"].as_i64().unwrap()).collect();
+        assert_eq!(original, vec![100, 500, 1200]);
     }
 }

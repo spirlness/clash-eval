@@ -10,6 +10,7 @@ import re
 import sys
 from pathlib import Path
 
+EXIT_DIGEST = "926df984d8f140e27da12491979ecdd866306395fbea2c35b59355ba2c84592f"
 SITES = {"gstatic": 204, "google": 204, "cf": 200}
 ORDER = ("q1A", "q2B", "q3B", "q4A")
 
@@ -78,7 +79,7 @@ def exit_check(folder, rows):
     trials = []
     frozen = (folder / "missing1A" / "pool.json").read_bytes()
     digest = hashlib.sha256(frozen).hexdigest()
-    require(digest == "926df984d8f140e27da12491979ecdd866306395fbea2c35b59355ba2c84592f",
+    require(digest == EXIT_DIGEST,
             "different historical exit cohort")
     ids = {identity(n) for n in json.loads(frozen)}
     require(len(ids) == 21 and len(rows) == 4, "missing fixed exit replay")

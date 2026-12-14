@@ -23,7 +23,7 @@ use serde_json::{json, Map, Value};
 use crate::core::TempCore;
 use crate::types::{Config, Node, Run, VerifyArgs};
 use crate::util;
-use crate::workers::{with_direct, CoreGuard};
+use crate::workers::{with_direct, write_window, CoreGuard};
 
 mod selection;
 pub use selection::select;
@@ -110,15 +110,18 @@ fn same_status(got: &Value, want: &Value) -> bool {
 // 执行验证
 // ---------------------------------------------------------------------------
 
-/// 执行验证，返回带 `_https_ok` 的样本并写 `verified.json`。
-pub fn run(cfg: &Config, run: &Run, args: &VerifyArgs) -> Result<Vec<Node>> {
+fn prepare_selection<'a>(
+    cfg: &'a Config,
+    run: &Run,
+    args: &VerifyArgs,
+) -> Result<(CheckPlan<'a>, Vec<Node>)> {
     let plan = check_plan(cfg, args.diagnostics)?;
     let scan_raw = util::read_json(&run.file("scan.json"), Value::Null)?;
     if scan_raw.is_null() {
         bail!("{} 缺少 scan.json，请先运行 `cnodes.cmd scan`", run.name());
     }
     let scan = scan_nodes(scan_raw)?;
-    let mut sel = select(cfg, &scan, args.limit);
+    let sel = select(cfg, &scan, args.limit);
     if sel.is_empty() {
         bail!("没有进入 HTTPS 验证的扫描样本");
     }
@@ -128,6 +131,27 @@ pub fn run(cfg: &Config, run: &Run, args: &VerifyArgs) -> Result<Vec<Node>> {
         sel.len(),
         sites.join(", ")
     ));
+    Ok((plan, sel))
+}
+
+/// 在已打开的共享 TUN 会话内执行验证，优先复用扫描阶段已启动的健康临时内核池。
+pub(crate) fn run_in_window(
+    cfg: &Config,
+    run: &Run,
+    args: &VerifyArgs,
+    cores: &CoreGuard,
+    tun: &crate::tun::TunGuard,
+) -> Result<Vec<Node>> {
+    let started = Instant::now();
+    let (plan, mut sel) = prepare_selection(cfg, run, args)?;
+    verify_selected(cfg, run, &mut sel, cores, tun, &plan)?;
+    write_window(run, "verify", "验证", started);
+    Ok(sel)
+}
+
+/// 执行验证，返回带 `_https_ok` 的样本并写 `verified.json`。
+pub fn run(cfg: &Config, run: &Run, args: &VerifyArgs) -> Result<Vec<Node>> {
+    let (plan, mut sel) = prepare_selection(cfg, run, args)?;
 
     with_direct(cfg, run, "verify", "验证", |cores, tun| {
         verify_selected(cfg, run, &mut sel, cores, tun, &plan)
@@ -150,6 +174,30 @@ fn scan_nodes(value: Value) -> Result<Vec<Node>> {
     Ok(nodes)
 }
 
+fn can_reuse_cores(cores: &CoreGuard, sel: &[Node]) -> Option<Vec<String>> {
+    if cores.started() == 0 || cores.failures() > 0 || cores.init_failures() > 0 {
+        return None;
+    }
+    let slot = cores.get(0).ok()?;
+    let primary = slot.as_ref()?;
+    let alive: HashSet<String> = primary
+        .nodes()
+        .iter()
+        .map(|node| util::nstr_or(node, "name", "").to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let mut seen = HashSet::with_capacity(sel.len());
+    let mut names = Vec::with_capacity(sel.len());
+    for node in sel {
+        let name = util::nstr_or(node, "name", "").to_string();
+        if name.is_empty() || !alive.contains(&name) || !seen.insert(name.clone()) {
+            return None;
+        }
+        names.push(name);
+    }
+    Some(names)
+}
+
 /// 关闭 TUN 之后的实际验证流程；任何错误都由 [`run`] 统一清理。
 fn verify_selected(
     cfg: &Config,
@@ -159,45 +207,62 @@ fn verify_selected(
     tun: &crate::tun::TunGuard,
     plan: &CheckPlan<'_>,
 ) -> Result<()> {
-    // 每个样本赋予唯一的临时名称，避免上游同名节点共用验证结果。
-    let mut work: Vec<Node> = Vec::with_capacity(sel.len());
-    let mut names = Vec::with_capacity(sel.len());
-    for (idx, node) in sel.iter().enumerate() {
-        let mut clean = util::strip_meta(node);
-        let name = format!("v{idx:04}");
-        clean.insert("name".to_string(), Value::String(name.clone()));
-        names.push(name);
-        work.push(clean);
-    }
-
     let launch_started = Instant::now();
-    cores.start(0, tun, || {
-        TempCore::new(
+    let verify_limit = i64::from(cfg.concurrency()?.verify.workers);
+    let (names, alive, clients) = if let Some(reused_names) = can_reuse_cores(cores, sel) {
+        let profiles: Vec<Node> = sel.iter().map(util::strip_meta).collect();
+        let clients = cores.reuse_or_start_clients(
             cfg,
-            work,
-            "verify",
-            &run.path,
-            &run.log_path("temp-core"),
-            false,
-        )
-    })?;
-    let profiles = cores.get(0)?.as_ref().unwrap().nodes().to_vec();
-    let alive: HashSet<_> = profiles
-        .iter()
-        .map(|node| util::nstr_or(node, "name", ""))
-        .collect();
-    let clients = cores.clients(
-        cfg,
-        run,
-        tun,
-        &profiles,
-        i64::from(cfg.concurrency()?.verify.workers),
-        build_proxy_client,
-    )?;
-    util::log(format!(
-        "临时内核校验及启动用时 {:.2}s",
-        launch_started.elapsed().as_secs_f64()
-    ));
+            run,
+            tun,
+            &profiles,
+            verify_limit,
+            build_proxy_client,
+        )?;
+        let alive: HashSet<String> = reused_names.iter().cloned().collect();
+        util::log(format!(
+            "复用扫描临时内核池（{} 个，用时 {:.2}s）",
+            clients.len(),
+            launch_started.elapsed().as_secs_f64()
+        ));
+        (reused_names, alive, clients)
+    } else {
+        if cores.started() > 0 {
+            cores.close_all();
+        }
+        // 每个样本赋予唯一的临时名称，避免上游同名节点共用验证结果。
+        let mut work: Vec<Node> = Vec::with_capacity(sel.len());
+        let mut names = Vec::with_capacity(sel.len());
+        for (idx, node) in sel.iter().enumerate() {
+            let mut clean = util::strip_meta(node);
+            let name = format!("v{idx:04}");
+            clean.insert("name".to_string(), Value::String(name.clone()));
+            names.push(name);
+            work.push(clean);
+        }
+
+        cores.start(0, tun, || {
+            TempCore::new(
+                cfg,
+                work,
+                "verify",
+                &run.path,
+                &run.log_path("temp-core"),
+                false,
+            )
+        })?;
+        let profiles = cores.get(0)?.as_ref().unwrap().nodes().to_vec();
+        let alive: HashSet<_> = profiles
+            .iter()
+            .map(|node| util::nstr_or(node, "name", "").to_string())
+            .collect();
+        let clients = cores.clients(cfg, run, tun, &profiles, verify_limit, build_proxy_client)?;
+        util::log(format!(
+            "临时内核校验及启动用时 {:.2}s",
+            launch_started.elapsed().as_secs_f64()
+        ));
+        (names, alive, clients)
+    };
 
     let lanes = clients.len();
     util::log(format!("验证内核数 {lanes}"));
@@ -210,7 +275,8 @@ fn verify_selected(
     let recovered = std::sync::atomic::AtomicUsize::new(0);
     let retry = cfg.get_bool("verify.retry_transport", true);
     let retries = std::sync::atomic::AtomicUsize::new(0);
-    let pending = Mutex::new(sel.iter_mut().enumerate().rev().collect::<Vec<_>>());
+    // LPT（最长延迟优先）排程：把高延迟或未测速节点放在栈顶优先派出，同时用 idx 倒序保持同速节点的原始次序。
+    let pending = Mutex::new(lpt_queue(sel));
     let progress = crate::progress::Progress::new("HTTPS", names.len());
     let work = |lane: usize| -> Result<()> {
         loop {
@@ -265,7 +331,9 @@ fn verify_selected(
                     })
                 })
             };
-            let (res, retried) = attempt_group(plan.require, retry, check, || tun.ensure_active())?;
+            let (res, retried) = attempt_group(plan.require, retry, RETRY_BACKOFF, check, || {
+                tun.ensure_active()
+            })?;
             if retried {
                 retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if https_ok(&res, plan.require) {
@@ -322,7 +390,7 @@ fn verify_selected(
             }
         }
     }
-    let metrics = json!({"latency_ms":crate::metrics::distribution(durations.into_inner().unwrap_or_default()),"switch_failures":cores.failures(),
+    let metrics = json!({"latency_ms":crate::metrics::distribution(durations.into_inner().unwrap_or_default()),"switch_failures":cores.failures(),"init_failures":cores.init_failures(),
         "core_rejected":rejected,"http_failures":http,"transport_failures":failures.values().sum::<usize>(),"recovered":recovered.into_inner(),"retries":retries.into_inner(),"lanes":lanes,"https_ms":checks_started.elapsed().as_millis(),
         "selected":sel.len(),"passed":ok,"transport_errors":failures});
     util::write_json(&run.file("verify-metrics.json"), &metrics)?;
@@ -342,6 +410,47 @@ fn status_of(res: &Map<String, Value>, key: &str) -> String {
         .and_then(|entry| entry.get(0))
         .map(util::value_string)
         .unwrap_or_else(|| "None".to_string())
+}
+
+fn lpt_queue(sel: &mut [Node]) -> Vec<(usize, &mut Node)> {
+    let mut queue: Vec<(usize, &mut Node)> = sel.iter_mut().enumerate().collect();
+    // 先按 LPT 弹出优先级（高延迟/未测速在前，同延迟按原始下标升序）排序，
+    // 再按小写 server 计数分配波次，避免同一上游地址在首批并发撞车。
+    queue.sort_by(|(ia, a), (ib, b)| {
+        let key = |node: &Node| {
+            let best = util::ni64_or(node, "_best", 0);
+            if best > 0 {
+                best
+            } else {
+                i64::MAX
+            }
+        };
+        key(b).cmp(&key(a)).then_with(|| ia.cmp(ib))
+    });
+    let mut seen_servers = std::collections::HashMap::<String, usize>::new();
+    let mut ranked: Vec<(usize, usize, usize, &mut Node)> = queue
+        .into_iter()
+        .enumerate()
+        .map(|(lpt_rank, (idx, node))| {
+            let server = util::nstr_or(node, "server", "")
+                .trim()
+                .to_ascii_lowercase();
+            let wave = if server.is_empty() {
+                0
+            } else {
+                let count = seen_servers.entry(server).or_insert(0);
+                let wave = *count;
+                *count += 1;
+                wave
+            };
+            (wave, lpt_rank, idx, node)
+        })
+        .collect();
+    ranked.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    ranked
+        .into_iter()
+        .map(|(_, _, idx, node)| (idx, node))
+        .collect()
 }
 
 /// 指向临时内核混合端口的 HTTP 客户端。
@@ -469,5 +578,65 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("github"));
+    }
+
+    #[test]
+    fn lpt_queue_pops_slow_and_unmeasured_nodes_first_preserving_ties() {
+        let mut nodes: Vec<Node> = [
+            json!({"name": "fast", "_best": 100}),
+            json!({"name": "slow", "_best": 900}),
+            json!({"name": "unmeasured"}),
+            json!({"name": "fast2", "_best": 100}),
+            json!({"name": "zero", "_best": 0}),
+        ]
+        .into_iter()
+        .map(|v| v.as_object().unwrap().clone())
+        .collect();
+
+        let mut queue = lpt_queue(&mut nodes);
+        let mut pop_order = Vec::new();
+        while let Some((idx, node)) = queue.pop() {
+            pop_order.push((idx, node["name"].as_str().unwrap().to_string()));
+        }
+        assert_eq!(
+            pop_order,
+            vec![
+                (2, "unmeasured".to_string()),
+                (4, "zero".to_string()),
+                (1, "slow".to_string()),
+                (0, "fast".to_string()),
+                (3, "fast2".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn lpt_queue_spreads_same_server_nodes_across_waves() {
+        let mut nodes: Vec<Node> = [
+            json!({"name": "s1-slow-a", "server": "Edge.Example.com", "_best": 3400}),
+            json!({"name": "s1-slow-b", "server": "edge.example.com", "_best": 3200}),
+            json!({"name": "s2-mid", "server": "other.example.com", "_best": 2100}),
+            json!({"name": "s1-fast", "server": "edge.example.com", "_best": 900}),
+            json!({"name": "s3-fast", "server": "third.example.com", "_best": 800}),
+        ]
+        .into_iter()
+        .map(|v| v.as_object().unwrap().clone())
+        .collect();
+
+        let mut queue = lpt_queue(&mut nodes);
+        let mut pop_order = Vec::new();
+        while let Some((idx, node)) = queue.pop() {
+            pop_order.push((idx, node["name"].as_str().unwrap().to_string()));
+        }
+        assert_eq!(
+            pop_order,
+            vec![
+                (0, "s1-slow-a".to_string()),
+                (2, "s2-mid".to_string()),
+                (4, "s3-fast".to_string()),
+                (1, "s1-slow-b".to_string()),
+                (3, "s1-fast".to_string()),
+            ]
+        );
     }
 }

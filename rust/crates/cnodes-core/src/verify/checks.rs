@@ -86,18 +86,25 @@ pub(super) fn error_name(err: &reqwest::Error) -> String {
     }
 }
 
+pub(super) const RETRY_BACKOFF: Duration = Duration::from_millis(600);
+
 /// The second attempt replaces the entire first attempt, including its successes.
 pub(super) fn attempt_group(
     required: &Value,
     retry: bool,
+    backoff: Duration,
     mut attempt: impl FnMut() -> Map<String, Value>,
-    ensure_active: impl FnOnce() -> Result<()>,
+    mut ensure_active: impl FnMut() -> Result<()>,
 ) -> Result<(Map<String, Value>, bool)> {
     let first = attempt();
     if !retry || !retryable(&first, required) {
         return Ok((first, false));
     }
     ensure_active()?;
+    if !backoff.is_zero() {
+        std::thread::sleep(backoff);
+        ensure_active()?;
+    }
     Ok((attempt(), true))
 }
 #[cfg(test)]
@@ -115,6 +122,7 @@ mod tests {
             let (result, retried) = attempt_group(
                 &required,
                 true,
+                Duration::ZERO,
                 || responses.next().unwrap().as_object().unwrap().clone(),
                 || Ok(()),
             )
@@ -128,11 +136,47 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        assert!(attempt_group(&required, true, failed, || bail!("cancelled")).is_err());
         assert!(
-            !attempt_group(&required, false, failed, || panic!())
+            attempt_group(&required, true, Duration::ZERO, failed, || bail!(
+                "cancelled"
+            ))
+            .is_err()
+        );
+        assert!(
+            !attempt_group(&required, false, Duration::ZERO, failed, || panic!())
                 .unwrap()
                 .1
         );
+    }
+
+    #[test]
+    fn backoff_rechecks_cancellation_before_second_attempt() {
+        let required = json!({"a":204,"b":200});
+        let mut attempts = 0usize;
+        let mut checks = 0usize;
+        let err = attempt_group(
+            &required,
+            true,
+            Duration::from_millis(5),
+            || {
+                attempts += 1;
+                json!({"a":[0,"TimeoutError"],"b":[200,4]})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            },
+            || {
+                checks += 1;
+                if checks == 1 {
+                    Ok(())
+                } else {
+                    bail!("cancelled during backoff")
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled during backoff"));
+        assert_eq!(attempts, 1);
+        assert_eq!(checks, 2);
     }
 }

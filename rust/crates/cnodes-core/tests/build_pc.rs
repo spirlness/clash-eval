@@ -144,6 +144,7 @@ fn build_recovers_pending_transaction_even_on_dry_run() {
 /// dry-run 端到端用例：准备一份最小 verified.json + subscription.yaml，断言 preview
 /// 落盘且含 proxies。`fix_subscription` 会真实调用本机 `mihomo -t`（节点合法，应一次通过）。
 #[test]
+#[ignore = "需要本机 mihomo 与 Country.mmdb"]
 fn build_dry_run_writes_preview() {
     let tmp = TempDir::new().unwrap();
     let run = temp_run(&tmp);
@@ -173,7 +174,12 @@ fn build_dry_run_writes_preview() {
     let mut cfg = test_config(tmp.path());
     set_subscription(&mut cfg, &sub);
 
+    if let Ok(exe) = std::env::var("CNODES_TEST_MIHOMO") {
+        cfg.data["clash"]["exe"] = exe.into();
+    }
+    let before = fs::read(&sub).unwrap();
     let info = build_pc::build(&cfg, &run, &BuildPcArgs::default()).expect("dry-run 必须成功");
+    assert_eq!(fs::read(&sub).unwrap(), before);
     assert_eq!(info.surv, 1);
     assert!(run.file("pc-preview.yaml").exists(), "dry-run 应写出预览");
 

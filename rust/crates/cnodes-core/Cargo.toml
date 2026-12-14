@@ -8,6 +8,7 @@ description = "免费节点流水线核心库（Rust 对等实现）"
 
 [dependencies]
 ring = "0.17"
+socket2 = "0.6"
 anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true
@@ -31,4 +32,4 @@ zip.workspace = true
 [dev-dependencies]
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_ProcessStatus"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Threading", "Win32_System_ProcessStatus"] }

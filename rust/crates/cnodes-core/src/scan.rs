@@ -34,7 +34,7 @@ use crate::types::{Config, Node, Run, ScanArgs};
 use crate::util::{
     self, endpoint_key, identity_key, log, nbool, nstr, read_json, value_string, write_json,
 };
-use crate::workers::{with_direct, CoreGuard};
+use crate::workers::{with_direct, write_window, CoreGuard};
 
 /// 走 UDP 的协议：不做 TCP 握手，直接塞进临时内核。
 const UDP_TYPES: [&str; 2] = ["hysteria2", "tuic"];
@@ -272,8 +272,15 @@ struct DelaySample {
     best: i64,
 }
 
-/// 执行扫描，返回可用节点并写 `scan.json`。
-pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
+struct PreparedCandidates {
+    tcp_c: Vec<Node>,
+    udp_c: Vec<Node>,
+    recent: HashSet<String>,
+    raw_candidates: usize,
+}
+
+/// 准备扫描候选（读取订阅、清洗、预算分配、拆分 TCP/UDP），不触碰 TUN。
+fn prepare_candidates(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<PreparedCandidates> {
     let subscription = load_subscription(cfg, args.no_sub)?;
     let cands = collect_candidates(run_dir, args, &subscription)?;
     log(format!("候选 {} 条", cands.len()));
@@ -331,16 +338,50 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
     }
     let (udp_c, tcp_c): (Vec<_>, Vec<_>) = cleaned.into_iter().partition(is_udp);
     log(format!("清洗后 TCP {} + UDP {}", tcp_c.len(), udp_c.len()));
+    Ok(PreparedCandidates {
+        tcp_c,
+        udp_c,
+        recent,
+        raw_candidates,
+    })
+}
+
+/// 在已打开的共享 TUN 会话内执行扫描并保留临时内核池供后续阶段复用。
+pub(crate) fn run_in_window(
+    cfg: &Config,
+    run_dir: &Run,
+    args: &ScanArgs,
+    cores: &CoreGuard,
+    tun: &crate::tun::TunGuard,
+) -> Result<Vec<Node>> {
+    let started = Instant::now();
+    let prepared = prepare_candidates(cfg, run_dir, args)?;
+    let result = scan_with_tun(
+        cfg,
+        run_dir,
+        &prepared.tcp_c,
+        &prepared.udp_c,
+        cores,
+        tun,
+        (&prepared.recent, prepared.raw_candidates),
+    );
+    write_window(run_dir, "scan", "扫描", started);
+    result
+}
+
+/// 执行扫描，返回可用节点并写 `scan.json`。
+pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
+    let prepared = prepare_candidates(cfg, run_dir, args)?;
 
     with_direct(cfg, run_dir, "scan", "扫描", |cores, tun| {
         scan_with_tun(
             cfg,
             run_dir,
-            &tcp_c,
-            &udp_c,
+            &prepared.tcp_c,
+            &prepared.udp_c,
             cores,
             tun,
-            (&recent, raw_candidates),
+            (&prepared.recent, prepared.raw_candidates),
         )
     })
 }
@@ -380,17 +421,9 @@ fn scan_with_tun(
     let probes: Vec<(&str, net::TcpProbe)> = if todo.is_empty() {
         Vec::new()
     } else {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(tcp_workers.min(todo.len()))
-            .build()?;
-        pool.install(|| {
-            todo.par_iter()
-                .map(|(key, node)| {
-                    let probe = net::tcp_probe_timed(node, tcp_timeout, &dns);
-                    progress.tick();
-                    (key.as_str(), probe)
-                })
-                .collect()
+        let todo_refs: Vec<(&str, &Node)> = todo.iter().map(|(k, n)| (k.as_str(), *n)).collect();
+        net::tcp_probe_batch(&todo_refs, tcp_timeout, &dns, tcp_workers, &|| {
+            progress.tick()
         })
     };
     let latency = crate::metrics::distribution(
@@ -455,7 +488,8 @@ fn scan_with_tun(
         log("没有可达候选，本次扫描为空");
         let empty = json!({"candidates":tcp_c.len()+udp_c.len(),"raw_candidates":raw_candidates,
             "tcp_ms":tcp_ms,"tcp_attempts":todo.len(),"tcp_passed":fresh.len(),"passed":0,
-            "tcp_workers":tcp_workers.min(todo.len()),"latency_ms":latency,"unknown_exits":0});
+            "tcp_workers":tcp_workers.min(todo.len()),"latency_ms":latency,"unknown_exits":0,
+            "init_failures":0});
         write_json(&run_dir.file("scan-metrics.json"), &empty)?;
         write_json(&run_dir.file("scan.json"), &Value::Array(Vec::new()))?;
         return Ok(Vec::new());
@@ -500,7 +534,7 @@ fn scan_with_tun(
         refine_ms,
         retried,
         rescued,
-    } = handshake::measure(cfg, &core_nodes, core_guard, recent)?;
+    } = handshake::measure(cfg, run_dir, &core_nodes, core_guard, tun, recent)?;
     let handshake_passed = res.len();
     let handshake_latency = crate::metrics::distribution(
         res.iter()
@@ -576,7 +610,7 @@ fn scan_with_tun(
         "raw_candidates":raw_candidates,"tcp_workers":tcp_workers.min(todo.len()),"latency_ms":latency,
         "cache_hits":tcp_c.iter().map(cache_key).filter(|k|cache.contains_key(k)).collect::<HashSet<_>>().len(),
         "handshake_workers":cfg.concurrency()?.scan.handshake_workers.min(core_nodes.len()),"refine_workers":cfg.concurrency()?.scan.refine_workers.min(handshake_passed),
-        "exit_workers":core_guard.started(),"switch_failures":core_guard.failures(),
+        "exit_workers":core_guard.started(),"switch_failures":core_guard.failures(),"init_failures":core_guard.init_failures(),
         "tcp_ms":tcp_ms,"tcp_attempts":todo.len(),"tcp_passed":fresh.len(),
         "resolve_thread_ms":resolve_time.as_millis(),"connect_thread_ms":connect_time.as_millis(),
         "core_ms":launch_ms,"handshake_ms":handshake_ms,"refine_ms":refine_ms,

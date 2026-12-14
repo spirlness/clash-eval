@@ -150,3 +150,42 @@ impl Drop for TunGuard {
         self.restore_or_log();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config;
+    use serde_json::json;
+
+    #[test]
+    fn recover_pending_rejects_mismatched_controller() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let journal_path = data_dir.join("tun-recovery.json");
+        std::fs::write(
+            &journal_path,
+            serde_json::to_vec(&json!({
+                "controller": "http://127.0.0.1:9999",
+                "enabled": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut data = config::defaults();
+        data["clash"]["controller"] = json!("http://127.0.0.1:19999");
+        let cfg = Config {
+            data,
+            source: None,
+            root: tmp.path().to_path_buf(),
+        };
+
+        let err = recover_pending(&cfg).expect_err("跨控制器恢复记录必须被拒绝");
+        assert!(
+            err.to_string().contains("其他 Clash 控制器"),
+            "错误消息应指出控制器不匹配：{err}"
+        );
+        assert!(journal_path.exists(), "拒绝后必须保留原恢复记录");
+    }
+}

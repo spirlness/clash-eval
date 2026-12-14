@@ -45,8 +45,9 @@ pub fn fetch_all(
     outdir: &Path,
     workers: Option<usize>,
 ) -> Result<FetchStats> {
+    let clients = net::FetchClients::new(cfg, None);
     fetch_all_with(cfg, sources, outdir, workers, |url, directory, limit| {
-        net::fetch_file(url, cfg, directory, limit)
+        clients.fetch_file(url, directory, limit)
     })
 }
 

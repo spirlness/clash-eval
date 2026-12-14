@@ -20,3 +20,7 @@ target/
 # 本机 Claude 设置与 worktree hook（仅本机生效）
 .claude/settings.local.json
 .claude/hooks/
+
+# Python
+__pycache__/
+*.pyc

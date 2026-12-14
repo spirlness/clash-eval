@@ -21,31 +21,14 @@ fn fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// `Country.mmdb` 的候选位置：环境变量 → 主检出相对路径 → 本机默认路径。
-fn mmdb_candidates() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Some(path) = std::env::var_os("CNODES_TEST_COUNTRY_MMDB") {
-        paths.push(PathBuf::from(path));
-    }
-    paths.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../coretest/Country.mmdb"));
-    paths.push(PathBuf::from(
-        r"F:\Documents\clash-eval\coretest\Country.mmdb",
-    ));
-    paths
-}
-
 fn prepare_coretest_dir(dir: &Path) {
-    std::fs::create_dir_all(dir).expect("创建 coretest 临时目录");
-    let target = dir.join("Country.mmdb");
-    if target.exists() {
-        return;
-    }
-    for candidate in mmdb_candidates() {
-        if candidate.exists() {
-            std::fs::copy(&candidate, &target).expect("复制 Country.mmdb");
-            return;
-        }
-    }
+    let source = std::env::var_os("CNODES_TEST_COUNTRY_MMDB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../coretest/Country.mmdb")
+        });
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::copy(source, dir.join("Country.mmdb")).expect("Full requires Country.mmdb");
 }
 
 /// 同时预留 `count` 个互不相同的本地端口，返回后即刻释放。
@@ -63,7 +46,8 @@ fn free_ports(count: usize) -> Vec<u16> {
 
 fn test_config(root: &Path, port: u16, mixed_port: u16) -> Config {
     let mut data = config::defaults();
-    data["clash"]["exe"] = json!(MIHOMO);
+    data["clash"]["exe"] =
+        json!(std::env::var("CNODES_TEST_MIHOMO").unwrap_or_else(|_| MIHOMO.into()));
     data["paths"]["coretest"] = json!(root.join("coretest").to_string_lossy());
     data["temp_core"]["port"] = json!(port);
     data["temp_core"]["mixed_port"] = json!(mixed_port);
@@ -79,6 +63,20 @@ fn socks_node(name: &str, port: u16) -> Node {
         .as_object()
         .cloned()
         .expect("节点必须是对象")
+}
+
+fn wait_port_open(port: u16, timeout: Duration) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let deadline = Instant::now() + timeout;
+    loop {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn wait_port_closed(port: u16, timeout: Duration) -> bool {
@@ -230,6 +228,7 @@ fn fix_subscription_round_limit_errors() {
 
 /// E2E：`fix_subscription` 用 `mihomo -t` 删除非法节点、同步分组，最终配置通过校验。
 #[test]
+#[ignore = "需要本机 mihomo 与 Country.mmdb"]
 fn fix_subscription_drops_invalid_proxy_and_groups() {
     let tmp = tempfile::tempdir().expect("临时目录");
     let ports = free_ports(2);
@@ -267,6 +266,7 @@ fn fix_subscription_drops_invalid_proxy_and_groups() {
 
 /// E2E：临时内核 prepare 剔除非法节点 → 启动 → `/version` → delay → close 后进程退出。
 #[test]
+#[ignore = "需要本机 mihomo 与 Country.mmdb"]
 fn temp_core_prepares_starts_serves_api_and_closes() {
     let tmp = tempfile::tempdir().expect("临时目录");
     prepare_coretest_dir(&tmp.path().join("coretest"));
@@ -296,6 +296,15 @@ fn temp_core_prepares_starts_serves_api_and_closes() {
         "/version 响应缺少 version：{version}"
     );
 
+    core.api("/proxies/GLOBAL", "PUT", Some(&json!({"name":"ok"})), None)
+        .unwrap();
+    let current: Value =
+        serde_json::from_str(&core.api("/proxies/GLOBAL", "GET", None, None).unwrap()).unwrap();
+    assert_eq!(current["now"], "ok");
+    assert!(
+        wait_port_open(mixed_port, Duration::from_secs(5)),
+        "启动后混合端口 {mixed_port} 未就绪"
+    );
     let (delays, best) = core.delay("ok", 1, 1000);
     assert_eq!(delays.len(), 1);
     assert_eq!(best, -1, "不可达节点的延迟应为 -1：{delays:?}");

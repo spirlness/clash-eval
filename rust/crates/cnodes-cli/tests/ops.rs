@@ -4,15 +4,47 @@
 
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use cnodes_core::ops::{self, RunSummary};
 use cnodes_core::types::Run;
 
 static MAINTENANCE_TEST: Mutex<()> = Mutex::new(());
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn take(&mut self) -> Child {
+        self.0.take().expect("子进程已被移交")
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+struct ServerGuard {
+    server: Arc<tiny_http::Server>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        self.server.unblock();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
 
 fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_cnodes"))
@@ -113,6 +145,10 @@ fn active_scan_blocks_other_cli_and_failed_tun_restore_is_retried() {
             }
         })
     };
+    let mut guard = ServerGuard {
+        server: Arc::clone(&server),
+        worker: Some(worker),
+    };
     let command = || {
         let mut command = binary();
         command
@@ -121,18 +157,20 @@ fn active_scan_blocks_other_cli_and_failed_tun_restore_is_retried() {
             .arg(&conf);
         command
     };
-    let mut scan = command()
-        .args(["scan", "--no-sub", "--run"])
-        .arg(&run)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut scan_guard = ChildGuard(Some(
+        command()
+            .args(["scan", "--no-sub", "--run"])
+            .arg(&run)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
     for _ in 0..100 {
         if disabled_rx.recv_timeout(Duration::from_millis(100)).is_ok() {
             break;
         }
-        if scan.try_wait().unwrap().is_some() {
-            let out = scan.wait_with_output().unwrap();
+        if scan_guard.0.as_mut().unwrap().try_wait().unwrap().is_some() {
+            let out = scan_guard.take().wait_with_output().unwrap();
             panic!(
                 "mock scan exited before TUN change: {}",
                 String::from_utf8_lossy(&out.stdout)
@@ -154,7 +192,7 @@ fn active_scan_blocks_other_cli_and_failed_tun_restore_is_retried() {
     assert!(String::from_utf8_lossy(&competing.stdout).contains("另一个 cnodes 进程"));
     assert!(!run.join("logs/build-pc.log").exists());
 
-    let failed = scan.wait_with_output().unwrap();
+    let failed = scan_guard.take().wait_with_output().unwrap();
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stdout).contains("TUN 恢复失败"));
     let journal = root.path().join("data/tun-recovery.json");
@@ -172,8 +210,91 @@ fn active_scan_blocks_other_cli_and_failed_tun_restore_is_retried() {
     assert!(enabled.load(Ordering::SeqCst));
     assert!(!journal.exists());
 
-    server.unblock();
-    worker.join().unwrap();
+    guard.server.unblock();
+    guard.worker.take().unwrap().join().unwrap();
+}
+
+#[test]
+fn scan_aborts_when_control_probe_is_too_fast_and_restores_tun() {
+    let _serial = MAINTENANCE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let probe_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let probe_addr = probe_listener.local_addr().unwrap();
+    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+    let conf = root.path().join("settings.yaml");
+    std::fs::write(
+        &conf,
+        format!(
+            "clash:\n  controller: http://{}\nnetwork:\n  control_min_ms: 1500\n  control_target: {}\n",
+            server.server_addr(),
+            probe_addr
+        ),
+    )
+    .unwrap();
+    let run = root.path().join("run");
+    std::fs::create_dir(&run).unwrap();
+    std::fs::write(run.join("pool.json"), "[]").unwrap();
+
+    let enabled = Arc::new(AtomicBool::new(true));
+    let writes = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let worker = {
+        let server = Arc::clone(&server);
+        let enabled = Arc::clone(&enabled);
+        let writes = Arc::clone(&writes);
+        std::thread::spawn(move || {
+            while let Ok(mut request) = server.recv() {
+                assert_eq!(request.url(), "/configs");
+                if request.method() == &tiny_http::Method::Get {
+                    let on = enabled.load(Ordering::SeqCst);
+                    request
+                        .respond(tiny_http::Response::from_string(format!(
+                            r#"{{"tun":{{"enable":{on}}}}}"#
+                        )))
+                        .unwrap();
+                } else {
+                    let mut body = String::new();
+                    request.as_reader().read_to_string(&mut body).unwrap();
+                    let on = body.contains("true");
+                    enabled.store(on, Ordering::SeqCst);
+                    writes.lock().unwrap().push(on);
+                    request.respond(tiny_http::Response::empty(204)).unwrap();
+                }
+            }
+        })
+    };
+    let mut guard = ServerGuard {
+        server: Arc::clone(&server),
+        worker: Some(worker),
+    };
+
+    let output = binary()
+        .env("CNODES_ROOT", root.path())
+        .args(["--config"])
+        .arg(&conf)
+        .args(["scan", "--no-sub", "--run"])
+        .arg(&run)
+        .output()
+        .unwrap();
+    guard.server.unblock();
+    guard.worker.take().unwrap().join().unwrap();
+    drop(probe_listener);
+
+    assert!(!output.status.success(), "控制探测过快时必须中止扫描");
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("控制探测过快") || combined.contains("已中止"),
+        "输出应指出控制探测过快中止：{combined}"
+    );
+    assert_eq!(*writes.lock().unwrap(), vec![false, true]);
+    assert!(enabled.load(Ordering::SeqCst), "中止后必须恢复 TUN 原状态");
+    assert!(
+        !root.path().join("data/tun-recovery.json").exists(),
+        "TUN 恢复成功后应清除 tun-recovery.json"
+    );
 }
 
 #[test]

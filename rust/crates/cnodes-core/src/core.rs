@@ -282,31 +282,37 @@ pub fn fix_subscription(
         if ok {
             return Ok(dropped);
         }
-        let Some(idx) = proxy_index(&msg) else {
-            bail!("配置校验失败且无法定位节点：\n{}", tail_chars(&msg, 1500));
-        };
-        let available = proxy_array(data).len();
-        if idx >= available {
-            bail!(
-                "内核报错索引越界 {idx}/{available}：\n{}",
-                tail_chars(&msg, 800)
-            );
-        }
-        let victim = remove_proxy(data, idx);
-        let name = victim
-            .get("name")
-            .map(value_string)
-            .unwrap_or_else(|| format!("#{idx}"));
-        log(format!(
-            "  剔除内核拒绝节点 {name} ({} {}:{})",
-            field_string(&victim, "type"),
-            field_string(&victim, "server"),
-            field_string(&victim, "port")
-        ));
-        dropped.push(name.clone());
-        prune_groups(data, &name);
+        let name = apply_drop_from_error(data, &msg)?;
+        dropped.push(name);
     }
     bail!("剔除节点超过上限，配置仍有错误")
+}
+
+/// 根据 `-t` 报错输出里的 `proxy N:` 索引剔除节点并同步清理分组。
+fn apply_drop_from_error(data: &mut Value, msg: &str) -> Result<String> {
+    let Some(idx) = proxy_index(msg) else {
+        bail!("配置校验失败且无法定位节点：\n{}", tail_chars(msg, 1500));
+    };
+    let available = proxy_array(data).len();
+    if idx >= available {
+        bail!(
+            "内核报错索引越界 {idx}/{available}：\n{}",
+            tail_chars(msg, 800)
+        );
+    }
+    let victim = remove_proxy(data, idx);
+    let name = victim
+        .get("name")
+        .map(value_string)
+        .unwrap_or_else(|| format!("#{idx}"));
+    log(format!(
+        "  剔除内核拒绝节点 {name} ({} {}:{})",
+        field_string(&victim, "type"),
+        field_string(&victim, "server"),
+        field_string(&victim, "port")
+    ));
+    prune_groups(data, &name);
+    Ok(name)
 }
 
 /// 从内核输出里解析报错的节点索引。
@@ -439,8 +445,35 @@ impl TempCore {
         run: &crate::types::Run,
         lane: usize,
     ) -> Result<Self> {
+        Self::isolated_with(
+            cfg,
+            nodes,
+            run,
+            "scan-exit-",
+            &format!("scan-exit-{lane}"),
+            &format!("temp-core-exit-{lane}"),
+        )
+    }
+
+    /// 首轮握手分片用的临时辅助实例，使用独立前缀与日志名，测完即关。
+    pub(crate) fn isolated_handshake(
+        cfg: &Config,
+        nodes: Vec<Node>,
+        run: &crate::types::Run,
+    ) -> Result<Self> {
+        Self::isolated_with(cfg, nodes, run, "scan-hs-", "scan-hs", "temp-core-hs")
+    }
+
+    fn isolated_with(
+        cfg: &Config,
+        nodes: Vec<Node>,
+        run: &crate::types::Run,
+        prefix: &str,
+        tag: &str,
+        log_name: &str,
+    ) -> Result<Self> {
         let home = tempfile::Builder::new()
-            .prefix("scan-exit-")
+            .prefix(prefix)
             .tempdir_in(&run.path)?;
         if let Ok(source) = cfg.path("paths.coretest", Some("coretest")) {
             let mmdb = source.join("Country.mmdb");
@@ -462,9 +495,9 @@ impl TempCore {
         let mut core = Self::new(
             &cfg,
             nodes,
-            &format!("scan-exit-{lane}"),
+            tag,
             home.path(),
-            &run.log_path(&format!("temp-core-exit-{lane}")),
+            &run.log_path(log_name),
             false,
         )?;
         core._private_home = Some(home);
@@ -709,5 +742,62 @@ fn wait_briefly(child: &mut Child, timeout: Duration) -> bool {
             return false;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_index_parses_zero_based_indices() {
+        assert_eq!(proxy_index("proxy 0: invalid server"), Some(0));
+        assert_eq!(
+            proxy_index("time=12:00 level=error msg=\"Parse config error: proxy 12: unsupport proxy type: nope\""),
+            Some(12)
+        );
+        assert_eq!(proxy_index("dial tcp timeout without proxy index"), None);
+    }
+
+    #[test]
+    fn prune_groups_removes_member_empty_groups_and_dangling_refs() {
+        let mut data = json!({
+            "proxies": [{"name": "good"}],
+            "proxy-groups": [
+                {"name": "OnlyBad", "type": "select", "proxies": ["bad"]},
+                {"name": "Main", "type": "select", "proxies": ["good", "bad", "OnlyBad"]}
+            ]
+        });
+        prune_groups(&mut data, "bad");
+        let groups = data["proxy-groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["name"], json!("Main"));
+        assert_eq!(groups[0]["proxies"], json!(["good"]));
+    }
+
+    #[test]
+    fn apply_drop_from_error_handles_valid_missing_and_oob_indices() {
+        let mut data = json!({
+            "proxies": [
+                {"name": "n0", "type": "socks5", "server": "1.1.1.1", "port": 1080},
+                {"name": "n1", "type": "nope", "server": "2.2.2.2", "port": 1080}
+            ],
+            "proxy-groups": [
+                {"name": "OnlyN1", "type": "select", "proxies": ["n1"]},
+                {"name": "GLOBAL", "type": "select", "proxies": ["n0", "n1", "OnlyN1"]}
+            ]
+        });
+
+        let dropped = apply_drop_from_error(&mut data, "proxy 1: unsupport proxy type").unwrap();
+        assert_eq!(dropped, "n1");
+        assert_eq!(data["proxies"].as_array().unwrap().len(), 1);
+        assert_eq!(data["proxy-groups"].as_array().unwrap().len(), 1);
+        assert_eq!(data["proxy-groups"][0]["proxies"], json!(["n0"]));
+
+        let err = apply_drop_from_error(&mut data, "proxy 5: out of bounds").unwrap_err();
+        assert!(err.to_string().contains("越界 5/1"), "{err}");
+
+        let err = apply_drop_from_error(&mut data, "yaml syntax error").unwrap_err();
+        assert!(err.to_string().contains("无法定位节点"), "{err}");
     }
 }
