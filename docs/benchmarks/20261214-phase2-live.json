@@ -1,0 +1,191 @@
+{
+  "accepted": true,
+  "gates": {
+    "baseline_nonempty": true,
+    "no_count_loss": true,
+    "stable_nodes_retained": true,
+    "stable_regions_retained": true,
+    "stable_exits_retained": true,
+    "under_420_seconds": true
+  },
+  "seconds": 304.942,
+  "exit_replay": {
+    "detected": [
+      14,
+      15,
+      15,
+      13
+    ],
+    "stable": 12,
+    "retained": 12,
+    "fixed_sha256": "926df984d8f140e27da12491979ecdd866306395fbea2c35b59355ba2c84592f"
+  },
+  "stages_ms": {
+    "recover": 0,
+    "prepare": 1,
+    "fetch": 19473,
+    "pool": 1650,
+    "scan": 179318,
+    "verify": 76219,
+    "phone": 151,
+    "pc": 27785
+  },
+  "counts": {
+    "fetched_ok": 58,
+    "fetched_fail": 19,
+    "fetched_bytes": 23570808,
+    "pool_new": 18692,
+    "pool_union": 39953,
+    "scanned": 83,
+    "verified": 65,
+    "https_ok": 60,
+    "phone_nodes": 7,
+    "online_nodes": 26
+  },
+  "regions": [
+    "DE",
+    "FI",
+    "GB",
+    "HK",
+    "JP",
+    "KR",
+    "NL",
+    "SE",
+    "US"
+  ],
+  "peak_mib": 508.64,
+  "fixed": 30,
+  "order": "ABBA",
+  "passed": [
+    27,
+    29,
+    29,
+    26
+  ],
+  "stable": 25,
+  "retained": 25,
+  "fixed_regions": [
+    [
+      "DE",
+      "FI",
+      "HK",
+      "JP",
+      "KR",
+      "NL",
+      "SE",
+      "US"
+    ],
+    [
+      "DE",
+      "FI",
+      "GB",
+      "HK",
+      "JP",
+      "KR",
+      "NL",
+      "SE",
+      "US"
+    ],
+    [
+      "DE",
+      "FI",
+      "GB",
+      "HK",
+      "JP",
+      "KR",
+      "NL",
+      "SE",
+      "US"
+    ],
+    [
+      "DE",
+      "GB",
+      "HK",
+      "JP",
+      "KR",
+      "NL",
+      "SE",
+      "US"
+    ]
+  ],
+  "verify_s": [
+    59.291,
+    40.578,
+    35.56,
+    60.65
+  ],
+  "binaries": {
+    "A": "2d8d000ba7c8d0f936ba4ecbd1d8610202a985322e9553921e6040ab0f7c3547",
+    "B": "1abaf735a71185e1d57ecdeb2aa0fc03969a3b7aff7b32b468be5cf62001e48c"
+  },
+  "controller_restored": true,
+  "mihomo_sha256": "0b4c7353057a78de8a09db445351aadec7d72a4f48adc7d99691f3c5ff74d3da",
+  "country_db_sha256": "f604d54eb3d5a6fdab9747c0c62f0b489134b6d94df9e9eb20f1c5e2a537dbfa",
+  "scan": {
+    "retried_handshakes": 6,
+    "recovered_handshakes": 2,
+    "exit_retries": 5,
+    "unknown_exits": 3,
+    "handshake_latency_ms": {
+      "count": 83,
+      "p50": 1774,
+      "p90": 3897,
+      "p95": 4121,
+      "p99": 5544
+    },
+    "handshake_attempts": 1964,
+    "handshake_passed": 83,
+    "rejected_by_core": 1,
+    "raw_candidates": 20754,
+    "tcp_workers": 256,
+    "latency_ms": {
+      "count": 4836,
+      "p50": 2207,
+      "p90": 2215,
+      "p95": 2454,
+      "p99": 3443
+    },
+    "cache_hits": 0,
+    "handshake_workers": 96,
+    "refine_workers": 32,
+    "exit_workers": 6,
+    "switch_failures": 0,
+    "init_failures": 0,
+    "tcp_ms": 43748,
+    "tcp_attempts": 4836,
+    "tcp_passed": 1412,
+    "resolve_thread_ms": 551833,
+    "connect_thread_ms": 7940418,
+    "core_ms": 1495,
+    "handshake_ms": 43278,
+    "refine_ms": 18574,
+    "exit_ms": 65729,
+    "candidates": 6144,
+    "passed": 83
+  },
+  "verification": {
+    "latency_ms": {
+      "count": 219,
+      "p50": 2008,
+      "p90": 5298,
+      "p95": 6520,
+      "p99": 8750
+    },
+    "switch_failures": 0,
+    "init_failures": 0,
+    "core_rejected": 0,
+    "http_failures": 0,
+    "transport_failures": 7,
+    "recovered": 3,
+    "retries": 8,
+    "lanes": 6,
+    "https_ms": 64570,
+    "selected": 65,
+    "passed": 60,
+    "transport_errors": {
+      "cf/URLError": 3,
+      "google/URLError": 3,
+      "gstatic/URLError": 1
+    }
+  }
+}

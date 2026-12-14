@@ -2,6 +2,7 @@
 
 在 Windows PowerShell 7 中从仓库根运行。依赖 Rust 1.88 或更新版本、rustfmt、Clippy。
 所有套件需要 Python 3.10+。Offline、CI、Full 和 Bench 还使用 Node.js 22 或更新版本及 Windows .NET Framework 4 的 csc.exe。
+`Live` 套件另需本机 `psutil` 与 `PyYAML`（已在 [rust/test-support/pyproject.toml](../rust/test-support/pyproject.toml) 声明，推荐 `uv sync --project rust/test-support` 或使用 `uv run --project rust/test-support`）。
 所有 Cargo 命令读取仓库中的锁文件。测试脚本临时隔离本机 CNODES_CONFIG、CNODES_ROOT 和编译目录设置，退出时恢复。
 避免与维护、扫描、验证或并行测试同时运行。Windows 上检测到已有维护锁时最多等待 20 分钟，超时退出，不关闭现有进程。
 
@@ -20,14 +21,15 @@ cargo test --locked --manifest-path rust\Cargo.toml -p cnodes-core checkpoint_in
 
 | 套件 | 范围 |
 | --- | --- |
-| Fast | 格式、Clippy 全目标零警告、可移植单元与集成测试 |
-| Offline | Fast、独立 release 构建、模拟控制器、故障注入及中断恢复，全程使用本机依赖缓存 |
+| Fast | 格式、Clippy 全目标零警告、Python 规则单测及全部可移植 Rust 单元与集成测试 |
+| Offline | Fast、独立 release 构建、模拟控制器（含 `build-phone` + `build-pc --apply` 提交闭环）、故障注入及中断恢复，全程使用本机依赖缓存 |
 | CI | Fast、独立 release 构建、模拟故障回放。Windows GitHub Actions 在 push、PR 或手动触发时运行 |
-| Full | 包含 CI 全部检查，另执行依赖本机 mihomo 的两个内核测试和一个电脑端预览测试 |
+| Full | 包含 CI 全部检查，另执行标记 `#[ignore]` 且依赖本机 mihomo 的两个内核测试和一个电脑端预览测试 |
 | Bench | Fast、独立 release 构建和指定基线的三轮交替对照 |
+| Live | 包含 Full、隔离沙箱路由单测（`test_live.py`）以及真实网络与基线对照验收（`live.py` + `live_gate.py`，需本机 `mihomo`、`Country.mmdb`、`psutil`、`PyYAML` 及隔离基线副本） |
 
-Fast、Offline、Bench 强制 Cargo 离线，依赖必须事先缓存。CI 允许下载构建依赖，测试仅使用回环服务。Full 使用默认安装位置的 mihomo 和 coretest/Country.mmdb，后者可以用 CNODES_TEST_COUNTRY_MMDB 指定。
-真实联网用例 ip_api_live_lookup 保持忽略。脚本每步检查退出码。只有全部通过时才可把构建标为已验证。
+Fast、Offline、Bench 强制 Cargo 离线，依赖必须事先缓存。CI 允许下载构建依赖，测试仅使用回环服务。Full 与 Live 使用默认安装位置的 mihomo 和 coretest/Country.mmdb，后者可以用 CNODES_TEST_COUNTRY_MMDB 指定。
+3 个依赖本机内核的集成测试与真实联网用例 ip_api_live_lookup 均已标 `#[ignore]`，直接执行 `cargo test --locked --workspace --manifest-path rust\Cargo.toml` 即可跑通全部可移植测试；仅 `Full` / `Live` 会通过 `--ignored` 显式运行那 3 个本机内核测试。脚本每步检查退出码。只有全部通过时才可把构建标为已验证。
 
 ## 运行隔离版本
 
@@ -69,8 +71,8 @@ fetch.backoff 默认关闭。失败后先看 history、doctor 及运行目录内
 查看 rust/target/check-Bench.json 的二进制哈希、中位数和超限阶段。Offline 的汇总及各场景记录为 check-Offline.json 和 smoke.jsonl。
 进程异常退出时以当前命令退出码为准，不能用以前的通过记录替代。CI 仅上传汇总和模拟场景数据。
 
-Rust 回环 HTTP 测试覆盖 200、204、403、429 和 500。确定性单元测试模拟先超时再成功、两次成功站点互补、取消、部分出口恢复及大面积失败。
-集成测试在临时目录中用 502 响应模拟失败，30 个出口全部失败时最多三轮，验证阶段逐个节点核对切换和请求结束事件。
+Rust 回环 HTTP 测试覆盖 200、204、403、429 和 500。确定性单元测试模拟先超时再成功、两次成功站点互补、取消、部分出口恢复、大面积失败、`-t` `proxy N:` 0-based 剔除解析以及 `tun::recover_pending` 跨控制器拒绝恢复。
+集成测试在临时目录中用 502 响应模拟失败，30 个出口全部失败时最多三轮，验证阶段逐个节点核对切换和请求结束事件；CLI 集成测试覆盖 `control_min_ms` 探测过快自动中止并恢复 TUN、跨进程维护锁拦截与恢复，以及通过模拟控制器完成 `build-phone` + `build-pc --apply` 成功提交闭环。
 离线结果不能替代下方实网验收。
 
 ## 本机回放记录 · 2026-12-13
@@ -132,3 +134,17 @@ Fast、Offline、Bench 的可移植测试各通过 181 项，排除三项依赖�
 8 项 Python 规则通过。六内核故障模拟中的出口请求 90 次，HTTPS 请求 180 次。模拟中断后两次均恢复模拟控制器的原状态。
 重算历史第 3、4、5 轮的稳定出口保留分别为 11/12、13/15、12/13，三轮全部拒收。
 本次没有实网维护或发布，历史记录不代表新版本的实网结果，不能由此认定达到 420 秒或稳定出口门槛。
+
+## Phase 1 & Phase 2 实网验收 · 2026-12-14
+
+[脱敏实测记录](benchmarks/20261214-phase2-live.json)记录了 77 源、6,144 扫描预算与隔离 `--apply` 电脑复核下的实网对比，候选程序 SHA-256 为 `1abaf735a71185e1d57ecdeb2aa0fc03969a3b7aff7b32b468be5cf62001e48c`：
+
+- **Phase 1（TCP 失败短路、`fetch` 短连接超时与客户端复用、`verify` LPT 排程、`--throughput` 并发微调）**：墙钟总耗时降至 **318.47 s**（`tcp_ms = 35.49 s`，死端口等待减半），6 项实网门禁首次全通过。
+- **Phase 2（首轮握手双核分片、`exit` 800 ms 重试间隔与 LPT 排程）**：墙钟总耗时进一步降至 **304.94 s**（峰值内存 **508.64 MiB**，较改造前 347.1 ~ 381.1 s 下降 42.2 ~ 76.2 s）；扫描通过 **83** 条、HTTPS 通过 **60** 条（覆盖 **9** 个地区）。30 固定样本 ABBA 复测通过数 `A=[27, 26]` vs `B=[29, 29]`（耗时 `A=59.29/60.65 s` vs `B=40.58/35.56 s`），21 节点历史出口稳定保留 **12 / 12**，6 项门禁全部通过。
+
+## Phase 3 实网验收 · 2026-12-14
+
+[脱敏实测记录](benchmarks/20261214-phase3-live.json)记录了 77 源、6,144 扫描预算与隔离 `--apply` 电脑复核下的 Phase 3 定版实网对比，候选程序 SHA-256 为 `5c6960d6f973d887afbec9c10e1777713788ccfd7867ea36787f90f898f497d5`：
+
+- **主要架构与稳定性改进**：Windows `WSAPoll` 非阻塞 TCP 探测（`max_inflight` 限制为 `256` 以兼顾高并发与完整召回率）、首轮握手双核交错均衡切分、扫描/验证共享 TUN 窗口与 6 核临时内核池零耗时复用（`0.00 s`），以及 `verify` 阶段 600 ms 传输重试退避与按 `server` 分波错峰排程。
+- **实测结果**：墙钟总耗时降至 **252.94 s**（峰值内存 **465.90 MiB**，较 Phase 2 的 304.94 s 再降 **52.01 s / 17.1%**，较改造前 347.1 ~ 381.1 s 累计下降 **94.2 ~ 128.1 s**）。其中 TCP 开放 **1,358 / 4,835**（`tcp_ms = 45.67 s`），扫描耗时 **157.88 s**（通过 **73** 条、`handshake_ms = 36.24 s`、`exit_ms = 55.50 s`），验证耗时 **48.71 s**（HTTPS 通过 **52 / 57** 条，覆盖 **8** 个地区，传输重试 8 次恢复 3 次）。30 固定样本 ABBA 复测通过数 `A=[27, 27]` vs `B=[28, 29]`（耗时 `A=57.32/56.41 s` vs `B=39.86/32.70 s`），稳定节点保留 **26 / 26**；21 节点历史出口稳定保留 **11 / 11**，6 项实网门禁全部通过。
