@@ -273,3 +273,10 @@ TCP 探测和缓存按端点复用。每份已选连接配置独立参与协议�
   只提供候选，必须重新 `pool → scan → verify`；入口清单与边界见 [SOURCES.md](SOURCES.md)。
 - 地区 / 配额 / 阈值：改 `config/settings.yaml`（键表见 RUNBOOK）。
 - 验证站点：先改 `verify.rs` 的 CHECKS，再改 `verify.require`。
+
+## 阶段边界和可观测性
+
+scan 分离预算、端点缓存、握手与复测、出口调度。辅助内核切换失败后，本阶段余下各轮不再派发给它。
+verify 分离抽样、站点检查和节点调度，整组重试仅保留最后一次结果。控制器直连客户端与节点代理客户端保持分离。
+pipeline/checkpoint 管理续跑指纹和版本，ops/health 汇总恢复风险，metrics 只输出已知统计字段。
+对应连接的原始身份键只在内存中比较。SHA-256 用于检测意外变动，不提供签名认证。

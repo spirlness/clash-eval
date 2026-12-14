@@ -33,8 +33,11 @@ rust/
 │   │       ├── tun.rs          # 记录、核对、恢复 TUN 原状态
 │   │       ├── core.rs         # 临时 mihomo 内核
 │   │       ├── interrupt.rs    # 进程级 Ctrl-C 分发与清理 guard
-│   │       ├── scan.rs         # 直连扫描
-│   │       ├── verify.rs       # 真实流量验证
+│   │       ├── pipeline.rs     # 维护入口和阶段编排，checkpoint 子模块负责续跑
+│   │       ├── workers.rs      # 临时内核和隔离队列
+│   │       ├── scan.rs         # 扫描入口，子模块负责预算、缓存、握手和出口
+│   │       ├── verify.rs       # 验证入口，子模块负责抽样与站点检查
+│   │       ├── metrics.rs      # 指标汇总和运行对比
 │   │       ├── select.rs       # 选点策略
 │   │       ├── build_pc.rs     # 电脑订阅构建与下发
 │   │       ├── transaction.rs  # 下发备份、原子替换与崩溃恢复
@@ -67,7 +70,7 @@ rust/
 
 ## 测试
 
-推荐从仓库根运行 `.\rust\check.ps1 -Suite Fast` 或 `.\rust\check.ps1 -Suite Full`。见[测试开发指南](../docs/TESTING.md)。
+推荐从仓库根运行 `.\rust\check.ps1 -Suite Fast` 或 `.\rust\check.ps1 -Suite Offline`。见[测试开发指南](../docs/TESTING.md)。
 
 测试样本在 `rust/fixtures/`。完整测试需要 Windows 上默认安装位置的 mihomo
 （`C:\Program Files\Clash Verge\verge-mihomo.exe`）。内核集成测试会从

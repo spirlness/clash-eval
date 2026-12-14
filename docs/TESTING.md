@@ -1,31 +1,32 @@
 # 测试与开发
 
 在 Windows PowerShell 7 中从仓库根运行。依赖 Rust 1.88 或更新版本、rustfmt、Clippy。
-CI、Full 和 Bench 还使用 Node.js 22 或更新版本及 Windows .NET Framework 4 的 csc.exe。
+所有套件需要 Python 3.10+。Offline、CI、Full 和 Bench 还使用 Node.js 22 或更新版本及 Windows .NET Framework 4 的 csc.exe。
 所有 Cargo 命令读取仓库中的锁文件。测试脚本临时隔离本机 CNODES_CONFIG、CNODES_ROOT 和编译目录设置，退出时恢复。
-避免与维护、扫描、验证或并行测试同时运行，它们共用系统维护锁。
+避免与维护、扫描、验证或并行测试同时运行。Windows 上检测到已有维护锁时最多等待 20 分钟，超时退出，不关闭现有进程。
 
 ## 开发循环
 
 1. 从 bug 或行为变化提炼一个可重放的输入，在对应模块加入单元测试。跨模块的业务契约写在 crates/cnodes-core/tests，命令退出码和文件副作用写在 crates/cnodes-cli/tests。
 2. 用最小测试复现问题，再改实现。样本使用合成凭据和保留域名，控制器使用随机回环端口。仓库中不保存真实订阅、控制器密钥和运行目录。
-3. 运行 Fast，检查工作区差异和错误路径。改动网络并发、生命周期、发布或恢复时运行 Full。性能改动另跑 Bench。
+3. 运行 Fast，检查工作区差异和错误路径。改动网络并发、生命周期、发布或恢复时运行 Offline。仅在允许本机真实内核测试时运行 Full。性能改动另跑 Bench。
 4. 记录版本、样本大小、配置、各轮原值、输出差异及无法覆盖的情况。更新配置模板和运维手册。提交前检查 git diff --check，禁止提交本机产物。
 
 ```powershell
 cargo test --locked --manifest-path rust\Cargo.toml -p cnodes-core checkpoint_invalidates
 .\rust\check.ps1 -Suite Fast
-.\rust\check.ps1 -Suite Full
+.\rust\check.ps1 -Suite Offline
 ```
 
 | 套件 | 范围 |
 | --- | --- |
 | Fast | 格式、Clippy 全目标零警告、可移植单元与集成测试 |
+| Offline | Fast、独立 release 构建、模拟控制器、故障注入及中断恢复，全程使用本机依赖缓存 |
 | CI | Fast、独立 release 构建、模拟故障回放。Windows GitHub Actions 在 push、PR 或手动触发时运行 |
 | Full | 包含 CI 全部检查，另执行依赖本机 mihomo 的两个内核测试和一个电脑端预览测试 |
 | Bench | Fast、独立 release 构建和指定基线的三轮交替对照 |
 
-Full 使用默认安装位置的 mihomo 和 coretest/Country.mmdb，后者可以用 CNODES_TEST_COUNTRY_MMDB 指定。
+Fast、Offline、Bench 强制 Cargo 离线，依赖必须事先缓存。CI 允许下载构建依赖，测试仅使用回环服务。Full 使用默认安装位置的 mihomo 和 coretest/Country.mmdb，后者可以用 CNODES_TEST_COUNTRY_MMDB 指定。
 真实联网用例 ip_api_live_lookup 保持忽略。脚本每步检查退出码。只有全部通过时才可把构建标为已验证。
 
 ## 运行隔离版本
@@ -43,9 +44,11 @@ Full 使用默认安装位置的 mihomo 和 coretest/Country.mmdb，后者可以
 ## 回放与性能判断
 
 ```powershell
-.\rust\check.ps1 -Suite Bench -Baseline .\rust\target\release\cnodes.exe -Samples 8
+.\rust\check.ps1 -Suite Bench -Baseline .\rust\target\baselines\f180d29\cnodes.exe -Samples 8
 ```
 
+省略 -Baseline 时使用本机冻结的 rust/target/baselines/f180d29/cnodes.exe。文件缺失时显式指定一份从该提交构建的独立副本。
+示例中的 release 程序仅适合与它自身版本比较。为避免程序被覆盖，请勿把 candidate/release 目录下的构建用作基线。
 基线应为已有双内核出口及同节点并行站点检查的版本。可用 8、48、160 三档样本。
 每轮请求延迟固定 550 ms，序列为 AB、BA、AB。输出位于 rust/target/benchmark.jsonl，
 A 是指定基线，B 是候选。peakMiB 每 200 ms 采样 CLI 及已启动模拟内核的合计工作集，可能漏掉短暂尖峰。采样器进程本身不计入。回放日志位于 rust/target/fixture-*。失败时先查看断言标明的运行目录。
@@ -61,6 +64,14 @@ CLI 与子进程合计工作集。若出现跨节点串用、恢复失败、未�
 辅助内核受限时设置 verify.workers 和 scan.exit_workers 为 1。复核异常时将 pc.recheck_workers 设为 1。
 fetch.backoff 默认关闭。失败后先看 history、doctor 及运行目录内的 summary.json，恢复约束见 RUNBOOK.md。
 测试期间不要使用线上 maintain --apply 代替模拟环境。
+
+当前 Bench 在相同样本上分别计算 scan 与 verify 的三轮耗时中位数。任一阶段比基线慢超过 5% 即退出失败。
+查看 rust/target/check-Bench.json 的二进制哈希、中位数和超限阶段。Offline 的汇总及各场景记录为 check-Offline.json 和 smoke.jsonl。
+进程异常退出时以当前命令退出码为准，不能用以前的通过记录替代。CI 仅上传汇总和模拟场景数据。
+
+Rust 回环 HTTP 测试覆盖 200、204、403、429 和 500。确定性单元测试模拟先超时再成功、两次成功站点互补、取消、部分出口恢复及大面积失败。
+集成测试在临时目录中用 502 响应模拟失败，30 个出口全部失败时最多三轮，验证阶段逐个节点核对切换和请求结束事件。
+离线结果不能替代下方实网验收。
 
 ## 本机回放记录 · 2026-12-13
 
@@ -106,3 +117,18 @@ if ($LASTEXITCODE -ne 0) { throw "实网验收未通过" }
 验收校验样本文件摘要，要求基线两次均能识别的所有连接在候选版至少一次也能识别出口。
 此门槛检查连接身份，不要求运营商分配的出口 IP 或地区恒定。缺少本机私有样本不能宣称此项通过。
 既有时间和 HTTPS 门槛继续生效。线上自动维护不运行此测试，验收在推广候选版本前单独执行。
+
+## 第二阶段离线验收 · 2026-12-14
+
+[脱敏实测记录](benchmarks/20261214-offline.json)包含 12 次回放、11 个模拟场景、程序哈希和工作集峰值。基线为 f180d29，候选为 dbb8378。
+两侧使用同一组 8 个合成节点、双内核、550 ms 固定响应延迟，不启用额外重试。交替顺序为 AB、BA、AB。
+
+| 命令 | 基线中位数 | 候选中位数 | 耗时变化 | 5% 上限 |
+| --- | ---: | ---: | ---: | --- |
+| scan | 10.196 s | 10.346 s | +1.48% | 通过 |
+| verify | 9.721 s | 9.722 s | +0.02% | 通过 |
+
+Fast、Offline、Bench 的可移植测试各通过 181 项，排除三项依赖本机内核的测试及一项公网测试。
+8 项 Python 规则通过。六内核故障模拟中的出口请求 90 次，HTTPS 请求 180 次。模拟中断后两次均恢复模拟控制器的原状态。
+重算历史第 3、4、5 轮的稳定出口保留分别为 11/12、13/15、12/13，三轮全部拒收。
+本次没有实网维护或发布，历史记录不代表新版本的实网结果，不能由此认定达到 420 秒或稳定出口门槛。

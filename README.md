@@ -38,6 +38,17 @@ if (-not (Test-Path config\settings.yaml)) {
 首次开发先执行 `.\rust\check.ps1 -Suite Fast`。完整验证、模拟故障、基准和独立构建见
 [测试开发指南](docs/TESTING.md)。维护模式和恢复限制见[运维手册](docs/RUNBOOK.md#维护模式和续跑)。
 
+## 运行指标
+
+```powershell
+.\cnodes-dev.cmd metrics --last 5
+.\cnodes-dev.cmd metrics --run $run
+.\cnodes-dev.cmd compare --base $before --candidate $after
+```
+
+这两个命令仅读取已有运行目录，输出 JSON，不访问控制器或手机服务。运行名来自 history。
+测试入口及验收要求见 [测试开发指南](docs/TESTING.md)。
+
 ## 命令
 
 | 命令 | 作用 | 关键参数 |

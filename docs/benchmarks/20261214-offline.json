@@ -1,0 +1,228 @@
+{
+  "suite": "Bench",
+  "candidate": "4D4952B75F0BAB61EEA4CABA70CFA581D9EDA1A41CEE0B5DF1F810170696003E",
+  "passed": true,
+  "baseline": "7DB09BC29412CFAD1A3AD73526AE0BB1810208215FD5110AB6A21536F0AC93FD",
+  "samples": 8,
+  "medians": {
+    "scan-B": 10.3464988,
+    "verify-B": 9.722301900000005,
+    "verify-A": 9.7205007,
+    "scan-A": 10.195690699999998
+  },
+  "regressions": [],
+  "baseline_commit": "f180d29",
+  "candidate_commit": "dbb8378",
+  "measurements": [
+    {
+      "label": "scan-A0",
+      "stage": "scan",
+      "seconds": 10.1767425,
+      "peakMiB": 55.7421875,
+      "cores": 2,
+      "requests": 8,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "scan-B0",
+      "stage": "scan",
+      "seconds": 10.353620199999998,
+      "peakMiB": 55.34375,
+      "cores": 2,
+      "requests": 8,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "verify-A0",
+      "stage": "verify",
+      "seconds": 9.7205007,
+      "peakMiB": 55.30078125,
+      "cores": 2,
+      "requests": 24,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "verify-B0",
+      "stage": "verify",
+      "seconds": 9.689433500000003,
+      "peakMiB": 55.17578125,
+      "cores": 2,
+      "requests": 24,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "scan-B1",
+      "stage": "scan",
+      "seconds": 10.3464988,
+      "peakMiB": 55.20703125,
+      "cores": 2,
+      "requests": 8,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "scan-A1",
+      "stage": "scan",
+      "seconds": 10.195690699999998,
+      "peakMiB": 55.07421875,
+      "cores": 2,
+      "requests": 8,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "verify-B1",
+      "stage": "verify",
+      "seconds": 9.722301900000005,
+      "peakMiB": 55.3671875,
+      "cores": 2,
+      "requests": 24,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "verify-A1",
+      "stage": "verify",
+      "seconds": 9.726331000000005,
+      "peakMiB": 55.2890625,
+      "cores": 2,
+      "requests": 24,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "scan-A2",
+      "stage": "scan",
+      "seconds": 10.340492899999997,
+      "peakMiB": 55.390625,
+      "cores": 2,
+      "requests": 8,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "scan-B2",
+      "stage": "scan",
+      "seconds": 10.344943500000008,
+      "peakMiB": 55.3515625,
+      "cores": 2,
+      "requests": 8,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "verify-A2",
+      "stage": "verify",
+      "seconds": 9.711478499999997,
+      "peakMiB": 55.06640625,
+      "cores": 2,
+      "requests": 24,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "verify-B2",
+      "stage": "verify",
+      "seconds": 9.72983780000001,
+      "peakMiB": 55.28125,
+      "cores": 2,
+      "requests": 24,
+      "sameNodePeak": 3
+    }
+  ],
+  "scenarios": [
+    {
+      "label": "checkpoint",
+      "restored": true,
+      "scan": 1,
+      "verify": 2,
+      "published": false
+    },
+    {
+      "label": "six-verify",
+      "stage": "verify",
+      "seconds": 15.268084000000002,
+      "peakMiB": 150.08984375,
+      "cores": 6,
+      "requests": 180,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "six-scan",
+      "stage": "scan",
+      "seconds": 39.3679346,
+      "peakMiB": 148.76171875,
+      "cores": 6,
+      "requests": 90,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "verify-B",
+      "stage": "verify",
+      "seconds": 9.736949699999997,
+      "peakMiB": 55.97265625,
+      "cores": 2,
+      "requests": 32,
+      "sameNodePeak": 4
+    },
+    {
+      "label": "verify-fail",
+      "stage": "verify",
+      "seconds": 12.141904600000009,
+      "peakMiB": 33.05078125,
+      "cores": 1,
+      "requests": 24,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "verify-switch",
+      "stage": "verify",
+      "seconds": 13.509021300000008,
+      "peakMiB": 54.6875,
+      "cores": 2,
+      "requests": 24,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "scan-B",
+      "stage": "scan",
+      "seconds": 10.185961500000005,
+      "peakMiB": 55.17578125,
+      "cores": 2,
+      "requests": 8,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "fallback-B",
+      "stage": "scan",
+      "seconds": 13.3866679,
+      "peakMiB": 33.33203125,
+      "cores": 1,
+      "requests": 8,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "switch-fallback-B",
+      "stage": "scan",
+      "seconds": 14.430610199999995,
+      "peakMiB": 55.03515625,
+      "cores": 2,
+      "requests": 8,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "verify-ctrlc",
+      "seconds": 6.0836209000000085,
+      "exit": 130,
+      "restored": true,
+      "cores": 2
+    },
+    {
+      "label": "ctrlc-B",
+      "seconds": 6.071803899999999,
+      "exit": 130,
+      "restored": true,
+      "cores": 2
+    }
+  ],
+  "offline_only": true,
+  "peak_medians_mib": {
+    "scan-A": 55.390625,
+    "scan-B": 55.34375,
+    "verify-A": 55.2890625,
+    "verify-B": 55.28125
+  }
+}
