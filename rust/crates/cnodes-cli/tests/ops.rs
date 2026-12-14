@@ -170,7 +170,7 @@ fn status_check_passes_for_fresh_applied_summary_and_serving_port() {
     std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
     std::fs::write(
         &settings,
-        format!("ops:\n  max_age_hours: 30\nphone:\n  port: {port}\n"),
+        format!("clash:\n  controller: http://127.0.0.1:1\nops:\n  max_age_hours: 30\nphone:\n  port: {port}\n"),
     )
     .unwrap();
 
@@ -235,6 +235,8 @@ fn reject_missing_config_invalid_workers_and_conflicting_modes() {
 #[test]
 fn read_only_reports_work_without_a_run() {
     let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join("config")).unwrap();
+    std::fs::write(tmp.path().join("config/settings.yaml"),"clash:\n  controller: http://127.0.0.1:1\nphone:\n  port: 2\n").unwrap();
     for args in [
         &["history", "--last", "2"][..],
         &["sources", "status"],

@@ -492,6 +492,12 @@ mod tests {
         assert!(!check(200, 204));
     }
 
+    #[test]
+    fn http_failure_is_not_a_transport_retry() {
+        let checks=run_checks(&[("site","unused")], |_| Err("HTTPError".into()));
+        assert!(!retryable(&checks,&json!({"site":204})));
+    }
+
     fn config() -> Config {
         Config {
             data: crate::config::defaults(),

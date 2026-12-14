@@ -34,7 +34,8 @@ try {
     $env:CNODES_PROFILE = 'candidate/release'
     Invoke-CheckedCommand cargo (@('build','--locked','--release','--target-dir','rust\target\candidate') + $manifest)
     if ($Suite -eq 'Bench') {
-        if (!$Baseline) { throw 'Supply -Baseline <previous cnodes.exe>' }
+        if (!$Baseline) { $Baseline = 'rust/target/baselines/f180d29/cnodes.exe' }
+        if (!(Test-Path -LiteralPath $Baseline -PathType Leaf)) { throw 'Supply -Baseline <previous cnodes.exe>' }
         $env:CNODES_BASELINE = (Resolve-Path -LiteralPath $Baseline).Path
         $env:CNODES_SAMPLES = $Samples
         Invoke-CheckedCommand node @('rust/test-support/replay.cjs') | Tee-Object -FilePath rust/target/benchmark.jsonl

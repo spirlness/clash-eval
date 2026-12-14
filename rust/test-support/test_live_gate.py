@@ -1,6 +1,6 @@
 import unittest
 
-from live_gate import exit_retention, quality, results, within_deadline
+from live_gate import identity, exit_retention, quality, results, within_deadline
 
 
 class GateTests(unittest.TestCase):
@@ -37,6 +37,13 @@ class GateTests(unittest.TestCase):
     def test_bad_status_cannot_pass(self):
         with self.assertRaises(ValueError):
             results([{"_https_ok": True, "_https": {"google": [204], "cf": [200]}}])
+
+    def test_connection_identity_matches_runtime(self):
+        a = dict(type="vless", server="Host.Example", port="443", uuid="ABC",
+                 network="tcp", name="first", _best=123)
+        b = dict(type="vless", server="host.example", port=443, uuid="abc")
+        self.assertEqual(identity(a), identity(b))
+        self.assertNotEqual(identity(a), identity(dict(b, uuid="different")))
 
     def test_empty_data_cannot_pass(self):
         self.assertFalse(all(quality([{}, {}, {}, {}]).values()))
