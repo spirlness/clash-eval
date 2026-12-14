@@ -801,6 +801,11 @@ fn scan_with_tun(
     ok.sort_by_key(|node| util::ni64_or(node, "_best", i64::MAX));
     let exit_retries = probe_exits(cfg, run_dir, core_guard, tun, &mut ok)?;
     tun.ensure_active()?;
+    for node in &mut ok {
+        if unknown_exit(node) {
+            node.insert("_exit".into(), Value::Null);
+        }
+    }
     let metrics = json!({
         "retried_handshakes":retried,"recovered_handshakes":rescued,
         "exit_retries":exit_retries,"unknown_exits":ok.iter().filter(|n|unknown_exit(n)).count(),
@@ -916,7 +921,8 @@ fn exit_burst(missing: usize, total: usize) -> bool {
     missing >= 3 && missing >= total.div_ceil(3)
 }
 fn unknown_exit(node: &Node) -> bool {
-    nstr(node, "_exit").is_none_or(|cc| cc.is_empty())
+    nstr(node, "_exit")
+        .is_none_or(|cc| cc.len() != 2 || !cc.bytes().all(|b| b.is_ascii_uppercase()))
 }
 fn exit_pass(
     cores: &CoreGuard,
@@ -1031,7 +1037,13 @@ mod tests {
     fn only_missing_exits_are_retried() {
         let mut n = Node::new();
         assert!(unknown_exit(&n));
-        for value in [Value::Null, json!("")] {
+        for value in [
+            Value::Null,
+            json!(""),
+            json!("??"),
+            json!("error"),
+            json!("uk"),
+        ] {
             n.insert("_exit".into(), value);
             assert!(unknown_exit(&n));
         }

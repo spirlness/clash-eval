@@ -236,7 +236,11 @@ fn reject_missing_config_invalid_workers_and_conflicting_modes() {
 fn read_only_reports_work_without_a_run() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir(tmp.path().join("config")).unwrap();
-    std::fs::write(tmp.path().join("config/settings.yaml"),"clash:\n  controller: http://127.0.0.1:1\nphone:\n  port: 2\n").unwrap();
+    std::fs::write(
+        tmp.path().join("config/settings.yaml"),
+        "clash:\n  controller: http://127.0.0.1:1\nphone:\n  port: 2\n",
+    )
+    .unwrap();
     for args in [
         &["history", "--last", "2"][..],
         &["sources", "status"],

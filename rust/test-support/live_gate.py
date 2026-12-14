@@ -25,6 +25,15 @@ def require(ok, reason):
 
 def identity(node):
     clean = {k: v for k, v in node.items() if not k.startswith("_") and k != "name"}
+    clean["server"] = str(clean.get("server", "")).lower()
+    try:
+        clean["port"] = int(float(clean.get("port", 0)))
+    except (ValueError, TypeError, OverflowError):
+        clean["port"] = 0
+    if isinstance(clean.get("uuid"), str):
+        clean["uuid"] = clean["uuid"].translate(str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"))
+    if clean.get("type") in ("trojan", "vless", "vmess") and clean.get("network") == "tcp":
+        del clean["network"]
     return hashlib.sha256(json.dumps(clean, sort_keys=True).encode()).digest()
 
 
@@ -40,7 +49,7 @@ def results(nodes):
         require(node["_https_ok"] is ok, "HTTPS evidence mismatch")
         if ok:
             cc = node.get("_exit") or "?"
-            require(re.fullmatch(r"[A-Z]{2}|\?", cc), "invalid region")
+            require(isinstance(cc, str) and re.fullmatch(r"[A-Z]{2}|\?", cc), "invalid region")
             passed[key] = cc
     return seen, passed
 
@@ -82,7 +91,7 @@ def exit_check(folder, rows):
         scanned = read(folder / name / "scan.json")
         require(len(scanned) == len({identity(n) for n in scanned}) == row["count"]
                 and all(identity(n) in ids for n in scanned), "unexpected exit sample")
-        trials.append({identity(n) for n in scanned if n.get("_exit")})
+        trials.append({identity(n) for n in scanned if isinstance(n.get("_exit"), str) and re.fullmatch("[A-Z]{2}", n["_exit"])})
     return exit_retention(trials, digest)
 
 

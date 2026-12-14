@@ -358,7 +358,7 @@ fn verify_selected(
     for node in sel.iter() {
         if let Some(results) = node.get("_https").and_then(Value::as_object) {
             for (site, entry) in results {
-                if entry[0] == 0 {
+                if is_transport(entry) {
                     *failures
                         .entry(format!("{site}/{}", entry[1].as_str().unwrap_or("unknown")))
                         .or_default() += 1;
@@ -379,6 +379,14 @@ fn verify_selected(
     Ok(())
 }
 
+fn is_transport(entry: &Value) -> bool {
+    entry[0] == 0
+        && matches!(
+            entry[1].as_str(),
+            Some("TimeoutError" | "ConnectionResetError" | "URLError")
+        )
+}
+
 fn retryable(results: &Map<String, Value>, require: &Value) -> bool {
     let Some(rules) = require.as_object() else {
         return false;
@@ -388,7 +396,7 @@ fn retryable(results: &Map<String, Value>, require: &Value) -> bool {
         let Some(entry) = results.get(key) else {
             return false;
         };
-        if entry[0] == 0 {
+        if is_transport(entry) {
             transport = true;
         } else if !same_status(&entry[0], want) {
             return false;
@@ -423,9 +431,9 @@ fn check_once(client: &reqwest::blocking::Client, url: &str) -> std::result::Res
         Err(err) => return Err(error_name(&err)),
     };
     let status = response.status().as_u16();
-    // urllib 对非 2xx（跟随重定向后）抛 HTTPError，这里同样按异常记录。
+    // Preserve status codes so HTTP rejections never trigger transport retries.
     if !(200..300).contains(&status) {
-        return Err("HTTPError".to_string());
+        return Ok(status);
     }
     // Python `r.read(64)`：读失败（如读取超时）也算检查失败。
     let mut buf = [0u8; 64];
@@ -485,7 +493,14 @@ mod tests {
     #[test]
     fn only_retry_transport_failures() {
         let required = json!({"a":200,"b":204});
-        let check = |a, b| retryable(json!({"a":[a,0],"b":[b,0]}).as_object().unwrap(), &required);
+        let check = |a, b| {
+            retryable(
+                json!({"a":[a,"TimeoutError"],"b":[b,"URLError"]})
+                    .as_object()
+                    .unwrap(),
+                &required,
+            )
+        };
         assert!(check(0, 204));
         assert!(check(0, 0));
         assert!(!check(403, 0));
@@ -494,10 +509,32 @@ mod tests {
 
     #[test]
     fn http_failure_is_not_a_transport_retry() {
-        let checks=run_checks(&[("site","unused")], |_| Err("HTTPError".into()));
-        assert!(!retryable(&checks,&json!({"site":204})));
+        let checks = run_checks(&[("site", "unused")], |_| Err("HTTPError".into()));
+        assert!(!retryable(&checks, &json!({"site":204})));
     }
 
+    #[test]
+    fn real_status_on_loopback() {
+        for code in [200u16, 204, 403, 429, 500] {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", server.server_addr());
+            let t = std::thread::spawn(move || {
+                server
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap()
+                    .respond(tiny_http::Response::empty(code))
+                    .unwrap()
+            });
+            let client = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap();
+            assert_eq!(check_once(&client, &url), Ok(code));
+            t.join().unwrap();
+        }
+    }
     fn config() -> Config {
         Config {
             data: crate::config::defaults(),
