@@ -37,3 +37,5 @@ pub mod verify;
 pub mod pipeline;
 mod progress;
 mod workers;
+
+pub mod metrics;

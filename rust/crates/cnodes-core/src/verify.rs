@@ -129,7 +129,7 @@ pub fn run(cfg: &Config, run: &Run, args: &VerifyArgs) -> Result<Vec<Node>> {
         sites.join(", ")
     ));
 
-    with_direct(cfg, "验证", |cores, tun| {
+    with_direct(cfg, run, "verify", "验证", |cores, tun| {
         verify_selected(cfg, run, &mut sel, cores, tun, &plan)
     })?;
     Ok(sel)
@@ -206,6 +206,8 @@ fn verify_selected(
         .build()
         .context("无法创建 HTTPS 检查线程池")?;
     let checks_started = Instant::now();
+    let durations = Mutex::new(Vec::new());
+    let recovered = std::sync::atomic::AtomicUsize::new(0);
     let retry = cfg.get_bool("verify.retry_transport", true);
     let retries = std::sync::atomic::AtomicUsize::new(0);
     let pending = Mutex::new(sel.iter_mut().enumerate().rev().collect::<Vec<_>>());
@@ -239,6 +241,7 @@ fn verify_selected(
                 if lane == 0 {
                     return Err(err);
                 }
+                cores.disable(lane);
                 pending
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -249,14 +252,28 @@ fn verify_selected(
             std::thread::sleep(Duration::from_millis(300));
 
             // 等本节点的所有请求返回后才允许下一次 GLOBAL 切换。
-            let check =
-                || check_workers.install(|| run_checks(&plan.sites, |url| check_once(client, url)));
+            let check = || {
+                check_workers.install(|| {
+                    run_checks(&plan.sites, |url| {
+                        let t = Instant::now();
+                        let response = check_once(client, url);
+                        durations
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(t.elapsed().as_millis() as u64);
+                        response
+                    })
+                })
+            };
             let mut res = check();
             if retry && retryable(&res, plan.require) {
                 tun.ensure_active()?;
                 retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // Repeat the whole check on the same GLOBAL. Never mix successful sites across attempts.
                 res = check();
+                if https_ok(&res, plan.require) {
+                    recovered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             let good = https_ok(&res, plan.require);
 
@@ -284,10 +301,22 @@ fn verify_selected(
     crate::workers::drain(lanes, work)?;
     tun.ensure_active()?;
     let ok = sel.iter().filter(|node| util::https_verified(node)).count();
+    let mut http = 0;
+    let mut rejected = 0;
     let mut failures = std::collections::BTreeMap::<String, usize>::new();
     for node in sel.iter() {
         if let Some(results) = node.get("_https").and_then(Value::as_object) {
             for (site, entry) in results {
+                if site == "error" {
+                    rejected += 1;
+                } else if entry[0].as_u64().is_some_and(|code| code > 0)
+                    && plan
+                        .require
+                        .get(site)
+                        .is_some_and(|wanted| !same_status(&entry[0], wanted))
+                {
+                    http += 1;
+                }
                 if is_transport(entry) {
                     *failures
                         .entry(format!("{site}/{}", entry[1].as_str().unwrap_or("unknown")))
@@ -296,7 +325,8 @@ fn verify_selected(
             }
         }
     }
-    let metrics = json!({"retries":retries.into_inner(),"lanes":lanes,"https_ms":checks_started.elapsed().as_millis(),
+    let metrics = json!({"latency_ms":crate::metrics::distribution(durations.into_inner().unwrap_or_default()),"switch_failures":cores.failures(),
+        "core_rejected":rejected,"http_failures":http,"transport_failures":failures.values().sum::<usize>(),"recovered":recovered.into_inner(),"retries":retries.into_inner(),"lanes":lanes,"https_ms":checks_started.elapsed().as_millis(),
         "selected":sel.len(),"passed":ok,"transport_errors":failures});
     util::write_json(&run.file("verify-metrics.json"), &metrics)?;
     util::write_json(&run.file("verified.json"), &sel)?;

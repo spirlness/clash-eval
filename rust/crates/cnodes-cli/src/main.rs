@@ -121,6 +121,20 @@ enum Command {
     },
     /// 只读环境和订阅自检
     Doctor,
+    /// 输出脱敏运行指标（JSON）
+    Metrics {
+        #[arg(long, conflicts_with = "last")]
+        run: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        last: usize,
+    },
+    /// 对比两次运行的耗时、地区和共同样本
+    Compare {
+        #[arg(long)]
+        base: String,
+        #[arg(long)]
+        candidate: String,
+    },
     /// 源健康报告或全量重新下载
     Sources {
         #[arg(value_parser=["status","report","check"],default_value="status")]
@@ -305,6 +319,10 @@ fn dispatch(cfg: &Config, command: Command, config_path: Option<&std::path::Path
         Command::Sources { action } => {
             sources_mod::report(cfg, action == "report");
             Ok(())
+        }
+        Command::Metrics { run, last } => cnodes_core::metrics::list(cfg, run.as_deref(), last),
+        Command::Compare { base, candidate } => {
+            cnodes_core::metrics::compare(cfg, &base, &candidate)
         }
         Command::Doctor => status::doctor(cfg),
         Command::History { last } => status::history(cfg, last),

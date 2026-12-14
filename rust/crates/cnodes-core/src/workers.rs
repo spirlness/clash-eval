@@ -19,6 +19,15 @@ pub(crate) struct CoreGuard {
 }
 
 impl CoreGuard {
+    pub(crate) fn started(&self) -> usize {
+        self.cores
+            .iter()
+            .filter(|c| c.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+            .count()
+    }
+    pub(crate) fn failures(&self) -> usize {
+        (0..MAX_LANES).filter(|i| self.disabled(*i)).count()
+    }
     pub(crate) fn disabled(&self, lane: usize) -> bool {
         self.retired[lane].load(std::sync::atomic::Ordering::Acquire)
     }
@@ -142,6 +151,8 @@ fn close_shared_cores(cores: &[Mutex<Option<TempCore>>]) {
 
 pub(crate) fn with_direct<T>(
     cfg: &Config,
+    run: &Run,
+    stage: &str,
     label: &str,
     action: impl FnOnce(&CoreGuard, &TunGuard) -> Result<T>,
 ) -> Result<T> {
@@ -160,6 +171,14 @@ pub(crate) fn with_direct<T>(
     let result = prepare(cfg, &tun).and_then(|()| action(&core_guard, &tun));
     drop(core_guard);
     let result = tun.finish(result);
+    if crate::util::write_json(
+        &run.file(&format!("{stage}-window.json")),
+        &serde_json::json!({"ms":tun_started.elapsed().as_millis()}),
+    )
+    .is_err()
+    {
+        log("TUN 计时写入失败");
+    }
     {
         log(format!(
             "{label} TUN 操作窗口 {:.1}s",

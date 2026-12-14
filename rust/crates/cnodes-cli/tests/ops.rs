@@ -278,3 +278,40 @@ fn failed_manual_step_is_recorded_without_poisoning_health() {
     assert_eq!(records[0].status, "failed");
     assert!(ops::read_summary(&run).unwrap().is_none());
 }
+
+#[test]
+fn metrics_and_compare_are_offline_and_redact_secrets() {
+    let tmp = tempfile::tempdir().unwrap();
+    for name in ["before", "after"] {
+        let run = tmp.path().join("data/runs").join(name);
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("verified.json"),r#"[{"server":"private.invalid","port":443,"password":"never-print","_https_ok":true,"_exit":"US"}]"#).unwrap();
+        std::fs::write(
+            run.join("scan-metrics.json"),
+            r#"{"tcp_ms":23,"error":"never-print"}"#,
+        )
+        .unwrap();
+    }
+    for args in [
+        &["metrics", "--run", "before"][..],
+        &["metrics", "--last", "2"],
+        &["compare", "--base", "before", "--candidate", "after"],
+    ] {
+        let result = binary()
+            .env_remove("CNODES_CONFIG")
+            .env("CNODES_ROOT", tmp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            text.contains("tcp_ms")
+                && !text.contains("never-print")
+                && !text.contains("private.invalid")
+        );
+        if args[0] == "compare" {
+            assert!(text.contains("common_passed"))
+        }
+    }
+}

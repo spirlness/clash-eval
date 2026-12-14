@@ -1,0 +1,195 @@
+//! Aggregate only numeric measurements and known labels. Never serialize identity keys.
+use crate::{
+    ops, state,
+    types::{Config, Run},
+    util,
+};
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
+pub(crate) fn distribution(mut v: Vec<u64>) -> Value {
+    if v.is_empty() {
+        return Value::Null;
+    }
+    v.sort_unstable();
+    let p = |n: usize| v[(v.len() * n).div_ceil(100) - 1];
+    json!({"count":v.len(),"p50":p(50),"p90":p(90),"p95":p(95),"p99":p(99)})
+}
+#[derive(Default)]
+struct Quality {
+    all: HashSet<String>,
+    good: HashSet<String>,
+    regions: BTreeMap<String, usize>,
+}
+fn quality(run: &Run) -> Result<Option<Quality>> {
+    let path = run.file("verified.json");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let nodes: Vec<crate::types::Node> =
+        serde_json::from_slice(&std::fs::read(path)?).context("invalid verified.json")?;
+    let mut q = Quality::default();
+    for node in nodes {
+        let k = util::identity_key(&node);
+        ensure!(q.all.insert(k.clone()), "duplicate verification identity");
+        if util::https_verified(&node) {
+            q.good.insert(k);
+            if let Some(cc) = util::nstr(&node, "_exit")
+                .filter(|c| c.len() == 2 && c.bytes().all(|x| x.is_ascii_uppercase()))
+            {
+                *q.regions.entry(cc.into()).or_default() += 1;
+            }
+        }
+    }
+    Ok(Some(q))
+}
+fn numeric(value: &Value, keys: &str) -> Value {
+    let mut out = json!({});
+    for k in keys.split_whitespace() {
+        if value[k].is_number() {
+            out[k] = value[k].clone()
+        }
+    }
+    out
+}
+fn stage(run: &Run, name: &str) -> Result<Value> {
+    let v = util::read_json(&run.file(&format!("{name}-metrics.json")), Value::Null)?;
+    if v.is_null() {
+        return Ok(Value::Null);
+    }
+    ensure!(v.is_object(), "invalid stage metrics");
+    let mut result=numeric(&v,"candidates raw_candidates passed selected tcp_attempts tcp_passed cache_hits tcp_workers handshake_workers refine_workers exit_workers exit_retries unknown_exits retried_handshakes recovered_handshakes tcp_ms handshake_ms refine_ms core_ms exit_ms https_ms lanes retries recovered transport_failures http_failures core_rejected switch_failures");
+    result["latency_ms"] = numeric(&v["latency_ms"], "count p50 p90 p95 p99");
+    Ok(result)
+}
+fn snapshot(run: &Run) -> Result<Value> {
+    let mut out = json!({"version":1,"run":run.name(),"scan":stage(run,"scan")?,"verify":stage(run,"verify")?});
+    if let Some(s) = ops::read_summary(run)? {
+        out["status"] = json!(match s.status.as_str() {
+            "success" => "success",
+            "failed" => "failed",
+            "running" => "running",
+            _ => "unknown",
+        });
+        out["duration_ms"] = s.duration_ms.into();
+        out["counts"] = json!(s.counts);
+        for step in s.stages {
+            if matches!(
+                step.name.as_str(),
+                "recover" | "prepare" | "fetch" | "pool" | "scan" | "verify" | "phone" | "pc"
+            ) {
+                out["stages_ms"][&step.name] = step.duration_ms.into();
+            }
+        }
+    }
+    for name in ["scan", "verify"] {
+        let window = util::read_json(&run.file(&format!("{name}-window.json")), Value::Null)?;
+        if let Some(ms) = window["ms"].as_u64() {
+            out["tun_ms"][name] = ms.into();
+        }
+    }
+    if let Some(q) = quality(run)? {
+        out["quality"] = json!({"tested":q.all.len(),"passed":q.good.len(),"regions":q.regions});
+    }
+    if let Ok(old) = util::read_json(&run.file("metrics.json"), Value::Null) {
+        out["cli_peak_bytes"] = json!(old["cli_peak_bytes"].as_u64());
+    }
+    for step in ops::manual_records(run) {
+        if matches!(
+            step.name.as_str(),
+            "fetch" | "pool" | "geo" | "scan" | "verify" | "build-pc" | "build-phone"
+        ) {
+            out["manual_ms"][&step.name] = step.duration_ms.into();
+        }
+    }
+    let sources = util::read_json(&run.file("sources.index.json"), Value::Null)?;
+    if let Some(rows) = sources.as_array() {
+        out["fetch_latency_ms"] = distribution(
+            rows.iter()
+                .filter_map(|v| v["elapsed_ms"].as_u64())
+                .collect(),
+        );
+    }
+    Ok(out)
+}
+#[cfg(windows)]
+fn peak_bytes() -> Option<usize> {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size,
+        ..Default::default()
+    };
+    // SAFETY: current process pseudo-handle is always borrowed, buffer size matches the type.
+    let success = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    (success != 0).then_some(counters.PeakWorkingSetSize)
+}
+#[cfg(not(windows))]
+fn peak_bytes() -> Option<usize> {
+    None
+}
+pub(crate) fn persist(run: &Run) {
+    if let Err(err) = snapshot(run).and_then(|mut v| {
+        v["cli_peak_bytes"] = json!(peak_bytes());
+        util::write_json(&run.file("metrics.json"), &v)
+    }) {
+        util::log(format!("指标写入失败 {err}"));
+    }
+}
+pub fn list(cfg: &Config, run: Option<&str>, last: usize) -> Result<()> {
+    let runs = match run {
+        Some(id) => vec![state::get_run(cfg, Some(id))?],
+        None => state::list_runs(cfg).into_iter().take(last).collect(),
+    };
+    let rows = runs.iter().map(snapshot).collect::<Result<Vec<_>>>()?;
+    println!("{}", serde_json::to_string_pretty(&rows)?);
+    Ok(())
+}
+fn comparison(a: &Quality, b: &Quality) -> Value {
+    let shared = a.all.intersection(&b.all).count();
+    let stable = a.good.intersection(&b.good).count();
+    let eligible = a.good.intersection(&b.all).count();
+    json!({"common_tested":shared,"common_passed":stable,"eligible_baseline":eligible,
+ "lost_on_common":eligible-stable,"not_retested":a.good.len()-eligible,
+ "gained_on_common":b.good.intersection(&a.all).count()-stable,
+ "retention_on_common":(eligible>0).then(||stable as f64/eligible as f64),
+ "retention_total":(!a.good.is_empty()).then(||stable as f64/a.good.len() as f64)})
+}
+pub fn compare(cfg: &Config, base: &str, candidate: &str) -> Result<()> {
+    let a = state::get_run(cfg, Some(base))?;
+    let b = state::get_run(cfg, Some(candidate))?;
+    let x = quality(&a)?.context("baseline missing verified.json")?;
+    let y = quality(&b)?.context("candidate missing verified.json")?;
+    let result =
+        json!({"base":snapshot(&a)?,"candidate":snapshot(&b)?,"quality":comparison(&x,&y)});
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn percentiles() {
+        assert!(distribution(vec![]).is_null());
+        let stats = distribution((1..=100).rev().collect());
+        assert_eq!(
+            stats,
+            json!({"count":100,"p50":50,"p90":90,"p95":95,"p99":99})
+        );
+    }
+    #[test]
+    fn compare_never_leaks_keys() {
+        let mut a = Quality::default();
+        a.good.extend(["secret".to_string(), "gone".to_string()]);
+        a.all = a.good.clone();
+        let mut b = Quality::default();
+        b.all.insert("secret".into());
+        let row = comparison(&a, &b);
+        assert_eq!(row["not_retested"], 1);
+        assert_eq!(row["lost_on_common"], 1);
+        assert!(!row.to_string().contains("secret"));
+    }
+}

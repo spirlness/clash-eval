@@ -293,6 +293,7 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
         }
         cleaned.push(q);
     }
+    let raw_candidates = cleaned.len();
     let recent = recent_verified(cfg);
     let max_profiles = cfg.get_i64("scan.max_profiles", 6144).max(0) as usize;
     let max_per_endpoint = cfg.get_i64("scan.max_profiles_per_endpoint", 4).max(0) as usize;
@@ -331,8 +332,16 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
     let (udp_c, tcp_c): (Vec<_>, Vec<_>) = cleaned.into_iter().partition(is_udp);
     log(format!("清洗后 TCP {} + UDP {}", tcp_c.len(), udp_c.len()));
 
-    with_direct(cfg, "扫描", |cores, tun| {
-        scan_with_tun(cfg, run_dir, &tcp_c, &udp_c, cores, tun, &recent)
+    with_direct(cfg, run_dir, "scan", "扫描", |cores, tun| {
+        scan_with_tun(
+            cfg,
+            run_dir,
+            &tcp_c,
+            &udp_c,
+            cores,
+            tun,
+            (&recent, raw_candidates),
+        )
     })
 }
 
@@ -343,8 +352,9 @@ fn scan_with_tun(
     udp_c: &[Node],
     core_guard: &CoreGuard,
     tun: &crate::tun::TunGuard,
-    recent: &HashSet<String>,
+    budget: (&HashSet<String>, usize),
 ) -> Result<Vec<Node>> {
+    let (recent, raw_candidates) = budget;
     // --- TCP 探测（带缓存） -------------------------------------------------
     let cache_path = run_dir.file("tcp-cache.json");
     let cache = load_tcp_cache(&cache_path)?;
@@ -383,6 +393,12 @@ fn scan_with_tun(
                 .collect()
         })
     };
+    let latency = crate::metrics::distribution(
+        probes
+            .iter()
+            .map(|(_, p)| (p.resolve_time + p.connect_time).as_millis() as u64)
+            .collect(),
+    );
     let resolve_time: Duration = probes.iter().map(|(_, probe)| probe.resolve_time).sum();
     let connect_time: Duration = probes.iter().map(|(_, probe)| probe.connect_time).sum();
     let fresh: HashMap<_, _> = probes
@@ -543,6 +559,10 @@ fn scan_with_tun(
     let metrics = json!({
         "retried_handshakes":retried,"recovered_handshakes":rescued,
         "exit_retries":exit_retries,"unknown_exits":ok.iter().filter(|n|unknown_exit(n)).count(),
+        "raw_candidates":raw_candidates,"tcp_workers":tcp_workers.min(todo.len()),"latency_ms":latency,
+        "cache_hits":tcp_c.iter().map(cache_key).filter(|k|cache.contains_key(k)).collect::<HashSet<_>>().len(),
+        "handshake_workers":cfg.get_i64("scan.handshake_workers",80),"refine_workers":cfg.get_i64("scan.refine_workers",24),
+        "exit_workers":core_guard.started(),"switch_failures":core_guard.failures(),
         "tcp_ms":tcp_ms,"tcp_attempts":todo.len(),"tcp_passed":fresh.len(),
         "resolve_thread_ms":resolve_time.as_millis(),"connect_thread_ms":connect_time.as_millis(),
         "core_ms":launch_ms,"handshake_ms":handshake_ms,"refine_ms":refine_ms,

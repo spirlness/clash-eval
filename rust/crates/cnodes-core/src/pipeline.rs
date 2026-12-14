@@ -282,11 +282,13 @@ fn execute(cfg: &Config, run: Run, mut cp: Checkpoint, resuming: bool) -> Result
             util::log(format!("!! 运行摘要写入失败：{write:#}"));
         }
         util::log(format!("!! 维护失败：{err:#}"));
+        crate::metrics::persist(&run);
         return Err(err);
     }
 
     summary.succeed(cfg, &run, cp.apply);
     summary.write(&run)?;
+    crate::metrics::persist(&run);
     util::log(format!(
         "=== 完成：{}（摘要 {}）===",
         run.path.display(),

@@ -350,6 +350,9 @@ pub fn manual_stage(run: &Run, name: &str, action: impl FnOnce() -> Result<()>) 
     record.status = if result.is_ok() { "success" } else { "failed" }.into();
     record.duration_ms = start.elapsed().as_millis() as u64;
     let saved = write_json(&path, &record);
+    if !summary_path(run).exists() {
+        crate::metrics::persist(run);
+    }
     result?;
     saved.map(drop)
 }
