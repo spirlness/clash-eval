@@ -14,10 +14,18 @@ use std::{
 const MAX_LANES: usize = 6;
 #[derive(Default)]
 pub(crate) struct CoreGuard {
+    retired: [std::sync::atomic::AtomicBool; MAX_LANES],
     cores: Arc<[Mutex<Option<TempCore>>; MAX_LANES]>,
 }
 
 impl CoreGuard {
+    pub(crate) fn disabled(&self, lane: usize) -> bool {
+        self.retired[lane].load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(crate) fn disable(&self, lane: usize) {
+        debug_assert_ne!(lane, 0);
+        self.retired[lane].store(true, std::sync::atomic::Ordering::Release);
+    }
     pub(crate) fn get(&self, lane: usize) -> Result<std::sync::MutexGuard<'_, Option<TempCore>>> {
         let guard = self.cores[lane]
             .lock()
@@ -178,6 +186,15 @@ fn prepare(cfg: &Config, tun: &TunGuard) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retirement_survives_retry_passes() {
+        let cores = CoreGuard::default();
+        cores.disable(1);
+        for _ in 0..3 {
+            assert!(cores.disabled(1));
+            assert!(!cores.disabled(0));
+        }
+    }
     #[test]
     fn limits() {
         assert_eq!(lanes(8, 6), 2);

@@ -25,8 +25,10 @@ use crate::types::{Config, Node, Run, VerifyArgs};
 use crate::util;
 use crate::workers::{with_direct, CoreGuard};
 
-/// UDP 传输协议：没有 TCP 握手，固定进入验证样本。
-const UDP_TYPES: [&str; 2] = ["hysteria2", "tuic"];
+mod selection;
+pub use selection::select;
+mod checks;
+use checks::*;
 
 type Check = (&'static str, &'static str);
 
@@ -68,78 +70,6 @@ fn check_plan(cfg: &Config, diagnostics: bool) -> Result<CheckPlan<'_>> {
         .filter(|(key, _)| diagnostics || rules.contains_key(*key))
         .collect();
     Ok(CheckPlan { require, sites })
-}
-
-/// 缺 `_best` 时的排序/阈值默认值（与 Python `p.get("_best", 99999)` 一致）。
-const UNMEASURED_MS: f64 = 99999.0;
-
-// ---------------------------------------------------------------------------
-// 抽样
-// ---------------------------------------------------------------------------
-
-/// 按地区/UDP/最快样本抽样。
-///
-/// 顺序与 Python 一致：先取 `_exit ∈ want` 且 `_best ≤ verify.max_ms` 的节点
-/// （扫描顺序），再取 UDP 协议节点（扫描顺序），最后按 `_best` 取
-/// `verify.top_extra` 条最快样本；全程按连接身份去重，`limit` 非零时截断。
-pub fn select(cfg: &Config, scan: &[Node], limit: usize) -> Vec<Node> {
-    let mut want: HashSet<String> = HashSet::new();
-    for key in ["pc.regions", "phone.regions", "phone.extra_regions"] {
-        want.extend(cfg.get_string_list(key));
-    }
-    let max_ms = cfg.get_i64("verify.max_ms", 4000) as f64;
-    let top_extra = cfg.get_i64("verify.top_extra", 14);
-
-    let mut sel: Vec<Node> = Vec::new();
-    let mut seen = HashSet::new();
-
-    for node in scan {
-        let wanted = util::nstr(node, "_exit")
-            .map(|cc| want.contains(cc))
-            .unwrap_or(false);
-        if wanted && util::nf64_or(node, "_best", UNMEASURED_MS) <= max_ms {
-            add_unique(&mut sel, &mut seen, node);
-        }
-    }
-    for node in scan {
-        if util::nstr(node, "type").is_some_and(|kind| UDP_TYPES.contains(&kind)) {
-            add_unique(&mut sel, &mut seen, node);
-        }
-    }
-
-    let mut ranked: Vec<&Node> = scan.iter().collect();
-    ranked.sort_by(|a, b| {
-        util::nf64_or(a, "_best", UNMEASURED_MS).total_cmp(&util::nf64_or(
-            b,
-            "_best",
-            UNMEASURED_MS,
-        ))
-    });
-    // Python `sorted(scan, key=...)[: int(top_extra)]`：负值表示「除最慢 N 条
-    // 外全部」（切片 `[:-N]`），与 Python 保持一致。
-    let take = if top_extra >= 0 {
-        top_extra as usize
-    } else {
-        ranked
-            .len()
-            .saturating_sub(top_extra.unsigned_abs() as usize)
-    };
-    for node in ranked.into_iter().take(take) {
-        add_unique(&mut sel, &mut seen, node);
-    }
-
-    if limit > 0 {
-        sel.truncate(limit);
-    }
-    sel
-}
-
-/// 相同端点的不同配置必须各自验证。
-fn add_unique(sel: &mut Vec<Node>, seen: &mut HashSet<String>, node: &Node) {
-    let key = util::identity_key(node);
-    if seen.insert(key) {
-        sel.push(node.clone());
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -377,90 +307,6 @@ fn verify_selected(
         plan.sites.len(),
     ));
     Ok(())
-}
-
-fn is_transport(entry: &Value) -> bool {
-    entry[0] == 0
-        && matches!(
-            entry[1].as_str(),
-            Some("TimeoutError" | "ConnectionResetError" | "URLError")
-        )
-}
-
-fn retryable(results: &Map<String, Value>, require: &Value) -> bool {
-    let Some(rules) = require.as_object() else {
-        return false;
-    };
-    let mut transport = false;
-    for (key, want) in rules {
-        let Some(entry) = results.get(key) else {
-            return false;
-        };
-        if is_transport(entry) {
-            transport = true;
-        } else if !same_status(&entry[0], want) {
-            return false;
-        }
-    }
-    transport
-}
-
-/// 并发请求已选站点，按检查计划顺序返回 `_https` 结构。
-fn run_checks(
-    sites: &[Check],
-    check: impl Fn(&str) -> std::result::Result<u16, String> + Sync,
-) -> Map<String, Value> {
-    let entries: Vec<_> = sites
-        .par_iter()
-        .map(|&(key, url)| {
-            let start = Instant::now();
-            let entry = match check(url) {
-                Ok(status) => json!([status, start.elapsed().as_millis() as u64]),
-                Err(name) => json!([0, name]),
-            };
-            (key.to_string(), entry)
-        })
-        .collect();
-    entries.into_iter().collect()
-}
-
-/// 单次 HTTPS 请求；成功返回状态码，失败返回 Python 风格的异常名。
-fn check_once(client: &reqwest::blocking::Client, url: &str) -> std::result::Result<u16, String> {
-    let mut response = match client.get(url).send() {
-        Ok(response) => response,
-        Err(err) => return Err(error_name(&err)),
-    };
-    let status = response.status().as_u16();
-    // Preserve status codes so HTTP rejections never trigger transport retries.
-    if !(200..300).contains(&status) {
-        return Ok(status);
-    }
-    // Python `r.read(64)`：读失败（如读取超时）也算检查失败。
-    let mut buf = [0u8; 64];
-    if let Err(err) = response.read(&mut buf) {
-        return Err(io_error_name(&err));
-    }
-    Ok(status)
-}
-
-/// 把 reqwest 的 IO 错误映射为 Python 风格异常名。
-fn io_error_name(err: &std::io::Error) -> String {
-    match err.kind() {
-        std::io::ErrorKind::TimedOut => "TimeoutError",
-        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted => {
-            "ConnectionResetError"
-        }
-        _ => "URLError",
-    }
-    .to_string()
-}
-
-fn error_name(err: &reqwest::Error) -> String {
-    if err.is_timeout() {
-        "TimeoutError".to_string()
-    } else {
-        "URLError".to_string()
-    }
 }
 
 /// `res[key][0]` 的展示形式，缺失时按 Python `None` 输出。

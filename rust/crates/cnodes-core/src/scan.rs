@@ -6,7 +6,16 @@
 //! ctrlc 共享「是否已恢复」标记，避免重复恢复。
 
 mod budget;
+mod cache;
+mod exit;
+mod handshake;
 use budget::{apply_budget, recent_verified};
+use cache::*;
+#[cfg(test)]
+use exit::exit_burst;
+use exit::{probe_exits, unknown_exit};
+#[cfg(test)]
+use handshake::retry_recent;
 use std::collections::{HashMap, HashSet};
 
 use std::path::Path;
@@ -178,167 +187,9 @@ fn collect_candidates(run: &Run, args: &ScanArgs, sub_nodes: &[Node]) -> Result<
 // tcp-cache.json：兼容新旧两种历史格式
 // ---------------------------------------------------------------------------
 
-struct TcpRow {
-    server: String,
-    port: i64,
-    ip: Option<String>,
-    ms: i64,
-    node: Node,
-}
-
-fn cache_key(node: &Node) -> String {
-    format!(
-        "{}:{}",
-        server_string(node).to_lowercase(),
-        util::ni64_or(node, "port", 0)
-    )
-}
-
-/// 新格式：`{ "server:port": {"ip": ..., "ms": ...} }`；
-/// 旧格式：`[[node, ip, ms], ...]`。无法解析的条目跳过（与 Python 相同）。
-fn load_tcp_cache(path: &Path) -> Result<HashMap<String, i64>> {
-    let raw = read_json(path, Value::Null)?;
-    let mut cache: HashMap<String, i64> = HashMap::new();
-    match raw {
-        Value::Object(entries) => {
-            for (key, value) in entries {
-                let ms = match &value {
-                    Value::Object(fields) => fields.get("ms").and_then(util::value_i64),
-                    // 旧式 list 值：Python 取 v[3]；字符串则取第 4 个字符。
-                    Value::Array(items) => items.get(3).and_then(util::value_i64),
-                    Value::String(text) => text
-                        .chars()
-                        .nth(3)
-                        .and_then(|c| c.to_digit(10))
-                        .map(i64::from),
-                    _ => None,
-                };
-                if let Some(ms) = ms {
-                    cache.insert(key, ms);
-                }
-            }
-        }
-        Value::Array(rows) => {
-            for row in rows {
-                let Value::Array(items) = row else { continue };
-                if items.len() != 3 {
-                    continue;
-                }
-                let Some(node) = items[0].as_object() else {
-                    continue;
-                };
-                if items[2].is_null() {
-                    continue;
-                }
-                let Some(ms) = util::value_i64(&items[2]) else {
-                    continue;
-                };
-                let Some(server) = node.get("server") else {
-                    continue;
-                };
-                let Some(port) = node.get("port").and_then(util::value_i64) else {
-                    continue;
-                };
-                cache.insert(
-                    format!("{}:{port}", value_string(server).to_lowercase()),
-                    ms,
-                );
-            }
-        }
-        _ => {}
-    }
-    Ok(cache)
-}
-
-fn save_tcp_cache(path: &Path, rows: &[TcpRow]) -> Result<()> {
-    let mut out: Map<String, Value> = Map::new();
-    for row in rows {
-        let mut entry: Map<String, Value> = Map::new();
-        entry.insert(
-            "ip".to_string(),
-            row.ip.clone().map(Value::String).unwrap_or(Value::Null),
-        );
-        entry.insert("ms".to_string(), Value::from(row.ms));
-        out.insert(
-            format!("{}:{}", row.server.to_lowercase(), row.port),
-            Value::Object(entry),
-        );
-    }
-    write_json(path, &Value::Object(out))?;
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // 出口探测（经临时内核混合端口的代理）
 // ---------------------------------------------------------------------------
-
-struct ExitInfo {
-    exit: Value,
-    /// `None` 表示不写 `_exit_city`（Cloudflare 分支）。
-    city: Option<Value>,
-    ip: Value,
-    isp: Value,
-}
-
-fn probe_exit(client: &reqwest::blocking::Client) -> Result<ExitInfo> {
-    let text = client
-        .get("https://www.cloudflare.com/cdn-cgi/trace")
-        .timeout(Duration::from_secs(10))
-        .send()?
-        .text()?;
-    let mut loc: Option<String> = None;
-    let mut ip: Option<String> = None;
-    for line in text.lines() {
-        if let Some((key, value)) = line.split_once('=') {
-            match key {
-                "loc" => loc = Some(value.to_string()),
-                "ip" => ip = Some(value.to_string()),
-                _ => {}
-            }
-        }
-    }
-    match loc {
-        Some(loc) if !loc.is_empty() => Ok(ExitInfo {
-            exit: Value::String(loc),
-            city: None,
-            ip: ip.map(Value::String).unwrap_or(Value::Null),
-            isp: Value::String("cloudflare".to_string()),
-        }),
-        _ => {
-            let value = ipapi_exit(client)?;
-            let map = value
-                .as_object()
-                .cloned()
-                .ok_or_else(|| anyhow!("ip-api 返回格式错误"))?;
-            Ok(ExitInfo {
-                exit: map.get("countryCode").cloned().unwrap_or(Value::Null),
-                city: Some(map.get("city").cloned().unwrap_or(Value::Null)),
-                ip: map.get("query").cloned().unwrap_or(Value::Null),
-                isp: map.get("isp").cloned().unwrap_or(Value::Null),
-            })
-        }
-    }
-}
-
-fn ipapi_exit(client: &reqwest::blocking::Client) -> Result<Value> {
-    let url = "http://ip-api.com/json/?fields=countryCode,city,query,isp";
-    for attempt in 0..2u64 {
-        // 本 workspace 的 reqwest 未启用 json feature，手动解析响应文本。
-        let parsed = client
-            .get(url)
-            .timeout(Duration::from_secs(8))
-            .send()
-            .and_then(|resp| resp.text())
-            .map_err(anyhow::Error::from)
-            .and_then(|text| serde_json::from_str::<Value>(&text).map_err(anyhow::Error::from));
-        match parsed {
-            Ok(value) => return Ok(value),
-            Err(_) if attempt == 0 => std::thread::sleep(Duration::from_secs(3)),
-            Err(err) => return Err(err.context("出口查询重试失败")),
-        }
-    }
-    Err(anyhow!("ip-api failed"))
-}
 
 // ---------------------------------------------------------------------------
 // 日志辅助：尽量贴近 Python 的 str()/repr()
@@ -419,31 +270,6 @@ struct DelaySample {
     node: Node,
     rounds: Vec<i64>,
     best: i64,
-}
-
-fn build_rows(
-    tcp_c: &[Node],
-    fresh: &HashMap<String, (String, i64)>,
-    cache: &HashMap<String, i64>,
-) -> Vec<TcpRow> {
-    tcp_c
-        .iter()
-        .filter_map(|node| {
-            let key = cache_key(node);
-            let (ip, ms) = if let Some((ip, ms)) = fresh.get(&key) {
-                (Some(ip.clone()), *ms)
-            } else {
-                (None, *cache.get(&key)?)
-            };
-            Some(TcpRow {
-                server: server_string(node),
-                port: util::ni64_or(node, "port", 0),
-                ip,
-                ms,
-                node: node.clone(),
-            })
-        })
-        .collect()
 }
 
 /// 执行扫描，返回可用节点并写 `scan.json`。
@@ -648,105 +474,13 @@ fn scan_with_tun(
     };
 
     let launch_ms = launch_started.elapsed().as_millis();
-    let delay_timeout = cfg.get_i64("scan.delay_timeout", 6000).max(0) as u64;
-    let started = Instant::now();
-    let handshake_workers = cfg.get_i64("scan.handshake_workers", 80).max(1) as usize;
-    let progress = crate::progress::Progress::new("握手", core_nodes.len());
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let retries = AtomicUsize::new(0);
-    let recovered = AtomicUsize::new(0);
-    let first: Vec<DelaySample> = {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(handshake_workers.min(core_nodes.len()).max(1))
-            .build()?;
-        let core = core_guard.get(0)?;
-        let core = core.as_ref().expect("已检查内核");
-        pool.install(|| {
-            core_nodes
-                .par_iter()
-                .map(|node| {
-                    let name = node_name(node);
-                    let (rounds, best) = retry_recent(
-                        node,
-                        recent,
-                        || core.delay(&name, 1, delay_timeout),
-                        &retries,
-                        &recovered,
-                    );
-                    progress.tick();
-                    DelaySample {
-                        node: node.clone(),
-                        rounds,
-                        best,
-                    }
-                })
-                .collect()
-        })
-    };
-    let retried = retries.load(Ordering::Relaxed);
-    let rescued = recovered.load(Ordering::Relaxed);
-    log(format!("近期通过的配置握手重试 {retried}，恢复 {rescued}"));
-    let surv: Vec<(Node, i64)> = first
-        .iter()
-        .filter(|sample| sample.best > 0)
-        .map(|sample| {
-            (
-                sample.node.clone(),
-                sample.rounds.first().copied().unwrap_or(-1),
-            )
-        })
-        .collect();
-    log(format!(
-        "第一轮握手通过 {}/{}，用时 {:.0}s",
-        surv.len(),
-        core_nodes.len(),
-        started.elapsed().as_secs_f64()
-    ));
-
-    // --- 复测 ---------------------------------------------------------------
-    let rounds = cfg.get_i64("scan.refine_rounds", 2).max(0) as usize;
-    let refine_workers = cfg.get_i64("scan.refine_workers", 24).max(1) as usize;
-    let handshake_ms = started.elapsed().as_millis();
-    let refine_started = Instant::now();
-    let mut res: Vec<DelaySample> = if rounds == 0 || surv.is_empty() {
-        surv.into_iter()
-            .map(|(node, ms)| DelaySample {
-                node,
-                rounds: vec![ms],
-                best: ms,
-            })
-            .collect()
-    } else {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(refine_workers.min(surv.len()))
-            .build()?;
-        let core = core_guard.get(0)?;
-        let core = core.as_ref().expect("已检查内核");
-        pool.install(|| {
-            surv.par_iter()
-                .map(|(node, first_round)| {
-                    let (mut later, _) = core.delay(&node_name(node), rounds, delay_timeout);
-                    let mut all = Vec::with_capacity(later.len() + 1);
-                    all.push(*first_round);
-                    all.append(&mut later);
-                    let best = all.iter().copied().filter(|ms| *ms > 0).min().unwrap_or(-1);
-                    DelaySample {
-                        node: node.clone(),
-                        rounds: all,
-                        best,
-                    }
-                })
-                .collect()
-        })
-    };
-    log(format!(
-        "握手复测用时 {:.1}s",
-        refine_started.elapsed().as_secs_f64()
-    ));
-    let refine_ms = refine_started.elapsed().as_millis();
-    // 稳定排序：可用节点按最优延迟升序，失败（<=0）排最后。
-    res.sort_by_key(|sample| (sample.best <= 0, sample.best));
-
+    let handshake::Report {
+        res,
+        handshake_ms,
+        refine_ms,
+        retried,
+        rescued,
+    } = handshake::measure(cfg, &core_nodes, core_guard, recent)?;
     let mut ok: Vec<Node> = Vec::new();
     for sample in res {
         if sample.best <= 0 {
@@ -830,192 +564,6 @@ fn scan_with_tun(
         counter_repr(ok.iter().map(|node| node.get("_why")))
     ));
     Ok(ok)
-}
-
-fn exit_client(mixed_port: i64) -> Result<reqwest::blocking::Client> {
-    // GLOBAL 在建立代理连接时生效，每个节点的探测都使用新连接。
-    Ok(reqwest::blocking::Client::builder()
-        .no_proxy()
-        .proxy(reqwest::Proxy::all(format!(
-            "http://127.0.0.1:{mixed_port}"
-        ))?)
-        .timeout(Duration::from_secs(12))
-        .pool_max_idle_per_host(0)
-        .build()?)
-}
-
-fn probe_exits(
-    cfg: &Config,
-    run: &Run,
-    cores: &CoreGuard,
-    tun: &crate::tun::TunGuard,
-    nodes: &mut [Node],
-) -> Result<usize> {
-    if nodes.is_empty() {
-        return Ok(0);
-    }
-    let profiles: Vec<_> = nodes.iter().map(util::strip_meta).collect();
-    let clients = cores.clients(
-        cfg,
-        run,
-        tun,
-        &profiles,
-        cfg.get_i64("scan.exit_workers", 6),
-        exit_client,
-    )?;
-    log(format!(
-        "出口探测开始：{} 条，{} 个临时内核",
-        nodes.len(),
-        clients.len()
-    ));
-    exit_pass(
-        cores,
-        tun,
-        &clients,
-        nodes.iter_mut().rev().collect(),
-        "出口",
-    )?;
-    if !cfg.get_bool("scan.retry_exit", true) {
-        return Ok(0);
-    }
-    let total = nodes.len();
-    let unresolved: Vec<_> = nodes.iter_mut().rev().filter(|n| unknown_exit(n)).collect();
-    let count = unresolved.len();
-    if count > 0 {
-        let burst = exit_burst(count, total);
-        if burst {
-            tun.ensure_active()?;
-            std::thread::sleep(Duration::from_secs(2));
-        }
-        // A new GLOBAL selection and a fresh connection after the first queue is drained.
-        exit_pass(
-            cores,
-            tun,
-            &clients[..clients.len().min(if burst { 2 } else { 4 })],
-            unresolved,
-            "出口复核",
-        )?;
-        let mut remaining = nodes.iter().filter(|n| unknown_exit(n)).count();
-        if burst && remaining > 0 {
-            tun.ensure_active()?;
-            // Give transient outages time to clear. Only unresolved rows are eligible.
-            std::thread::sleep(Duration::from_secs(2));
-            let last = nodes.iter_mut().filter(|n| unknown_exit(n)).collect();
-            exit_pass(
-                cores,
-                tun,
-                &clients[..clients.len().min(2)],
-                last,
-                "出口集中失败复核",
-            )?;
-            remaining = nodes.iter().filter(|n| unknown_exit(n)).count();
-        }
-        log(format!(
-            "出口复核 {count}，恢复 {}，仍未知 {remaining}",
-            count - remaining
-        ));
-    }
-    Ok(count)
-}
-fn exit_burst(missing: usize, total: usize) -> bool {
-    missing >= 3 && missing >= total.div_ceil(3)
-}
-fn unknown_exit(node: &Node) -> bool {
-    nstr(node, "_exit")
-        .is_none_or(|cc| cc.len() != 2 || !cc.bytes().all(|b| b.is_ascii_uppercase()))
-}
-fn exit_pass(
-    cores: &CoreGuard,
-    tun: &crate::tun::TunGuard,
-    clients: &[reqwest::blocking::Client],
-    nodes: Vec<&mut Node>,
-    label: &'static str,
-) -> Result<()> {
-    let progress = crate::progress::Progress::new(label, nodes.len());
-    let pending = Mutex::new(nodes);
-    let work = |lane: usize| -> Result<()> {
-        let client = &clients[lane];
-        loop {
-            tun.ensure_active()?;
-            let next = pending.lock().unwrap_or_else(|err| err.into_inner()).pop();
-            let Some(node) = next else { return Ok(()) };
-            let switched = cores.get(lane)?.as_ref().expect("已检查内核").api(
-                "/proxies/GLOBAL",
-                "PUT",
-                Some(&json!({ "name": node_name(node) })),
-                None,
-            );
-            match (lane, switched) {
-                (i, Err(err)) if i > 0 => {
-                    log(format!("出口并发内核切换失败，剩余节点交由主内核：{err:#}"));
-                    pending
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .push(node);
-
-                    return Ok(());
-                }
-                (_, switched) => {
-                    probe_node_exit(client, node, switched);
-                    progress.tick();
-                }
-            }
-        }
-    };
-    crate::workers::drain(clients.len(), work)
-}
-
-// Historical evidence buys one fresh measurement, never a pass.
-fn retry_recent(
-    node: &Node,
-    recent: &HashSet<String>,
-    mut probe: impl FnMut() -> (Vec<i64>, i64),
-    retries: &std::sync::atomic::AtomicUsize,
-    recovered: &std::sync::atomic::AtomicUsize,
-) -> (Vec<i64>, i64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let first = probe();
-    if first.1 > 0 || !recent.contains(&identity_key(node)) {
-        return first;
-    }
-    retries.fetch_add(1, Relaxed);
-    let second = probe();
-    if second.1 > 0 {
-        recovered.fetch_add(1, Relaxed);
-    }
-    second
-}
-fn probe_node_exit(client: &reqwest::blocking::Client, node: &mut Node, switched: Result<String>) {
-    let kind = nstr(node, "type").unwrap_or_default().to_string();
-    let server = server_string(node);
-    let port = util::ni64_or(node, "port", 0);
-    let best = util::ni64_or(node, "_best", 0);
-    let result = switched.and_then(|_| {
-        std::thread::sleep(Duration::from_millis(300));
-        probe_exit(client)
-    });
-    match result {
-        Ok(exit) => {
-            node.insert("_exit".to_string(), exit.exit);
-            if let Some(city) = exit.city {
-                node.insert("_exit_city".to_string(), city);
-            }
-            node.insert("_exit_ip".to_string(), exit.ip);
-            node.insert("_isp".to_string(), exit.isp);
-            log(format!(
-                "  E {best:>5}ms {kind:<9} {server}:{port} -> {} {}",
-                node.get("_exit").map(value_string).unwrap_or_default(),
-                node.get("_exit_ip").map(value_string).unwrap_or_default(),
-            ));
-        }
-        Err(err) => {
-            node.insert("_exit".to_string(), Value::Null);
-            log(format!(
-                "  E {best:>5}ms {kind:<9} {server}:{port} -> 失败 {err}"
-            ));
-        }
-    }
-    std::thread::sleep(Duration::from_millis(150));
 }
 
 // ---------------------------------------------------------------------------
