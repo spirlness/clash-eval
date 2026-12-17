@@ -1,0 +1,41 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- 补充开源许可证与社区治理文档：`LICENSE`（MIT）、`SECURITY.md`、`CONTRIBUTING.md` 与 `CHANGELOG.md`。
+- 订阅源清单 URL 支持动态日期模板占位符：`{YYYY}`、`{MM}`、`{DD}`、`{YYYYMMDD}` 以及前推天数偏移 `{<TOKEN>:-<N>d}`（`0 <= N <= 30`，如 `{YYYYMMDD:-1d}`）。
+- 新增纯 Rust 离线 MaxMind DB (`Country.mmdb`) 解析器 `mmdb`，`geo` 阶段默认本地离线查询节点国别，不再默认向明文 `http://ip-api.com` 批量发送服务器 IP（可通过 `geo.online_fallback: true` 显式开启回退）。
+- 为 `cnodes serve` 与 `build-phone` 新增 `phone.token` 访问令牌鉴权（支持显式令牌与 `auto` 持久化至 `.cnodes-token`、`/<token>/` 路径前缀恒定时间校验、`--token` CLI 参数、访问日志脱敏、`Cache-Control: no-store` / `X-Content-Type-Options: nosniff` 响应头），并将 `serve` 升级为 8 线程并发处理。
+- 新增 `cnodes init` 自动探测与初始化向导（及 `start.cmd` `[I]` 入口）：自动探测 Clash Verge / Mihomo Party 路径、控制器地址与密钥、绑定 `local` profile、生成随机 `phone.token`、准备种子订阅并校验复制 `Country.mmdb`。
+- 新增免关全局 TUN 不断网旁路扫描与验证能力（`--bypass auto|interface|process|disable_tun` 与 `network.bypass_mode` / `network.bind_interface` / `network.bind_ip`）：支持自动枚举物理网卡（Windows `GetAdaptersAddresses` / `IP_UNICAST_IF`，Linux `/proc/net/route` / `SO_BINDTODEVICE`）与临时内核 `interface-name` 注入、`cnodes-mihomo` 进程直连规则隔离，`auto` 模式下旁路探测受阻可自动无缝回退至关闭 TUN；`start.cmd` 新增 `[7]` 快捷菜单项。
+- `build-phone` 同步发布通用 Clash Meta 订阅文件 `clash.yaml`（聚合 `pc.regions` + `phone.regions` + `phone.extra_regions` 并内建 DNS/规则组），`cnodes serve` / `daemon` 新增 `/clash.yaml` 与 `/clash-meta.yaml` 兼容路径并附加 `profile-update-interval: 24` 与 `Content-Disposition` 响应头，兼容 Clash Verge / Mihomo / FlClash / Stash 等全平台客户端。
+- 新增跨平台 `cnodes daemon` 常驻守护模式：单进程内并发运行多线程 HTTP 订阅服务与周期/每日定时维护调度器（`--interval-hours` / `--daily-at` / `--run-on-start` / `--no-initial-run` / `--max-runs`），支持 5 MiB 自动轮转日志 `data/ops/daemon.log`、运行状态快照 `data/ops/daemon-status.json`、按轮次细粒度维护锁及 `Ctrl-C` 优雅停机。
+
+### Changed
+
+- 将 `temp_core.secret` 默认值由固定弱口令 `"x"` 改为空 `""`，未显式配置或设为 `"auto"` 时每次启动主/辅临时内核均动态生成独立的 32 位随机一次性密钥。
+- 将 `config/sources.txt` 中硬编码过期日期的链接替换为动态日期模板并消除无关冲突重名。
+- 补全 Rust workspace 与子 crate（`cnodes-core`、`cnodes-cli`）的包元数据与 README 徽章、合规免责声明。
+- 将 `rust/test-support/live.py` 中对源清单数量的固定 `77` 校验改为可选参数 `--expected-sources` 与 `--sources` 支持。
+
+### Fixed
+
+- 修复 Release 打包工作流遗漏 `start.cmd`、`rust/start.ps1`、`LICENSE`、`CHANGELOG.md` 与 `docs/SOURCES.md` 的问题。
+- 修复 Release 解压目录布局下 `cnodes.cmd` 与 `rust/start.ps1` 无法识别根目录 `cnodes.exe` 的问题。
+
+## [1.0.0] - 2026-12-14
+
+### Added
+
+- 基于 Rust workspace（`cnodes-core` + `cnodes-cli`）构建完整的免费节点抓取、去重清洗、直连扫描、HTTPS 真实流量验证与双端下发流水线。
+- Windows `WSAPoll` 非阻塞 TCP 探测、双核交错首轮握手、多临时 `mihomo` 内核并发出口探测与 HTTPS 并行站点检查。
+- 扫描/验证共享 TUN 生命周期保护（`tun-recovery.json`）、跨进程维护互斥锁与电脑端三文件原子替换事务回滚（`apply-journal.json`）。
+- 手机端双缓冲版本原子发布（`.cnodes-current`）、二维码图集生成及局域网静态订阅 HTTP 服务（`cnodes serve`）。
+- `start.cmd` / `rust/start.ps1` UTF-8 交互式控制台、`ops` Windows 计划任务管理、`metrics` / `compare` 脱敏运行指标对比，以及 GitHub Actions CI / Release / Dependabot 自动化配置。

@@ -133,6 +133,16 @@ fn reload_recovered_runtime(
 /// 非 `args.apply` 时只写 `pc-preview.yaml` 并记录 dry-run 日志；`apply` 为真时
 /// 继续调用 [`_apply`] 下发（测试绝不触发）。开始前会恢复上次未完成的下发事务。
 pub fn build(cfg: &Config, run: &Run, args: &BuildPcArgs) -> Result<PcInfo> {
+    build_checked(cfg, run, args, &|| Ok(()))
+}
+
+pub(crate) fn build_checked(
+    cfg: &Config,
+    run: &Run,
+    args: &BuildPcArgs,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<PcInfo> {
+    check()?;
     recover_pending(cfg)?;
     let verified_raw = read_json(&run.file("verified.json"), Value::Null)?;
     let verified = verified_nodes(&verified_raw, run)?;
@@ -188,6 +198,7 @@ pub fn build(cfg: &Config, run: &Run, args: &BuildPcArgs) -> Result<PcInfo> {
         return Ok(info);
     }
 
+    check()?;
     _apply(cfg, &mut data, run, !args.no_prune)?;
     Ok(info)
 }

@@ -18,7 +18,7 @@ pub enum Mode {
     Custom,
 }
 impl Mode {
-    fn configure(self, cfg: &Config, throughput: bool) -> Config {
+    fn configure(self, cfg: &Config, throughput: bool, bypass: Option<&str>) -> Result<Config> {
         let mut cfg = cfg.clone();
         if throughput {
             // Only scheduling limits change. Keep budgets, deadlines and eligibility intact.
@@ -28,6 +28,10 @@ impl Mode {
             cfg.data["scan"]["refine_workers"] = 32.into();
             cfg.data["pc"]["recheck_workers"] = 10.into();
         }
+        if let Some(bypass) = bypass {
+            crate::config::validate_bypass_mode(bypass)?;
+            cfg.data["network"]["bypass_mode"] = serde_json::json!(bypass);
+        }
         if self == Self::Full {
             cfg.data["fetch"]["backoff"] = false.into();
         }
@@ -35,7 +39,7 @@ impl Mode {
             cfg.data["scan"]["max_profiles"] =
                 serde_json::json!(cfg.get_i64("scan.max_profiles", 6144).clamp(1, 1024));
         }
-        cfg
+        Ok(cfg)
     }
 }
 
@@ -58,15 +62,48 @@ pub fn resume(cfg: &Config, name: Option<&str>, apply: bool) -> Result<()> {
     {
         bail!("已结束、已进入电脑发布或 --apply 与原运行不符，拒绝重放")
     }
-    let cfg = cp.mode.configure(cfg, cp.throughput);
-    cp.valid(&cfg, &run)?;
-    execute(&cfg, run, cp, true)
+    let cfg = cp
+        .mode
+        .configure(cfg, cp.throughput, cp.bypass.as_deref())?;
+    let cfg = resume_config(&cp, cfg, &run)?;
+    execute(&cfg, run, cp, true, &|| Ok(()))
 }
+// 守护进程把 auto 解析为本次服务使用的令牌。续跑仍须匹配完整指纹，
+// 不能生成新令牌，也不把令牌明文写进 checkpoint。
+fn resume_config(cp: &Checkpoint, mut cfg: Config, run: &Run) -> Result<Config> {
+    if let Err(original) = cp.valid(&cfg, run) {
+        if !cfg.get_str("phone.token", "").eq_ignore_ascii_case("auto") {
+            return Err(original);
+        }
+        let Some(token) = crate::phone_output::resolve_phone_token(&cfg, false)? else {
+            return Err(original);
+        };
+        cfg.data["phone"]["token"] = token.into();
+        cp.valid(&cfg, run)?;
+    }
+    Ok(cfg)
+}
+
 pub fn maintain(cfg: &Config, args: MaintainArgs, mode: Mode, preview: bool) -> Result<()> {
+    maintain_until(cfg, args, mode, preview, &|| false)
+}
+
+pub(crate) fn maintain_until(
+    cfg: &Config,
+    args: MaintainArgs,
+    mode: Mode,
+    preview: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<()> {
+    let check = || {
+        anyhow::ensure!(!stop(), "收到停机信号，取消后续维护");
+        Ok(())
+    };
+    check()?;
     if preview && args.apply {
         bail!("预览不能下发")
     }
-    let cfg = mode.configure(cfg, args.throughput);
+    let cfg = mode.configure(cfg, args.throughput, args.bypass.as_deref())?;
     let run = state::new_run(&cfg, args.run.as_deref())?;
     let source = args
         .sources
@@ -82,10 +119,17 @@ pub fn maintain(cfg: &Config, args: MaintainArgs, mode: Mode, preview: bool) -> 
         scanned: false,
         version: checkpoint::VERSION,
         fingerprint: String::new(),
+        bypass: args.bypass,
     };
-    execute(&cfg, run, cp, false)
+    execute(&cfg, run, cp, false, &check)
 }
-fn execute(cfg: &Config, run: Run, mut cp: Checkpoint, resuming: bool) -> Result<()> {
+fn execute(
+    cfg: &Config,
+    run: Run,
+    mut cp: Checkpoint,
+    resuming: bool,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
     util::set_log(Some(&run.log_path("maintain")));
     util::log(format!("=== 维护运行 {} ===", run.name()));
 
@@ -103,8 +147,11 @@ fn execute(cfg: &Config, run: Run, mut cp: Checkpoint, resuming: bool) -> Result
         summary.phone_published = old.phone_published;
     }
     util::log(format!(
-        "模式 {:?}，手机发布 {}，电脑下发 {}，扫描和验证将临时关闭 TUN",
-        cp.mode, !cp.preview, cp.apply
+        "模式 {:?}，手机发布 {}，电脑下发 {}，直连策略 {}",
+        cp.mode,
+        !cp.preview,
+        cp.apply,
+        cfg.get_str("network.bypass_mode", "disable_tun")
     ));
     let outcome = (|| -> Result<()> {
         // 上次下发若停在 pending，先恢复线上文件与旧 runtime；失败也要留下摘要。
@@ -114,6 +161,7 @@ fn execute(cfg: &Config, run: Run, mut cp: Checkpoint, resuming: bool) -> Result
         })?;
 
         if !resuming {
+            check()?;
             let src_file = cp.source.clone();
             let items = summary.stage(&run, "prepare", || {
                 if !src_file.exists() {
@@ -123,6 +171,7 @@ fn execute(cfg: &Config, run: Run, mut cp: Checkpoint, resuming: bool) -> Result
                 Ok(sources_mod::load_sources(&src_file))
             })?;
 
+            check()?;
             util::log(format!("[1/6] 下载 {} 个源", items.len()));
             let fetched = summary.stage(&run, "fetch", || {
                 sources_mod::fetch_all(cfg, &items, &run.file("sources"), None)
@@ -131,6 +180,7 @@ fn execute(cfg: &Config, run: Run, mut cp: Checkpoint, resuming: bool) -> Result
             summary.counts.fetched_fail = fetched.fail;
             summary.counts.fetched_bytes = fetched.bytes;
 
+            check()?;
             util::log("[2/6] 解析候选池");
             let pool_info =
                 summary.stage(&run, "pool", || pool::run(cfg, &run, &PoolArgs::default()))?;
@@ -139,6 +189,7 @@ fn execute(cfg: &Config, run: Run, mut cp: Checkpoint, resuming: bool) -> Result
 
             cp.save(cfg, &run)?;
         }
+        check()?;
         let verified = if !cp.scanned {
             if resuming && run.file("tcp-cache.json").exists() {
                 // Failed attempts may have left a cache without a completed scan.
@@ -150,7 +201,8 @@ fn execute(cfg: &Config, run: Run, mut cp: Checkpoint, resuming: bool) -> Result
                     )),
                 )?;
             }
-            crate::workers::with_direct_session(cfg, |cores, tun| {
+            crate::workers::with_direct_session(cfg, check, |cores, tun| {
+                check()?;
                 util::log("[3/6] 直连扫描");
                 let scanned = summary.stage(&run, "scan", || {
                     scan::run_in_window(
@@ -168,12 +220,14 @@ fn execute(cfg: &Config, run: Run, mut cp: Checkpoint, resuming: bool) -> Result
                 cp.scanned = true;
                 cp.save(cfg, &run)?;
 
+                check()?;
                 util::log("[4/6] 真实流量验证");
                 summary.stage(&run, "verify", || {
                     verify::run_in_window(cfg, &run, &VerifyArgs::default(), cores, tun)
                 })
             })?
         } else {
+            check()?;
             util::log("[4/6] 真实流量验证");
             summary.stage(&run, "verify", || {
                 verify::run(cfg, &run, &VerifyArgs::default())
@@ -185,9 +239,10 @@ fn execute(cfg: &Config, run: Run, mut cp: Checkpoint, resuming: bool) -> Result
             .filter(|node| util::https_verified(node))
             .count();
 
+        check()?;
         util::log("[5/6] 手机端产物");
         let phone = summary.stage(&run, "phone", || {
-            build_phone::build(
+            build_phone::build_checked(
                 cfg,
                 &run,
                 &BuildPhoneArgs {
@@ -196,18 +251,20 @@ fn execute(cfg: &Config, run: Run, mut cp: Checkpoint, resuming: bool) -> Result
                         .preview
                         .then(|| run.file("phone-preview").to_string_lossy().into_owned()),
                 },
+                check,
             )
         })?;
         summary.counts.phone_nodes = phone.len();
         summary.phone_published = Some(!cp.preview);
         summary.write(&run)?;
+        check()?;
         if cp.apply {
             util::write_synced(&run.file("pc-started"), &b"started"[..])?;
         }
 
         util::log("[6/6] 电脑订阅");
         summary.stage(&run, "pc", || {
-            build_pc::build(
+            build_pc::build_checked(
                 cfg,
                 &run,
                 &BuildPcArgs {
@@ -215,6 +272,7 @@ fn execute(cfg: &Config, run: Run, mut cp: Checkpoint, resuming: bool) -> Result
                     apply: cp.apply,
                     no_prune: false,
                 },
+                check,
             )
             .map(|_| ())
         })?;
@@ -269,7 +327,7 @@ mod tests {
             source: None,
             data: crate::config::defaults(),
         };
-        let mut tuned = Mode::Daily.configure(&cfg, true);
+        let mut tuned = Mode::Daily.configure(&cfg, true, None).unwrap();
         crate::config::validate(&tuned).unwrap();
         for (section, key, value) in [
             ("fetch", "workers", 24),
@@ -317,10 +375,25 @@ mod tests {
             version: checkpoint::VERSION,
             fingerprint: String::new(),
             created: chrono::Utc::now().timestamp(),
+            bypass: None,
         };
         cp.save(&cfg, &run)?;
         assert_eq!(cp.fingerprint.len(), 64);
         Checkpoint::load(&run)?.valid(&cfg, &run)?;
+        let mut auto = cfg.clone();
+        auto.data["phone"]["token"] = "auto".into();
+        let token = crate::phone_output::resolve_phone_token(&auto, true)?.unwrap();
+        let mut pinned = auto.clone();
+        pinned.data["phone"]["token"] = token.clone().into();
+        cp.save(&pinned, &run)?;
+        assert!(!fs::read_to_string(run.file("checkpoint.json"))?.contains(&token));
+        assert_eq!(resume_config(&cp, auto.clone(), &run)?.data, pinned.data);
+        fs::write(
+            auto.path("paths.output", None)?.join(".cnodes-token"),
+            "changed",
+        )?;
+        assert!(resume_config(&cp, auto, &run).is_err());
+        cp.save(&cfg, &run)?;
         let mut summary = ops::RunSummary::new(&run, false);
         summary.mode = Some(cp.mode);
         summary.preview = true;

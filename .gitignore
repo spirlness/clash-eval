@@ -1,5 +1,8 @@
 # 本机配置含密钥
 config/settings.yaml
+config/settings.yaml.bak
+config/settings.yaml.tmp
+.cnodes-token
 
 # 运行数据与产物
 data/

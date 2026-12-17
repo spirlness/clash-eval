@@ -124,14 +124,39 @@ fn non_zero(timeout: Duration) -> Duration {
     timeout.max(Duration::from_millis(1))
 }
 
-/// 控制探测：连接目标并返回耗时（毫秒，失败也返回耗时）。
+fn connect_stream_v4(
+    addr: SocketAddrV4,
+    timeout: Duration,
+    bind: Option<&crate::bypass::OutboundBind>,
+) -> io::Result<TcpStream> {
+    let timeout = non_zero(timeout);
+    let Some(bind) = bind else {
+        return TcpStream::connect_timeout(&SocketAddr::V4(addr), timeout);
+    };
+    let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    crate::bypass::bind_socket_v4(&sock, addr, bind)?;
+    sock.connect_timeout(&SockAddr::from(SocketAddr::V4(addr)), timeout)?;
+    Ok(TcpStream::from(sock))
+}
+
+/// 控制探测：连接目标并返回耗时（毫秒，失败也返回耗时），自动应用当前活跃出站网卡绑定。
 pub fn control_probe(target: &str, timeout: Duration) -> f64 {
+    let bind = crate::bypass::active_outbound();
+    control_probe_with_bind(target, timeout, bind.as_ref())
+}
+
+/// 带显式出站绑定信息的控制探测。
+pub fn control_probe_with_bind(
+    target: &str,
+    timeout: Duration,
+    bind: Option<&crate::bypass::OutboundBind>,
+) -> f64 {
     let start = Instant::now();
     if let Some((host, port)) = split_host_port(target) {
         if let Ok(mut addresses) = (host, port).to_socket_addrs() {
-            // Python 默认 socket 是 AF_INET，只会尝试解析出的 IPv4 地址。
-            if let Some(address) = addresses.find(|addr| addr.is_ipv4()) {
-                let _ = TcpStream::connect_timeout(&address, non_zero(timeout));
+            // 默认仅尝试解析出的首个 IPv4 地址。
+            if let Some(SocketAddr::V4(v4)) = addresses.find(|addr| addr.is_ipv4()) {
+                let _ = connect_stream_v4(v4, timeout, bind);
             }
         }
     }
@@ -150,7 +175,8 @@ pub(crate) struct TcpProbe {
     pub connect_time: Duration,
 }
 
-pub(crate) type DnsCache = std::sync::Mutex<std::collections::HashMap<String, std::net::Ipv4Addr>>;
+pub(crate) type DnsCache =
+    std::sync::Mutex<std::collections::HashMap<String, Option<std::net::Ipv4Addr>>>;
 pub(crate) fn tcp_probe_timed(node: &Node, timeout: Duration, dns: &DnsCache) -> TcpProbe {
     let started = Instant::now();
     let target = resolve_tcp_target(node, dns);
@@ -209,7 +235,14 @@ pub(crate) fn tcp_probe_batch<'a>(
         });
 
     let targets: Vec<Option<SocketAddrV4>> = resolved.iter().map(|(t, _)| *t).collect();
-    let connected = connect_batch(&targets, non_zero(timeout), workers, on_done);
+    let outbound = crate::bypass::active_outbound();
+    let connected = connect_batch(
+        &targets,
+        non_zero(timeout),
+        workers,
+        outbound.as_ref(),
+        on_done,
+    );
     todo.iter()
         .zip(resolved)
         .zip(connected)
@@ -231,6 +264,7 @@ fn connect_batch(
     targets: &[Option<SocketAddrV4>],
     timeout: Duration,
     workers: usize,
+    outbound: Option<&crate::bypass::OutboundBind>,
     on_done: &(impl Fn() + Sync),
 ) -> Vec<(Option<(String, i64)>, Duration)> {
     use std::os::windows::io::AsRawSocket;
@@ -252,10 +286,18 @@ fn connect_batch(
         total_started: Instant,
     }
 
-    fn start_nonblocking(target: SocketAddrV4) -> StartOutcome {
+    fn start_nonblocking(
+        target: SocketAddrV4,
+        outbound: Option<&crate::bypass::OutboundBind>,
+    ) -> StartOutcome {
         let Ok(sock) = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)) else {
             return StartOutcome::Failed;
         };
+        if let Some(bind) = outbound {
+            if crate::bypass::bind_socket_v4(&sock, target, bind).is_err() {
+                return StartOutcome::Failed;
+            }
+        }
         if sock.set_nonblocking(true).is_err() {
             return StartOutcome::Failed;
         }
@@ -304,7 +346,7 @@ fn connect_batch(
             let Some(idx) = queue.pop() else { break };
             let target = targets[idx].expect("队列只包含合法目标");
             let total_started = Instant::now();
-            match start_nonblocking(target) {
+            match start_nonblocking(target, outbound) {
                 StartOutcome::Pending(socket) => inflight.push(Inflight {
                     idx,
                     target,
@@ -316,7 +358,7 @@ fn connect_batch(
                 }),
                 StartOutcome::Immediate(ms) => {
                     let second_started = Instant::now();
-                    match start_nonblocking(target) {
+                    match start_nonblocking(target, outbound) {
                         StartOutcome::Pending(socket) => inflight.push(Inflight {
                             idx,
                             target,
@@ -370,7 +412,7 @@ fn connect_batch(
                 if inflight[pos].attempt == 1 {
                     let second_started = Instant::now();
                     let target = inflight[pos].target;
-                    match start_nonblocking(target) {
+                    match start_nonblocking(target, outbound) {
                         StartOutcome::Pending(socket) => {
                             inflight[pos].socket = socket;
                             inflight[pos].attempt = 2;
@@ -430,6 +472,7 @@ fn connect_batch(
     targets: &[Option<SocketAddrV4>],
     timeout: Duration,
     workers: usize,
+    outbound: Option<&crate::bypass::OutboundBind>,
     on_done: &(impl Fn() + Sync),
 ) -> Vec<(Option<(String, i64)>, Duration)> {
     let run = || {
@@ -440,7 +483,7 @@ fn connect_batch(
                     return (None, Duration::ZERO);
                 };
                 let started = Instant::now();
-                let res = connect_twice(*target, timeout);
+                let res = connect_twice_with_bind(*target, timeout, outbound);
                 on_done();
                 (res, started.elapsed())
             })
@@ -451,6 +494,22 @@ fn connect_batch(
         .build()
         .map(|pool| pool.install(run))
         .unwrap_or_else(|_| run())
+}
+
+/// 实际节点域名可能被系统 DNS 映射为 TUN Fake-IP，而数字控制目标不会。
+pub(crate) fn has_fake_dns(nodes: &[&Node], dns: &DnsCache, workers: usize) -> Result<bool> {
+    if nodes.is_empty() {
+        return Ok(false);
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers.clamp(1, 128).min(nodes.len()))
+        .build()?;
+    Ok(pool.install(|| {
+        nodes.par_iter().any(|node| {
+            resolve_tcp_target(node, dns)
+                .is_some_and(|addr| matches!(addr.ip().octets(), [198, 18 | 19, _, _]))
+        })
+    }))
 }
 
 fn resolve_tcp_target(node: &Node, dns: &DnsCache) -> Option<SocketAddrV4> {
@@ -466,26 +525,36 @@ fn resolve_tcp_target(node: &Node, dns: &DnsCache) -> Option<SocketAddrV4> {
         return Some(SocketAddrV4::new(ip, port));
     }
     if let Some(ip) = dns.lock().ok()?.get(&host) {
-        return Some(SocketAddrV4::new(*ip, port));
+        return ip.map(|ip| SocketAddrV4::new(ip, port));
     }
     let ip = (host.as_str(), port)
         .to_socket_addrs()
-        .ok()?
-        .find_map(|address| match address {
-            SocketAddr::V4(v4) => Some(*v4.ip()),
-            SocketAddr::V6(_) => None,
-        })?;
+        .ok()
+        .and_then(|mut addresses| {
+            addresses.find_map(|address| match address {
+                SocketAddr::V4(v4) => Some(*v4.ip()),
+                SocketAddr::V6(_) => None,
+            })
+        });
     dns.lock().ok()?.insert(host, ip);
-    Some(SocketAddrV4::new(ip, port))
+    ip.map(|ip| SocketAddrV4::new(ip, port))
 }
 
 fn connect_twice(target: SocketAddrV4, timeout: Duration) -> Option<(String, i64)> {
+    let outbound = crate::bypass::active_outbound();
+    connect_twice_with_bind(target, timeout, outbound.as_ref())
+}
+
+fn connect_twice_with_bind(
+    target: SocketAddrV4,
+    timeout: Duration,
+    bind: Option<&crate::bypass::OutboundBind>,
+) -> Option<(String, i64)> {
     let timeout = non_zero(timeout);
-    let addr = SocketAddr::V4(target);
-    // Python 用 `int()` 截断毫秒；首次失败直接短路，避免对不可达端口再等一次完整超时。
+    // 首次失败直接短路，避免对不可达端口再等一次完整超时。
     connect_twice_with(|| {
         let start = Instant::now();
-        TcpStream::connect_timeout(&addr, timeout)
+        connect_stream_v4(target, timeout, bind)
             .ok()
             .map(|_| (start.elapsed().as_secs_f64() * 1000.0) as i64)
     })

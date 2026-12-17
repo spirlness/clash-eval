@@ -50,6 +50,13 @@ proxypool 类项目即使已经做过测活，也只当作**预筛选建议**，
 my_pool	https://example.com/clash.yaml
 ```
 
+按日期归档发布的公开源可使用动态日期占位符（`{YYYY}`、`{MM}`、`{DD}`、`{YYYYMMDD}`）及前推天数偏移（`{<TOKEN>:-<N>d}`，支持 `0` 到 `30` 天）：
+
+```text
+daily_sub	https://example.com/uploads/{YYYY}/{MM}/{YYYYMMDD}.yaml
+daily_prev	https://example.com/uploads/{YYYY:-1d}/{MM:-1d}/{YYYYMMDD:-1d}.yaml
+```
+
 要求：
 
 1. URL 返回 Clash/mihomo YAML、base64 订阅或 URI 列表之一（解析器自动识别）。

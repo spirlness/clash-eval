@@ -61,6 +61,22 @@ pub fn today() -> String {
     chrono::Local::now().format("%Y%m%d").to_string()
 }
 
+/// 生成密码学安全的小写十六进制随机令牌（`num_bytes` 字节 → `2 * num_bytes` 字符）。
+pub fn random_hex_token(num_bytes: usize) -> Result<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+
+    let mut bytes = vec![0u8; num_bytes];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("系统随机数生成器不可用"))?;
+    let mut out = String::with_capacity(num_bytes * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
 /// 读取 JSON；文件不存在时返回 `default`，解析失败时报错（与 Python 一致）。
 pub fn read_json(path: &Path, default: Value) -> Result<Value> {
     if !path.exists() {
@@ -508,5 +524,15 @@ mod tests {
         assert!(text.contains("k24: '24'"), "{text}");
         assert!(!text.contains("cnodesq"), "占位符未全部回填：{text}");
         assert_eq!(roundtrip(&value), value);
+    }
+
+    #[test]
+    fn random_hex_token_is_unique_and_lowercase_hex() {
+        let a = random_hex_token(16).expect("生成随机密钥 a");
+        let b = random_hex_token(16).expect("生成随机密钥 b");
+        assert_eq!(a.len(), 32);
+        assert_eq!(b.len(), 32);
+        assert_ne!(a, b);
+        assert!(a.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
     }
 }

@@ -170,11 +170,12 @@ fn temp_core_is_send_and_sync() {
     assert_send_sync::<TempCore>();
 }
 
-/// `build_config` 的键顺序与取值必须与 Python `core.build_config` 一致。
+/// `build_config` 的键顺序与取值必须与预期配置形状一致。
 #[test]
 fn build_config_matches_python_shape() {
     let tmp = tempfile::tempdir().expect("临时目录");
-    let cfg = test_config(tmp.path(), 9301, 9302);
+    let mut cfg = test_config(tmp.path(), 9301, 9302);
+    cfg.data["temp_core"]["secret"] = json!("x");
     let nodes = vec![socks_node("a", 1080), socks_node("b", 1081)];
     let value = build_config(&cfg, &nodes);
 
@@ -211,6 +212,36 @@ fn build_config_matches_python_shape() {
             "rules",
         ]
     );
+}
+
+#[test]
+fn temp_core_generates_distinct_random_secrets_by_default() {
+    let tmp = tempfile::tempdir().expect("临时目录");
+    let ports = free_ports(4);
+    let cfg_a = test_config(tmp.path(), ports[0], ports[1]);
+    let cfg_b = test_config(tmp.path(), ports[2], ports[3]);
+    let core_a = TempCore::new(
+        &cfg_a,
+        vec![socks_node("a", 1080)],
+        "a",
+        tmp.path(),
+        &tmp.path().join("a.log"),
+        false,
+    )
+    .expect("创建实例 A");
+    let core_b = TempCore::new(
+        &cfg_b,
+        vec![socks_node("b", 1081)],
+        "b",
+        tmp.path(),
+        &tmp.path().join("b.log"),
+        false,
+    )
+    .expect("创建实例 B");
+    assert_eq!(core_a.secret().len(), 32);
+    assert_eq!(core_b.secret().len(), 32);
+    assert_ne!(core_a.secret(), "x");
+    assert_ne!(core_a.secret(), core_b.secret());
 }
 
 /// `max_rounds=0` 时不做任何剔除，直接报「超过上限」（与 Python 一致）。

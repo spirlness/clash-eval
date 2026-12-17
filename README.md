@@ -1,8 +1,13 @@
 # clash-eval
 
+[![Rust CI](https://github.com/spirlness/clash-eval/actions/workflows/rust.yml/badge.svg)](https://github.com/spirlness/clash-eval/actions/workflows/rust.yml)
+[![Release](https://github.com/spirlness/clash-eval/actions/workflows/release.yml/badge.svg)](https://github.com/spirlness/clash-eval/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)
+
 个人免费节点流水线：从公开订阅源抓取节点，经直连扫描和真实流量验证后，下发到
-电脑端 Clash Verge（mihomo）和手机端 Shadowrocket。默认在本机手动执行，也可通过
-`ops` 安装 Windows 计划任务，实现每日维护与手机订阅服务持久化。
+电脑端 Clash Verge（mihomo）、手机端 Shadowrocket 以及通用 Clash Meta 客户端。默认在本机手动执行，也可通过
+`daemon` 跨平台常驻守护，或通过 `ops` 安装 Windows 计划任务，实现每日维护与订阅服务持久化。
 
 设计目标：**可重复、可检查、可回滚**——每步落盘证据，出错不破坏正在使用的网络。
 节点"当天有效"，不承诺长期可用；当前线上状态以 `.\cnodes.cmd status` 为准。
@@ -13,18 +18,15 @@
 
 ```powershell
 cargo build --locked --release --manifest-path rust\Cargo.toml
-if (-not (Test-Path config\settings.yaml)) {
-    Copy-Item config\settings.example.yaml config\settings.yaml
-}
+.\cnodes.cmd init
 ```
 
-首次使用时，填写 `config/settings.yaml` 中的 `clash.*` 和 `paths.*`，并准备
-`coretest/Country.mmdb`，然后用 `.\cnodes.cmd status` 核对本机配置。分步维护、
+`cnodes init` 会自动探测本机 Clash Verge / Mihomo Party 路径、控制器端口、密钥、生成随机手机订阅令牌 `phone.token`，并尝试准备 `coretest/Country.mmdb` 与种子订阅 `data/pc-subscription.yaml`（可加 `--dry-run` 预览，覆盖原有配置请加 `--force`）。随后用 `.\cnodes.cmd status` 核对本机配置。分步维护、
 电脑下发和计划任务见 [运维手册](docs/RUNBOOK.md)。构建检查见 [Rust 实现说明](rust/README.md#测试)。
 
 ## 日常入口
 
-Windows 日常推荐直接双击根目录的 `start.cmd` 打开交互式中文控制台（一键高并发维护并下发、查状态、重启手机订阅服务、续跑；也可在终端执行 `.\start.cmd 1`..`6` 直达对应功能）。
+Windows 日常推荐直接双击根目录的 `start.cmd` 打开交互式中文控制台（一键高并发维护并下发、自动旁路维护（必要时临时关闭 TUN） `[7]`、查状态、重启手机订阅服务、续跑；也可在终端执行 `.\start.cmd 1`..`7` 直达对应功能）。
 
 开发期间可以用 `.\cnodes-dev.cmd` 运行独立构建。它与 `.\cnodes.cmd` 共享本机配置和数据，
 不会自动替换计划任务使用的程序。两者执行维护时都可能改变线上状态。
@@ -55,19 +57,22 @@ Windows 日常推荐直接双击根目录的 `start.cmd` 打开交互式中文�
 
 | 命令 | 作用 | 关键参数 |
 | --- | --- | --- |
+| `init` | 自动探测本机 Clash 客户端并生成 `config/settings.yaml` | `--dry-run` `--force` `--clash-dir` `--mihomo` `--mmdb` |
+| --- | --- | --- |
 | `fetch` | 下载候选源并生成 `sources.index.json` | `--sources` `--workers` |
 | `pool` | 解析源并合并候选池 | `--dir` `--base` |
 | `geo` | 标注服务器国别（按国家扫描前使用） | `--country` |
-| `scan` | 按预算选样，依次 TCP → 握手 → 复测 → 并发出口探测 | `--country` `--all` `--no-sub` `--limit` |
-| `verify` | 并发请求同一节点的必需 HTTPS 站点 | `--limit` `--diagnostics` |
+| `scan` | 按预算选样，依次 TCP → 握手 → 复测 → 并发出口探测 | `--country` `--all` `--no-sub` `--limit` `--bypass` |
+| `verify` | 并发请求同一节点的必需 HTTPS 站点 | `--limit` `--diagnostics` `--bypass` |
 | `build-pc` | 构建电脑订阅（默认 dry-run） | `--apply` `--no-prune` |
-| `build-phone` | 生成手机端产物 | `--out` |
-| `serve` | 启动订阅 HTTP 服务 | `--port` `--bind` `--dir` |
+| `build-phone` | 生成手机端产物及通用 `clash.yaml` 订阅 | `--out` |
+| `serve` | 启动订阅 HTTP 服务（支持并发与令牌鉴权） | `--port` `--bind` `--dir` `--token` |
+| `daemon` | 跨平台守护模式（单进程并发 HTTP 服务 + 定时维护） | `--interval-hours` `--daily-at` `--run-on-start` `--apply` `--bypass` `--max-runs` |
 | `status` | 只读汇总：运行目录、订阅、控制器、服务、健康 | `--check`（异常时非零退出） |
 | `doctor` / `history` | 环境检查、历史阶段耗时 | `--last 5` |
 | `sources` | 统计近期源健康，check 会实际下载 | `status` / `report` / `check` |
 | `resume` | 在原目录中续跑未完成的维护 | `--run` / `--apply` |
-| `maintain` | 恢复中断事务后执行 fetch → pool → scan → verify → phone → pc | `--sources` `--mode` `--throughput` `--apply` `--preview` |
+| `maintain` | 恢复中断事务后执行 fetch → pool → scan → verify → phone → pc | `--sources` `--mode` `--throughput` `--apply` `--preview` `--bypass` |
 | `ops install` | 安装每日维护与登录启动服务任务 | `--apply` `--daily-at 03:17` |
 | `ops status` / `ops uninstall` | 查看 / 卸载本工具的计划任务 | — |
 
@@ -86,7 +91,7 @@ Windows 日常推荐直接双击根目录的 `start.cmd` 打开交互式中文�
 `build-pc --apply` 与 `maintain --apply` 会下发新电脑订阅。`build-pc` 和 `maintain`
 启动时会自动恢复未完成的下发事务，即使是 dry-run 也可能将线上文件恢复为旧版本。
 `scan`、`verify`、`build-pc` 和 `maintain` 共用跨进程锁，已有命令运行时会报忙退出。
-`scan` / `verify` 临时关闭 TUN，退出前核对恢复结果。恢复失败会返回非零，下一次持锁运行会重试。
+`scan` / `verify` 默认临时关闭 TUN。`--bypass interface|process` 保持 TUN 开启，旁路不可用时中止。`--bypass auto` 在旁路不可用时可临时关闭 TUN，退出前核对恢复结果。恢复失败会返回非零，下一次持锁运行会重试。
 
 ## 数据流
 
@@ -113,7 +118,7 @@ verified.json                 只有 _https_ok=true 才允许下发
 `geo → scan --country` 为可选旁路，按服务器国别缩小扫描范围。
 
 同地址换凭据或协议参数后会重新握手和验证。端点仍用于复用 TCP 探测结果和控制最终
-订阅的重复项。手机端整批成功后才发布，HTTP 订阅地址继续使用 `/shadowrocket-sub.txt`。
+订阅的重复项。手机端整批成功后才发布，HTTP 服务同时提供 `/shadowrocket-sub.txt` 与通用 `/clash.yaml`（及别名 `/clash-meta.yaml`）。
 
 默认扫描会保留当前订阅里的有效候选，之后优先安排近期通过的连接配置，再按端点
 轮流选择候选。同端点的连接配置各自验证，延后的候选可用 `scan --all` 补测。
@@ -160,9 +165,20 @@ clash-eval/
 - [docs/SOURCES.md](docs/SOURCES.md)：候选源与 proxypool 类项目、新增源的方法
 - [rust/README.md](rust/README.md)：实现说明与设计决策
 - [性能验证](rust/README.md#性能验证)：固定负载回放、真实网络对照与内存开销
+- [CONTRIBUTING.md](CONTRIBUTING.md)：贡献指南、不可破坏不变量与扩展清单
+- [SECURITY.md](SECURITY.md)：漏洞反馈渠道与安全使用边界
+- [CHANGELOG.md](CHANGELOG.md)：版本变更记录
 
 ## 注意
 
 - `config/settings.yaml`（控制器密钥）、`data/`、`output/`、`docs/reports/` 含节点凭据，
   不要提交、外发或粘贴到聊天工具。
 - 本项目只处理公开订阅源里的节点，不提供、不托管任何代理服务。
+
+## 许可证与免责声明
+
+- 本项目源码基于 [MIT License](LICENSE) 开源。
+- 运行时依赖的第三方组件需由用户按其各自许可证自行准备与使用：
+  - `mihomo` 内核（如 Clash Verge 附带的 `verge-mihomo.exe`）遵循 GPL-3.0 许可证；
+  - `Country.mmdb`（MaxMind GeoLite2 数据库）遵循 CC BY-SA 4.0 及 MaxMind 相关使用条款。
+- **免责声明**：本项目仅用于个人网络连通性评估与技术研究，所有候选源均来自公开网络。请严格遵守所在国家与地区的法律法规，不得将本项目用于任何违法违规用途。

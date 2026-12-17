@@ -81,7 +81,39 @@ pub fn resolve_domains(
     Ok(cache)
 }
 
-/// 批量查询 IP 国别并维护 `ip-geo.json`。
+/// 离线查询 IP 国别并维护 `ip-geo.json`（使用本地 `Country.mmdb`，零明文网络请求）。
+pub fn lookup_countries_offline(
+    ips: &[String],
+    cache_path: &Path,
+    mmdb_path: &Path,
+) -> Result<Map<String, Value>> {
+    let mut cache = read_cache(cache_path)?;
+    let todo: Vec<String> = ips
+        .iter()
+        .filter(|ip| !cache.contains_key(ip.as_str()))
+        .cloned()
+        .collect();
+    log(format!(
+        "IP 国别离线查询：共 {}，待查 {}",
+        ips.len(),
+        todo.len()
+    ));
+    if todo.is_empty() {
+        return Ok(cache);
+    }
+    let db = crate::mmdb::CountryDb::open(mmdb_path)?;
+    for ip in todo {
+        let cc = ip
+            .parse::<IpAddr>()
+            .ok()
+            .and_then(|addr| db.lookup_country(addr).ok().flatten());
+        cache.insert(ip, cc.map(Value::String).unwrap_or(Value::Null));
+    }
+    util::write_json(cache_path, &Value::Object(cache.clone()))?;
+    Ok(cache)
+}
+
+/// 批量查询 IP 国别并维护 `ip-geo.json`（在线明文 HTTP 回退实现）。
 ///
 /// 每批最多 100 条，批间休眠 4.2s；请求走 `no_proxy` 直连。单批失败只记日志并继续，
 /// 每批结束后都会把缓存落盘（与 Python 行为一致）。
@@ -170,7 +202,7 @@ pub fn country_distribution(pool: &[Node]) -> Vec<(String, usize)> {
 }
 
 /// `geo` 子命令：读 `pool.json`、解析/查询服务器国别、写 `pool-geo.json`。
-pub fn run(_cfg: &Config, run: &Run, args: &GeoArgs) -> Result<GeoInfo> {
+pub fn run(cfg: &Config, run: &Run, args: &GeoArgs) -> Result<GeoInfo> {
     let pool_path = run.file("pool.json");
     let pool_value = util::read_json(&pool_path, Value::Null)?;
     if pool_value.is_null() {
@@ -205,7 +237,26 @@ pub fn run(_cfg: &Config, run: &Run, args: &GeoArgs) -> Result<GeoInfo> {
         }
     }
     let ips: Vec<String> = ips.into_iter().collect();
-    let geo = batch_country(&ips, &run.file("ip-geo.json"))?;
+    let geo_cache = run.file("ip-geo.json");
+    let cached = read_cache(&geo_cache)?;
+    let geo = if ips.iter().all(|ip| cached.contains_key(ip.as_str())) {
+        cached
+    } else {
+        let mmdb_path = cfg
+            .path("paths.coretest", Some("coretest"))?
+            .join("Country.mmdb");
+        if mmdb_path.is_file() {
+            lookup_countries_offline(&ips, &geo_cache, &mmdb_path)?
+        } else if cfg.get_bool("geo.online_fallback", false) {
+            log("!! 未找到离线 Country.mmdb，按 geo.online_fallback 回退至在线 ip-api 查询");
+            batch_country(&ips, &geo_cache)?
+        } else {
+            bail!(
+                "缺少离线地理库 {}，请先运行 `cnodes init` 准备 Country.mmdb（若确需回退明文 ip-api 在线查询，可在 settings.yaml 中设置 geo.online_fallback: true）",
+                mmdb_path.display()
+            );
+        }
+    };
 
     for node in &mut pool {
         let server = node.get("server").map(value_string).unwrap_or_default();
@@ -251,15 +302,20 @@ pub fn run(_cfg: &Config, run: &Run, args: &GeoArgs) -> Result<GeoInfo> {
     })
 }
 
-/// 解析单个域名的第一个 IPv4（Python 的 `AF_INET` 查询）。
+/// 解析单个域名的 IP 地址（优先 IPv4，无 IPv4 时回退 IPv6）。
 fn resolve_one(domain: &str) -> Option<String> {
     let addrs = (domain, 443u16).to_socket_addrs().ok()?;
+    let mut fallback_v6 = None;
     for addr in addrs {
-        if let SocketAddr::V4(v4) = addr {
-            return Some(v4.ip().to_string());
+        match addr {
+            SocketAddr::V4(v4) => return Some(v4.ip().to_string()),
+            SocketAddr::V6(v6) if fallback_v6.is_none() => {
+                fallback_v6 = Some(v6.ip().to_string());
+            }
+            _ => {}
         }
     }
-    None
+    fallback_v6
 }
 
 /// 读取缓存对象；缺失、`null` 或其他「假值」内容都当作空缓存。

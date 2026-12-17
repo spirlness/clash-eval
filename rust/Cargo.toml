@@ -7,6 +7,11 @@ version = "1.0.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
+authors = ["spirlness"]
+repository = "https://github.com/spirlness/clash-eval"
+homepage = "https://github.com/spirlness/clash-eval"
+keywords = ["clash", "mihomo", "proxy", "subscription", "shadowrocket"]
+categories = ["command-line-utilities", "network-programming"]
 
 [workspace.dependencies]
 anyhow = "1"

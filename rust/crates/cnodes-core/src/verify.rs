@@ -151,9 +151,24 @@ pub(crate) fn run_in_window(
 
 /// 执行验证，返回带 `_https_ok` 的样本并写 `verified.json`。
 pub fn run(cfg: &Config, run: &Run, args: &VerifyArgs) -> Result<Vec<Node>> {
+    let mut cfg_owned;
+    let cfg = if let Some(ref bypass) = args.bypass {
+        crate::config::validate_bypass_mode(bypass)?;
+        cfg_owned = cfg.clone();
+        cfg_owned.data["network"]["bypass_mode"] = serde_json::json!(bypass);
+        &cfg_owned
+    } else {
+        cfg
+    };
     let (plan, mut sel) = prepare_selection(cfg, run, args)?;
 
     with_direct(cfg, run, "verify", "验证", |cores, tun| {
+        crate::workers::check_interface_dns(
+            cfg,
+            tun,
+            sel.iter(),
+            &crate::net::DnsCache::default(),
+        )?;
         verify_selected(cfg, run, &mut sel, cores, tun, &plan)
     })?;
     Ok(sel)

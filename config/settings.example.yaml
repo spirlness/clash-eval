@@ -19,13 +19,19 @@ clash:
   tun: true
 temp_core:
   port: 9099
-  secret: x
+  secret: ''
   mixed_port: 7893
+geo:
+  online_fallback: false
 network:
   proxy: http://127.0.0.1:7897
   control_target: 1.2.3.4:443
   control_min_ms: 1500
   fetch_proxy_first: true
+  # 直连探测旁路模式：disable_tun（默认，临时关闭 TUN）| auto（优先物理网卡/进程规则免关 TUN，失败回退）| interface | process
+  bypass_mode: disable_tun
+  bind_interface: ''
+  bind_ip: ''
 fetch:
   backoff: false
   workers: 6
@@ -77,6 +83,7 @@ pc:
 phone:
   port: 59192
   host: auto
+  token: ''
   max_per_region: 2
   regions:
   - HK

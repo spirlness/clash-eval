@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use cnodes_core::build_phone::{
-    build, hy2_uri, lan_ip, q, qr_png, ss_uri, sub_url, trojan_uri, vless_uri, vmess_uri,
+    build, clash_sub_url_with_token, hy2_uri, lan_ip, q, qr_png, ss_uri, sub_url, trojan_uri,
+    vless_uri, vmess_uri,
 };
 use cnodes_core::config;
 use cnodes_core::types::{BuildPhoneArgs, Config, Node, Run};
@@ -122,6 +123,43 @@ fn lan_ip_and_sub_url_match_python() {
         sub_url(&cfg),
         expected["sub_url"].as_str().expect("sub_url")
     );
+
+    let mut tokenized = cfg.clone();
+    tokenized.data["phone"]["token"] = serde_json::json!("my-secret-token");
+    assert_eq!(
+        sub_url(&tokenized),
+        "http://192.168.77.5:59192/my-secret-token/shadowrocket-sub.txt"
+    );
+
+    let run_dir = tempfile::tempdir().expect("临时运行目录");
+    let out_dir = tempfile::tempdir().expect("临时输出目录");
+    std::fs::copy(
+        fixture_path("verified.json"),
+        run_dir.path().join("verified.json"),
+    )
+    .expect("复制 verified.json");
+    let mut auto_data = config::defaults();
+    auto_data["phone"]["host"] = Value::String("192.168.77.5".to_string());
+    auto_data["phone"]["token"] = serde_json::json!("auto");
+    let auto_cfg = Config {
+        data: auto_data,
+        source: None,
+        root: run_dir.path().to_path_buf(),
+    };
+    let run = Run {
+        path: run_dir.path().to_path_buf(),
+    };
+    let args = BuildPhoneArgs {
+        run: None,
+        out: Some(out_dir.path().to_string_lossy().to_string()),
+    };
+    build(&auto_cfg, &run, &args).expect("auto token 下 build-phone 应成功");
+    let persisted = std::fs::read_to_string(out_dir.path().join(".cnodes-token"))
+        .expect("应写入 .cnodes-token");
+    assert_eq!(persisted.trim().len(), 32);
+    let active = cnodes_core::phone_output::active_dir(out_dir.path()).unwrap();
+    let html = std::fs::read_to_string(active.join("index.html")).unwrap();
+    assert!(html.contains(&format!("/{}/shadowrocket-sub.txt", persisted.trim())));
 }
 
 #[test]
@@ -252,6 +290,49 @@ fn build_writes_python_compatible_artifacts() {
 
     let html = std::fs::read_to_string(active.join("index.html")).expect("读取 index.html");
     assert!(html.contains("shadowrocket-sub.txt"));
+    assert!(html.contains("clash.yaml"));
     assert!(html.contains("6 条直连节点"));
     assert!(active.join("shadowrocket-qr.zip").exists());
+
+    let clash_path = active.join("clash.yaml");
+    assert!(clash_path.is_file(), "应同步发布 clash.yaml 通用订阅");
+    let clash_yaml = std::fs::read_to_string(&clash_path).expect("读取 clash.yaml");
+    let clash_doc: Value = serde_yaml_ng::from_str(&clash_yaml).expect("clash.yaml 应为合法 YAML");
+    let proxies = clash_doc["proxies"].as_array().expect("proxies 应为数组");
+    assert!(!proxies.is_empty(), "clash.yaml proxies 不能为空");
+    for proxy in proxies {
+        let obj = proxy.as_object().expect("proxy 项应为对象");
+        assert!(
+            obj.keys().all(|k| !k.starts_with('_')),
+            "clash.yaml 节点不得包含内部元数据键：{obj:?}"
+        );
+    }
+    let groups = clash_doc["proxy-groups"]
+        .as_array()
+        .expect("proxy-groups 应为数组");
+    assert!(!groups.is_empty(), "proxy-groups 不能为空");
+    assert!(
+        clash_doc["rules"].as_array().is_some_and(|r| !r.is_empty()),
+        "rules 不能为空"
+    );
+    assert!(clash_doc["dns"].is_object(), "dns 配置块应存在");
+}
+
+#[test]
+fn clash_sub_url_respects_token_and_explicit_host() {
+    let mut cfg = Config {
+        data: config::defaults(),
+        source: None,
+        root: PathBuf::from("."),
+    };
+    cfg.data["phone"]["host"] = serde_json::json!("10.0.0.8");
+    cfg.data["phone"]["port"] = serde_json::json!(60001);
+    assert_eq!(
+        clash_sub_url_with_token(&cfg, None),
+        "http://10.0.0.8:60001/clash.yaml"
+    );
+    assert_eq!(
+        clash_sub_url_with_token(&cfg, Some("tok_abc")),
+        "http://10.0.0.8:60001/tok_abc/clash.yaml"
+    );
 }

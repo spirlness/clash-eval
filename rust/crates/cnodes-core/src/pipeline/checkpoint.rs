@@ -14,6 +14,8 @@ pub(super) struct Checkpoint {
     pub(super) scanned: bool,
     pub(super) fingerprint: String,
     pub(super) created: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) bypass: Option<String>,
 }
 impl Checkpoint {
     pub(super) fn load(run: &Run) -> Result<Self> {

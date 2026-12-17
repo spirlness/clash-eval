@@ -371,6 +371,15 @@ pub(crate) fn run_in_window(
 
 /// 执行扫描，返回可用节点并写 `scan.json`。
 pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
+    let mut cfg_owned;
+    let cfg = if let Some(ref bypass) = args.bypass {
+        crate::config::validate_bypass_mode(bypass)?;
+        cfg_owned = cfg.clone();
+        cfg_owned.data["network"]["bypass_mode"] = serde_json::json!(bypass);
+        &cfg_owned
+    } else {
+        cfg
+    };
     let prepared = prepare_candidates(cfg, run_dir, args)?;
 
     with_direct(cfg, run_dir, "scan", "扫描", |cores, tun| {
@@ -417,6 +426,7 @@ fn scan_with_tun(
     let tcp_workers = cfg.concurrency()?.scan.tcp_workers.max(1);
     let tcp_timeout = Duration::from_secs_f64(cfg.get_f64("scan.tcp_timeout", 2.2).max(0.001));
     let dns = net::DnsCache::default();
+    crate::workers::check_interface_dns(cfg, tun, tcp_c.iter().chain(udp_c), &dns)?;
     let progress = crate::progress::Progress::new("TCP", todo.len());
     let probes: Vec<(&str, net::TcpProbe)> = if todo.is_empty() {
         Vec::new()

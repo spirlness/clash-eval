@@ -9,6 +9,7 @@ use anyhow::{bail, Context, Result};
 const CURRENT: &str = ".cnodes-current";
 const GENERATIONS: &str = ".cnodes-generations";
 const GENERATION_PREFIX: &str = "generation-";
+const TOKEN_FILE: &str = ".cnodes-token";
 
 pub(crate) fn stage(root: &Path) -> Result<tempfile::TempDir> {
     let versions = root.join(GENERATIONS);
@@ -69,5 +70,161 @@ pub fn active_dir(root: &Path) -> Result<PathBuf> {
 }
 
 pub(crate) fn is_private(name: &str) -> bool {
-    name.eq_ignore_ascii_case(CURRENT) || name.eq_ignore_ascii_case(GENERATIONS)
+    name.eq_ignore_ascii_case(CURRENT)
+        || name.eq_ignore_ascii_case(GENERATIONS)
+        || name.eq_ignore_ascii_case(TOKEN_FILE)
+}
+
+/// 仅在交互终端展示完整订阅链接，避免重定向和计划任务日志保存令牌。
+pub(crate) fn display_url(url: &str) -> String {
+    use std::io::IsTerminal;
+    if std::io::stdout().is_terminal() {
+        url.to_owned()
+    } else {
+        redacted_url(url)
+    }
+}
+
+pub(crate) fn redacted_url(url: &str) -> String {
+    match url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split_once('/'))
+    {
+        Some((host, path)) if path.contains('/') => {
+            format!(
+                "http://{host}/<token>/{}",
+                path.rsplit('/').next().unwrap_or_default()
+            )
+        }
+        _ => url.to_owned(),
+    }
+}
+
+/// 校验手机订阅访问令牌，确保其可安全嵌入 URL 路径段。
+pub fn validate_phone_token(token: &str) -> Result<()> {
+    if token.is_empty() {
+        bail!("phone.token 不能为空");
+    }
+    if token == "."
+        || token.contains("..")
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+    {
+        bail!("phone.token 仅允许 ASCII 字母、数字和 - _ . ~，不能为 . 或包含 ..");
+    }
+    Ok(())
+}
+
+/// 解析有效手机订阅令牌；当配置为 `auto` 时使用 `paths.output` 作为令牌文件目录。
+pub fn resolve_phone_token(
+    cfg: &crate::types::Config,
+    create_if_auto: bool,
+) -> Result<Option<String>> {
+    let dir = cfg.path("paths.output", Some("output/shadowrocket"))?;
+    resolve_phone_token_in(cfg, &dir, create_if_auto)
+}
+
+/// 在指定发布根目录下解析手机订阅令牌（支持 `""` / `"auto"` / 显式令牌）。
+pub fn resolve_phone_token_in(
+    cfg: &crate::types::Config,
+    output_dir: &Path,
+    create_if_auto: bool,
+) -> Result<Option<String>> {
+    let raw = cfg.get_str("phone.token", "");
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.eq_ignore_ascii_case("auto") {
+        let token_path = output_dir.join(TOKEN_FILE);
+        match fs::read_to_string(&token_path) {
+            Ok(existing) => {
+                let trimmed = existing.trim().to_string();
+                validate_phone_token(&trimmed)
+                    .with_context(|| format!("无效的令牌文件 {}", token_path.display()))?;
+                return Ok(Some(trimmed));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if !create_if_auto {
+                    return Ok(None);
+                }
+                fs::create_dir_all(output_dir)?;
+                let generated = crate::util::random_hex_token(16)?;
+                crate::util::write_synced(&token_path, generated.as_bytes())
+                    .context("写入手机订阅令牌失败")?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600));
+                }
+                return Ok(Some(generated));
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("读取令牌文件 {}", token_path.display()));
+            }
+        }
+    }
+    validate_phone_token(&raw)?;
+    Ok(Some(raw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config;
+    use crate::types::Config;
+
+    #[test]
+    fn token_is_one_url_safe_path_segment() {
+        for raw in [
+            "bad?query",
+            "bad#fragment",
+            "%2F",
+            "a/b",
+            "a\\b",
+            ".",
+            "..",
+            "a..b",
+            "中文",
+            " x",
+            "x ",
+            " ",
+        ] {
+            assert!(validate_phone_token(raw).is_err());
+            let mut data = config::defaults();
+            data["phone"]["token"] = serde_json::json!(raw);
+            let cfg = Config {
+                data,
+                source: None,
+                root: ".".into(),
+            };
+            assert!(config::validate(&cfg).is_err());
+        }
+        assert!(validate_phone_token("Az09._~-").is_ok());
+    }
+
+    #[test]
+    fn auto_phone_token_is_persisted_and_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut data = config::defaults();
+        data["phone"]["token"] = serde_json::json!("auto");
+        let cfg = Config {
+            data,
+            source: None,
+            root: dir.path().to_path_buf(),
+        };
+        assert_eq!(
+            resolve_phone_token_in(&cfg, dir.path(), false).unwrap(),
+            None
+        );
+        let first = resolve_phone_token_in(&cfg, dir.path(), true)
+            .unwrap()
+            .expect("应生成随机令牌");
+        assert_eq!(first.len(), 32);
+        let second = resolve_phone_token_in(&cfg, dir.path(), false)
+            .unwrap()
+            .expect("应复用已持久化令牌");
+        assert_eq!(first, second);
+        assert!(is_private(TOKEN_FILE));
+    }
 }

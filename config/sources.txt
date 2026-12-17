@@ -1,10 +1,11 @@
 # 免费节点源清单：名称<TAB>URL，每行一个；# 开头为注释
+# 支持日期占位符：{YYYY}、{MM}、{DD}、{YYYYMMDD} 及前推天数偏移（如 {YYYYMMDD:-1d} 表示前一天）
 kooker	https://raw.githubusercontent.com/kooker/FreeSubsCheck/main/mihomo.yaml
-fcn0	https://node.freeclashnode.com/uploads/2026/12/0-20261208.yaml
-fcn1	https://node.freeclashnode.com/uploads/2026/12/1-20261208.yaml
-fcn2	https://node.freeclashnode.com/uploads/2026/12/2-20261208.yaml
-fcn3	https://node.freeclashnode.com/uploads/2026/12/3-20261208.yaml
-fcn4	https://node.freeclashnode.com/uploads/2026/12/4-20261208.yaml
+fcn0_prev	https://node.freeclashnode.com/uploads/{YYYY:-1d}/{MM:-1d}/0-{YYYYMMDD:-1d}.yaml
+fcn1_prev	https://node.freeclashnode.com/uploads/{YYYY:-1d}/{MM:-1d}/1-{YYYYMMDD:-1d}.yaml
+fcn2_prev	https://node.freeclashnode.com/uploads/{YYYY:-1d}/{MM:-1d}/2-{YYYYMMDD:-1d}.yaml
+fcn3_prev	https://node.freeclashnode.com/uploads/{YYYY:-1d}/{MM:-1d}/3-{YYYYMMDD:-1d}.yaml
+fcn4_prev	https://node.freeclashnode.com/uploads/{YYYY:-1d}/{MM:-1d}/4-{YYYYMMDD:-1d}.yaml
 ruk1ng	https://raw.githubusercontent.com/Ruk1ng001/freeSub/main/clash.yaml
 nodesfree	https://raw.githubusercontent.com/nodesfree/clashnode/main/clash.yaml
 yy1588	https://raw.githubusercontent.com/yy1588133/proxy-pool/main/clash.yaml
@@ -45,14 +46,14 @@ barabama1	https://raw.githubusercontent.com/Barabama/FreeNodes/main/nodes/freecl
 barabama2	https://raw.githubusercontent.com/Barabama/FreeNodes/main/nodes/clashnode.yaml
 guhao	https://raw.githubusercontent.com/guhaoxin123/dsh-vpn/main/clash.yaml
 vpnsub	https://raw.githubusercontent.com/VPN-Subcription-Links/ClashX-V2Ray-TopFreeProxy/master/combine/clash.config.yaml
-fcn0	https://freeclashnode.com/uploads/2026/12/0-20261209.yaml
-fcn1	https://freeclashnode.com/uploads/2026/12/1-20261209.yaml
-fcn2	https://freeclashnode.com/uploads/2026/12/2-20261209.yaml
-fcn3	https://freeclashnode.com/uploads/2026/12/3-20261209.yaml
-fcn4	https://freeclashnode.com/uploads/2026/12/4-20261209.yaml
-nodefree	https://nodefree.org/dy/2026/12/20261209.yaml
-v2rayshare	https://v2rayshare.com/wp-content/uploads/2026/12/20261209.yaml
-aiboboxx	https://raw.githubusercontent.com/aiboboxx/clashfree/main/clash20261209.yml
+fcn0	https://freeclashnode.com/uploads/{YYYY}/{MM}/0-{YYYYMMDD}.yaml
+fcn1	https://freeclashnode.com/uploads/{YYYY}/{MM}/1-{YYYYMMDD}.yaml
+fcn2	https://freeclashnode.com/uploads/{YYYY}/{MM}/2-{YYYYMMDD}.yaml
+fcn3	https://freeclashnode.com/uploads/{YYYY}/{MM}/3-{YYYYMMDD}.yaml
+fcn4	https://freeclashnode.com/uploads/{YYYY}/{MM}/4-{YYYYMMDD}.yaml
+nodefree	https://nodefree.org/dy/{YYYY}/{MM}/{YYYYMMDD}.yaml
+nodefree_prev	https://nodefree.org/dy/{YYYY:-1d}/{MM:-1d}/{YYYYMMDD:-1d}.yaml
+v2rayshare_daily	https://v2rayshare.com/wp-content/uploads/{YYYY}/{MM}/{YYYYMMDD}.yaml
 barry64	https://raw.githubusercontent.com/barry-far/V2ray-Configs/main/All_Configs_base64_Sub.txt
 epod64	https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/All_Configs_base64_Sub.txt
 soroush	https://raw.githubusercontent.com/soroushmirzaei/telegram-configs-collector/main/protocols/vless

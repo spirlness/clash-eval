@@ -451,3 +451,350 @@ fn metrics_and_compare_are_offline_and_redact_secrets() {
         }
     }
 }
+
+#[test]
+fn init_generates_valid_settings_copies_mmdb_and_respects_force() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let clash_dir = tmp.path().join("clash-verge");
+    std::fs::create_dir_all(clash_dir.join("profiles")).unwrap();
+    std::fs::write(
+        clash_dir.join("clash-verge.yaml"),
+        "external-controller: '127.0.0.1:9097'\nsecret: super-secret-xyz\nmixed-port: 7897\n",
+    )
+    .unwrap();
+    std::fs::write(
+        clash_dir.join("profiles.yaml"),
+        "current: loc1\nitems:\n  - uid: loc1\n    type: local\n    name: Local\n    file: loc1.yaml\n",
+    )
+    .unwrap();
+    std::fs::write(clash_dir.join("profiles/loc1.yaml"), "proxies: []\n").unwrap();
+
+    // 合成最小合法 Country.mmdb
+    let mut mmdb = Vec::new();
+    mmdb.extend_from_slice(&[0u8; 6]);
+    mmdb.extend_from_slice(&[0u8; 16]);
+    mmdb.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+    mmdb.push((7 << 5) | 4);
+    for (k, t, v) in [
+        ("binary_format_major_version", 5usize, 2u8),
+        ("node_count", 6usize, 1u8),
+        ("record_size", 5usize, 24u8),
+        ("ip_version", 5usize, 4u8),
+    ] {
+        mmdb.push((2 << 5) | (k.len() as u8));
+        mmdb.extend_from_slice(k.as_bytes());
+        mmdb.push((t << 5) as u8 | 1);
+        mmdb.push(v);
+    }
+    std::fs::write(clash_dir.join("Country.mmdb"), mmdb).unwrap();
+
+    let fake_exe = tmp.path().join("verge-mihomo.exe");
+    std::fs::write(&fake_exe, b"stub").unwrap();
+    let custom_cfg = tmp.path().join("out/settings.yaml");
+
+    let first = binary()
+        .env("CNODES_ROOT", &root)
+        .env_remove("CNODES_CONFIG")
+        .args(["--config"])
+        .arg(&custom_cfg)
+        .args(["init", "--clash-dir"])
+        .arg(&clash_dir)
+        .args(["--mihomo"])
+        .arg(&fake_exe)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&first.stdout);
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(first.status.success(), "init 应成功：{stdout}\n{stderr}");
+    assert!(
+        !stdout.contains("super-secret-xyz") && !stderr.contains("super-secret-xyz"),
+        "输出不得泄露明文 secret"
+    );
+    assert!(custom_cfg.is_file());
+    assert!(root.join("coretest/Country.mmdb").is_file());
+    assert!(root.join("data/pc-subscription.yaml").is_file());
+
+    let loaded = cnodes_core::config::load(Some(&custom_cfg)).unwrap();
+    let token = loaded.get_str("phone.token", "");
+    assert_eq!(token.len(), 32);
+    assert!(!stdout.contains(&token), "输出不得泄露明文 phone.token");
+
+    let status = binary()
+        .env("CNODES_ROOT", &root)
+        .args(["--config"])
+        .arg(&custom_cfg)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "生成的配置应可被 status --json 加载"
+    );
+
+    // 无 --force 再次运行必须拒绝覆盖
+    let second = binary()
+        .env("CNODES_ROOT", &root)
+        .args(["--config"])
+        .arg(&custom_cfg)
+        .args(["init", "--clash-dir"])
+        .arg(&clash_dir)
+        .args(["--mihomo"])
+        .arg(&fake_exe)
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+
+    // 带 --force 应生成 .bak 备份并保留原有 phone.token
+    let forced = binary()
+        .env("CNODES_ROOT", &root)
+        .args(["--config"])
+        .arg(&custom_cfg)
+        .args(["init", "--force", "--clash-dir"])
+        .arg(&clash_dir)
+        .args(["--mihomo"])
+        .arg(&fake_exe)
+        .output()
+        .unwrap();
+    assert!(forced.status.success());
+    assert!(custom_cfg.with_file_name("settings.yaml.bak").is_file());
+    let reloaded = cnodes_core::config::load(Some(&custom_cfg)).unwrap();
+    assert_eq!(reloaded.get_str("phone.token", ""), token);
+}
+
+#[test]
+fn scan_interface_bypass_leaves_online_tun_untouched_and_injects_interface_name() {
+    let _serial = MAINTENANCE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+
+    // 模拟控制探测目标（代表 127.0.0.1 可达的直连探测目标）
+    let probe_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let probe_addr = probe_listener.local_addr().unwrap();
+    let probe_stop = Arc::new(AtomicBool::new(false));
+    let probe_worker = {
+        let stop = Arc::clone(&probe_stop);
+        let _ = probe_listener.set_nonblocking(true);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match probe_listener.accept() {
+                    Ok((stream, _)) => drop(stream),
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        })
+    };
+
+    // 模拟 Clash 控制器：记录收到的所有 PATCH /configs（不得被调用关闭 TUN）
+    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+    let patch_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let worker = {
+        let server = Arc::clone(&server);
+        let patches = Arc::clone(&patch_requests);
+        std::thread::spawn(move || {
+            while let Ok(mut req) = server.recv() {
+                if req.method() == &tiny_http::Method::Get && req.url() == "/configs" {
+                    let _ = req.respond(tiny_http::Response::from_string(
+                        r#"{"tun":{"enable":true}}"#,
+                    ));
+                } else {
+                    let mut body = String::new();
+                    let _ = req.as_reader().read_to_string(&mut body);
+                    patches.lock().unwrap().push(body);
+                    let _ = req.respond(tiny_http::Response::empty(204));
+                }
+            }
+        })
+    };
+    let _srv_guard = ServerGuard {
+        server: Arc::clone(&server),
+        worker: Some(worker),
+    };
+
+    // 假 mihomo 可执行脚本：截获 `-f <config>` 指向的临时配置后立即失败退出
+    let captured_cfg = root.path().join("captured-temp-core.yaml");
+    #[cfg(windows)]
+    let fake_exe = {
+        let p = root.path().join("stub-mihomo.cmd");
+        let script = format!(
+            "@echo off\r\n:loop\r\nif \"%~1\"==\"\" goto done\r\nif \"%~1\"==\"-f\" (\r\n  copy /Y \"%~2\" \"{}\" >nul\r\n  exit /b 1\r\n)\r\nshift\r\ngoto loop\r\n:done\r\nexit /b 1\r\n",
+            captured_cfg.display()
+        );
+        std::fs::write(&p, script).unwrap();
+        p
+    };
+    #[cfg(unix)]
+    let fake_exe = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = root.path().join("stub-mihomo.sh");
+        let script = format!(
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-f\" ]; then\n    cp \"$2\" \"{}\"\n    exit 1\n  fi\n  shift\ndone\nexit 1\n",
+            captured_cfg.display()
+        );
+        std::fs::write(&p, script).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+
+    let conf = root.path().join("settings.yaml");
+    std::fs::write(
+        &conf,
+        format!(
+            "clash:\n  exe: {}\n  controller: http://{}\nnetwork:\n  bypass_mode: interface\n  bind_interface: TestPhysicalNic0\n  bind_ip: 127.0.0.1\n  control_min_ms: 0\n  control_target: {}\n",
+            fake_exe.display(),
+            server.server_addr(),
+            probe_addr
+        ),
+    )
+    .unwrap();
+
+    let run = root.path().join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    // 写入 1 条 UDP 节点，绕过 TCP 阶段直接触发 TempCore 配置构造并调用 fake mihomo -t
+    std::fs::write(
+        run.join("pool.json"),
+        r#"[{"name":"hy2-test","type":"hysteria2","server":"8.8.4.4","port":4433,"password":"p"}]"#,
+    )
+    .unwrap();
+
+    let output = binary()
+        .env("CNODES_ROOT", root.path())
+        .args(["--config"])
+        .arg(&conf)
+        .args(["scan", "--no-sub", "--bypass", "interface", "--run"])
+        .arg(&run)
+        .output()
+        .unwrap();
+
+    probe_stop.store(true, Ordering::Relaxed);
+    let _ = probe_worker.join();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let patches = patch_requests.lock().unwrap().clone();
+    assert!(
+        patches.is_empty(),
+        "interface 旁路模式绝不应发送 PATCH /configs 关闭 TUN：{patches:?}\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        captured_cfg.is_file(),
+        "假 mihomo 应收到 TempCore 临时配置文件；stdout={stdout}\nstderr={stderr}"
+    );
+    let yaml_text = std::fs::read_to_string(&captured_cfg).unwrap();
+    let has_iface = yaml_text.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == "interface-name: TestPhysicalNic0"
+            || trimmed == "interface-name: 'TestPhysicalNic0'"
+            || trimmed == "interface-name: \"TestPhysicalNic0\""
+    });
+    assert!(
+        has_iface,
+        "临时内核配置必须注入 interface-name：\n{yaml_text}"
+    );
+}
+
+#[test]
+fn scan_auto_bypass_falls_back_to_disable_tun_when_bypass_probe_is_intercepted() {
+    let _serial = MAINTENANCE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+
+    // 探测目标起初立即应答（模拟 TUN 拦截导致旁路探测“过快”），
+    // 模拟控制器收到 tun.enable=false 后关闭监听，探测恢复为真实的慢速直连。
+    let intercept_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let probe_addr = intercept_listener.local_addr().unwrap();
+    intercept_listener.set_nonblocking(true).unwrap();
+    let intercepting = Arc::new(AtomicBool::new(true));
+    let intercept_thread = {
+        let intercepting = Arc::clone(&intercepting);
+        std::thread::spawn(move || {
+            while intercepting.load(Ordering::SeqCst) {
+                match intercept_listener.accept() {
+                    Ok((stream, _)) => drop(stream),
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        })
+    };
+
+    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+    let enabled = Arc::new(AtomicBool::new(true));
+    let events = Arc::new(Mutex::new(Vec::<bool>::new()));
+
+    let worker = {
+        let server = Arc::clone(&server);
+        let enabled = Arc::clone(&enabled);
+        let events = Arc::clone(&events);
+        let intercepting = Arc::clone(&intercepting);
+        std::thread::spawn(move || {
+            while let Ok(mut req) = server.recv() {
+                if req.method() == &tiny_http::Method::Get && req.url() == "/configs" {
+                    let on = enabled.load(Ordering::SeqCst);
+                    let _ = req.respond(tiny_http::Response::from_string(format!(
+                        r#"{{"tun":{{"enable":{on}}}}}"#
+                    )));
+                } else if req.method() == &tiny_http::Method::Get {
+                    let _ = req.respond(tiny_http::Response::from_string(r#"{"rules":[]}"#));
+                } else {
+                    let mut body = String::new();
+                    let _ = req.as_reader().read_to_string(&mut body);
+                    let on = body.contains("true");
+                    events.lock().unwrap().push(on);
+                    enabled.store(on, Ordering::SeqCst);
+                    if !on {
+                        intercepting.store(false, Ordering::SeqCst);
+                    }
+                    let _ = req.respond(tiny_http::Response::empty(204));
+                }
+            }
+        })
+    };
+    let _srv_guard = ServerGuard {
+        server: Arc::clone(&server),
+        worker: Some(worker),
+    };
+
+    let conf = root.path().join("settings.yaml");
+    std::fs::write(
+        &conf,
+        format!(
+            "clash:\n  controller: http://{}\nnetwork:\n  bypass_mode: auto\n  bind_interface: TestNicFallback\n  bind_ip: 127.0.0.1\n  control_min_ms: 1500\n  control_target: {}\n",
+            server.server_addr(),
+            probe_addr
+        ),
+    )
+    .unwrap();
+
+    let run = root.path().join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("pool.json"), "[]").unwrap();
+
+    let output = binary()
+        .env("CNODES_ROOT", root.path())
+        .args(["--config"])
+        .arg(&conf)
+        .args(["scan", "--no-sub", "--bypass", "auto", "--run"])
+        .arg(&run)
+        .output()
+        .unwrap();
+
+    intercepting.store(false, Ordering::SeqCst);
+    let _ = intercept_thread.join();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "旁路探测受阻时应自动回退并成功完成 scan：\nstdout={stdout}\nstderr={stderr}"
+    );
+    let seen = events.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![false, true],
+        "回退为 disable_tun 后应先后关闭与恢复 TUN：{seen:?}\nstdout={stdout}"
+    );
+    assert!(
+        stdout.contains("关闭 TUN") || stdout.contains("回退"),
+        "应记录降级日志：{stdout}"
+    );
+}

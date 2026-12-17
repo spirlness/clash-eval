@@ -25,7 +25,11 @@ const controller = http.createServer(async (req, res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   const rawBody = Buffer.concat(chunks).toString('utf8');
-  if (req.url === '/source') {
+  if (req.url === '/slow-source') {
+    fs.writeFileSync(path.join(dir, 'fetch.tsv'), 'begin\tfetch\n');
+    await new Promise(resolve => setTimeout(resolve, 1200));
+  }
+  if (req.url === '/source' || req.url === '/slow-source') {
     res.writeHead(200);
     res.end('proxies: ' + JSON.stringify(nodes.map(({ name, type, server, port, password }) => ({ name, type, server, port, password }))));
     return;
@@ -193,6 +197,39 @@ async function exercise(label, exe, stage, extra = {}) {
 }
 
 // The proxy intentionally returns 502. No unverified node may reach either publisher.
+async function interruptDaemonFetch() {
+  const base = path.join(dir, 'daemon-stop');
+  fs.mkdirSync(base);
+  const address = 'http://127.0.0.1:' + controller.address().port;
+  const cfg = path.join(base,'settings.json');
+  const sources = path.join(base,'sources.txt');
+  const sub = path.join(base,'sub.yaml');
+  fs.writeFileSync(sub, 'proxies: []\n');
+  fs.writeFileSync(sources,'local ' + address + '/slow-source\n');
+  fs.writeFileSync(cfg, JSON.stringify({
+    paths: { data:base, coretest:path.join(base,'core'), output:path.join(base,'phone') },
+    clash: { controller:address, exe:fixture, subscription:sub },
+    network: { proxy:'', fetch_proxy_first:false, control_target:'127.0.0.1:1', control_min_ms:0 }
+  }));
+  const args = ['--config',cfg,'daemon','--bind','127.0.0.1','--port','0','--sources',sources,
+                '--run-on-start','--max-runs','1','--apply'];
+  writes = [];
+  const rc = await run(fixture, ['--interrupt-run',newExe,args.map(a => '"'+a+'"').join(' '),
+    path.join(dir,'fetch.tsv')], {...process.env,CNODES_ROOT:base,CNODES_FIXTURE_DIR:base},
+    path.join(base,'signal.log'));
+  assert.equal(rc,130);
+  assert.deepEqual(writes,[]);
+  const status = JSON.parse(fs.readFileSync(path.join(base,'ops','daemon-status.json')));
+  assert.equal(status.state,'stopped');
+  assert.equal(status.last_status,'cancelled');
+  const folder = path.join(base,'runs',fs.readdirSync(path.join(base,'runs'))[0]);
+  const summary = JSON.parse(fs.readFileSync(path.join(folder,'summary.json')));
+  assert.deepEqual(summary.stages.map(s=>s.name),['recover','prepare','fetch']);
+  assert(!fs.existsSync(path.join(folder,'pc-started')));
+  assert(!fs.existsSync(path.join(base,'phone','.cnodes-current')));
+  console.log(JSON.stringify({label:'daemon-fetch-ctrlc',exit:rc,tunWrites:writes.length}));
+}
+
 async function recovery() {
   const base=path.join(dir,'recovery');
   fs.mkdirSync(base);
@@ -320,6 +357,7 @@ async function applyFlow() {
   await listen(controller);
   try {
     if (process.argv.includes('--smoke')) {
+      await interruptDaemonFetch();
       await recovery();
       await applyFlow();
       await exercise('six-verify',newExe,'verify',{large:true,retry:true,env:{CNODES_FIXTURE_DELAY:'250'}});

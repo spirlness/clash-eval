@@ -4,11 +4,17 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "免费节点流水线核心库（Rust 对等实现）"
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../../README.md"
+description = "免费节点抓取、直连扫描、真实流量验证与双端订阅发布核心库"
 
 [dependencies]
 ring = "0.17"
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true
@@ -32,4 +38,4 @@ zip.workspace = true
 [dev-dependencies]
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Threading", "Win32_System_ProcessStatus"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_System_Threading", "Win32_System_ProcessStatus"] }

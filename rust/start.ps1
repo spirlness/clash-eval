@@ -17,12 +17,16 @@ function Test-CnodesBinary {
     if ($env:CNODES_EXE -and (Test-Path -LiteralPath $env:CNODES_EXE -PathType Leaf)) {
         return $true
     }
-    foreach ($rel in @('rust\target\release\cnodes.exe', 'rust\target\debug\cnodes.exe')) {
+    foreach ($rel in @('rust\target\release\cnodes.exe', 'cnodes.exe', 'rust\target\debug\cnodes.exe')) {
         if (Test-Path -LiteralPath (Join-Path $root $rel) -PathType Leaf) {
             return $true
         }
     }
     return $false
+}
+
+function Test-CnodesConfig {
+    return (Test-Path -LiteralPath (Join-Path $root 'config\settings.yaml') -PathType Leaf)
 }
 
 function Invoke-MenuAction {
@@ -86,6 +90,18 @@ function Invoke-MenuAction {
             if ($LASTEXITCODE -ne 0 -and $rc -eq 0) { $rc = $LASTEXITCODE }
             return $rc
         }
+        '7' {
+            Write-Host ''
+            Write-Host '>> 执行: cnodes maintain --throughput --apply --bypass auto'
+            & $cnodesCmd maintain --throughput --apply --bypass auto | Out-Host
+            return $LASTEXITCODE
+        }
+        'i' {
+            Write-Host ''
+            Write-Host '>> 执行: cnodes init'
+            & $cnodesCmd init | Out-Host
+            return $LASTEXITCODE
+        }
         'b' {
             Write-Host ''
             Write-Host '>> 编译正式版: cargo build --locked --release --manifest-path rust\Cargo.toml'
@@ -117,12 +133,16 @@ while ($true) {
         if (-not [Console]::IsOutputRedirected) { Clear-Host }
     } catch {}
     $hasBin = Test-CnodesBinary
+    $hasCfg = Test-CnodesConfig
     Write-Host '============================================================'
     Write-Host '                 clash-eval 快捷控制台'
     Write-Host '============================================================'
     if (-not $hasBin) {
         Write-Host '[警告] 未找到编译好的 cnodes.exe！'
         Write-Host '       请先按 [B] 一键编译正式版 Release 二进制。'
+        Write-Host '------------------------------------------------------------'
+    } elseif (-not $hasCfg) {
+        Write-Host '[提示] 尚未检测到 config\settings.yaml，请先按 [I] 自动探测并初始化配置。'
         Write-Host '------------------------------------------------------------'
     }
     Write-Host '  [1] 一键维护并下发（推荐：高并发更新手机 + 电脑端）'
@@ -131,6 +151,8 @@ while ($true) {
     Write-Host '  [4] 启动 / 重启手机订阅服务'
     Write-Host '  [5] 续跑上次未完成维护（含下发电脑端）'
     Write-Host '  [6] 查看最近 5 次历史与环境自检'
+    Write-Host '  [7] 自动旁路维护并下发（必要时临时关闭 TUN）'
+    Write-Host '  [I] 自动探测并初始化本机配置 (cnodes init)'
     if (-not $hasBin) {
         Write-Host '  [B] 编译正式版 Release 二进制'
     }

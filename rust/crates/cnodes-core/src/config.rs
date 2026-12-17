@@ -36,14 +36,20 @@ const DEFAULTS_JSON: &str = r#"{
   },
   "temp_core": {
     "port": 9099,
-    "secret": "x",
+    "secret": "",
     "mixed_port": 7893
+  },
+  "geo": {
+    "online_fallback": false
   },
   "network": {
     "proxy": "http://127.0.0.1:7897",
     "control_target": "1.2.3.4:443",
     "control_min_ms": 1500,
-    "fetch_proxy_first": true
+    "fetch_proxy_first": true,
+    "bypass_mode": "disable_tun",
+    "bind_interface": "",
+    "bind_ip": ""
   },
   "fetch": {
     "backoff": false,
@@ -91,6 +97,7 @@ const DEFAULTS_JSON: &str = r#"{
   "phone": {
     "port": 59192,
     "host": "auto",
+    "token": "",
     "max_per_region": 2,
     "regions": ["HK", "US", "JP"],
     "extra_regions": ["SG", "NL", "DE", "GB", "CH", "CA", "FR", "SE", "FI"],
@@ -360,6 +367,13 @@ impl Config {
         )?)
     }
 }
+pub fn validate_bypass_mode(mode: &str) -> Result<()> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "disable_tun" | "off" | "auto" | "interface" | "process" | "process_rule" => Ok(()),
+        _ => bail!("network.bypass_mode 仅支持 disable_tun、auto、interface、process"),
+    }
+}
+
 pub fn validate(cfg: &Config) -> Result<()> {
     let known = defaults();
     for (section, fields) in known.as_object().unwrap() {
@@ -441,6 +455,25 @@ pub fn validate(cfg: &Config) -> Result<()> {
         .is_some_and(|p| ports.contains(&i64::from(p)))
     {
         bail!("端口与 Clash 控制器冲突")
+    }
+    let phone_token = cfg.get_str("phone.token", "");
+    if !phone_token.is_empty() {
+        crate::phone_output::validate_phone_token(&phone_token)?;
+    }
+    validate_bypass_mode(&cfg.get_str("network.bypass_mode", "disable_tun"))?;
+    let bind_ip = cfg.get_str("network.bind_ip", "");
+    let bind_ip = bind_ip.trim();
+    if !bind_ip.is_empty() {
+        let parsed: std::net::Ipv4Addr = bind_ip
+            .parse()
+            .map_err(|_| anyhow::anyhow!("network.bind_ip 必须是有效的非 0.0.0.0 IPv4 地址"))?;
+        if parsed.is_unspecified() {
+            bail!("network.bind_ip 必须是有效的非 0.0.0.0 IPv4 地址");
+        }
+    }
+    let bind_iface = cfg.get_str("network.bind_interface", "");
+    if bind_iface.chars().any(|c| c.is_control()) {
+        bail!("network.bind_interface 不能包含控制字符或换行符");
     }
     crate::verify::validate_rules(cfg)
 }

@@ -141,3 +141,188 @@ fn serve_static_files_and_reject_traversal() {
     assert_ne!(first_sub, next_sub);
     assert!(http_get(port, "/shadowrocket-sub.txt").contains(next_sub.trim()));
 }
+
+#[test]
+fn serve_enforces_token_and_handles_concurrent_requests() {
+    let dir = tempfile::tempdir().expect("创建服务目录");
+    std::fs::write(dir.path().join("shadowrocket-sub.txt"), "secret-sub-body\n").expect("写订阅");
+    std::fs::write(dir.path().join("index.html"), "<html>secret-ok</html>").expect("写首页");
+    std::fs::write(dir.path().join(".cnodes-token"), "tok_12345678").expect("写令牌文件");
+
+    let port = free_port();
+    let child = Command::new(env!("CARGO_BIN_EXE_cnodes"))
+        .env("CNODES_ROOT", dir.path())
+        .env_remove("CNODES_CONFIG")
+        .args([
+            "serve",
+            "--port",
+            &port.to_string(),
+            "--bind",
+            "127.0.0.1",
+            "--dir",
+            dir.path().to_str().expect("临时目录路径"),
+            "--token",
+            "tok_12345678",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("启动带令牌的 cnodes serve");
+    let _guard = ChildGuard(child);
+    wait_until_listening(port);
+
+    for unauth in [
+        "/shadowrocket-sub.txt",
+        "/",
+        "/wrong_tok/shadowrocket-sub.txt",
+    ] {
+        let resp = http_get(port, unauth);
+        assert!(
+            resp.starts_with("HTTP/1.1 401"),
+            "{unauth} 未授权必须返回 401：{resp}"
+        );
+    }
+
+    let priv_file = http_get(port, "/tok_12345678/.cnodes-token");
+    assert!(
+        priv_file.starts_with("HTTP/1.1 403"),
+        "私有文件必须返回 403：{priv_file}"
+    );
+
+    let redir = http_get(port, "/tok_12345678");
+    assert!(
+        redir.starts_with("HTTP/1.1 301") && redir.contains("Location: /tok_12345678/"),
+        "令牌根目录无斜杠应 301 重定向：{redir}"
+    );
+
+    let sub = http_get(port, "/tok_12345678/shadowrocket-sub.txt");
+    assert!(sub.starts_with("HTTP/1.1 200"), "{sub}");
+    assert!(sub.contains("secret-sub-body"), "{sub}");
+    assert!(sub.contains("Cache-Control: no-store"), "{sub}");
+    assert!(sub.contains("X-Content-Type-Options: nosniff"), "{sub}");
+
+    let index = http_get(port, "/tok_12345678/");
+    assert!(index.starts_with("HTTP/1.1 200"), "{index}");
+    assert!(index.contains("secret-ok"), "{index}");
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    let resp = http_get(port, "/tok_12345678/shadowrocket-sub.txt");
+                    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+                    assert!(resp.contains("secret-sub-body"), "{resp}");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("并发请求线程不应 panic");
+        }
+    });
+}
+
+#[test]
+fn serve_enforces_token_auth_and_handles_concurrent_requests() {
+    let dir = tempfile::tempdir().expect("创建服务目录");
+    std::fs::write(dir.path().join("shadowrocket-sub.txt"), "secret-sub\n").expect("写订阅");
+    std::fs::write(
+        dir.path().join("clash.yaml"),
+        "mixed-port: 7890\nproxies: []\n",
+    )
+    .expect("写 clash.yaml");
+    std::fs::write(dir.path().join("index.html"), "<html>secret</html>").expect("写首页");
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let port = free_port();
+    std::fs::write(
+        config_dir.join("settings.yaml"),
+        format!("phone:\n  port: {port}\n  host: 127.0.0.1\n  token: auto\n"),
+    )
+    .unwrap();
+
+    let child = Command::new(env!("CARGO_BIN_EXE_cnodes"))
+        .env("CNODES_ROOT", dir.path())
+        .env_remove("CNODES_CONFIG")
+        .args([
+            "serve",
+            "--port",
+            &port.to_string(),
+            "--bind",
+            "127.0.0.1",
+            "--dir",
+            dir.path().to_str().expect("临时目录路径"),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("启动带令牌的 cnodes serve");
+    let _guard = ChildGuard(child);
+    wait_until_listening(port);
+
+    let token_path = dir.path().join(".cnodes-token");
+    for _ in 0..50 {
+        if token_path.is_file() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let token = std::fs::read_to_string(&token_path)
+        .expect("phone.token=auto 应落盘 .cnodes-token")
+        .trim()
+        .to_string();
+    assert_eq!(token.len(), 32);
+
+    assert!(http_get(port, "/shadowrocket-sub.txt").starts_with("HTTP/1.1 401"));
+    assert!(http_get(port, "/clash.yaml").starts_with("HTTP/1.1 401"));
+    assert!(http_get(port, "/wrong-token/shadowrocket-sub.txt").starts_with("HTTP/1.1 401"));
+    assert!(http_get(port, &format!("/{token}/.cnodes-token")).starts_with("HTTP/1.1 403"));
+    assert!(http_get(port, &format!("/{token}")).starts_with("HTTP/1.1 301"));
+
+    let ok = http_get(port, &format!("/{token}/shadowrocket-sub.txt"));
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    assert!(ok.contains("secret-sub"), "{ok}");
+    assert!(ok.contains("Cache-Control: no-store"), "{ok}");
+    assert!(ok.contains("X-Content-Type-Options: nosniff"), "{ok}");
+
+    let clash = http_get(port, &format!("/{token}/clash.yaml"));
+    assert!(clash.starts_with("HTTP/1.1 200"), "{clash}");
+    assert!(clash.contains("mixed-port: 7890"), "{clash}");
+    assert!(clash.contains("profile-update-interval: 24"), "{clash}");
+    assert!(
+        clash.contains("Content-Disposition: inline; filename=\"clash-eval.yaml\""),
+        "{clash}"
+    );
+
+    let clash_alias = http_get(port, &format!("/{token}/clash-meta.yaml"));
+    assert!(clash_alias.starts_with("HTTP/1.1 200"), "{clash_alias}");
+    assert!(clash_alias.contains("mixed-port: 7890"), "{clash_alias}");
+    assert!(
+        clash_alias.contains("profile-update-interval: 24"),
+        "{clash_alias}"
+    );
+
+    let index = http_get(port, &format!("/{token}/"));
+    assert!(index.starts_with("HTTP/1.1 200"), "{index}");
+    assert!(index.contains("secret"), "{index}");
+
+    // 多线程并发拉取验证无死锁与完整响应。
+    let handles: Vec<_> = (0..12)
+        .map(|_| {
+            let path = format!("/{token}/shadowrocket-sub.txt");
+            std::thread::spawn(move || http_get(port, &path))
+        })
+        .collect();
+    for handle in handles {
+        let resp = handle.join().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("secret-sub"));
+    }
+
+    let status_out = Command::new(env!("CARGO_BIN_EXE_cnodes"))
+        .env("CNODES_ROOT", dir.path())
+        .env_remove("CNODES_CONFIG")
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+}

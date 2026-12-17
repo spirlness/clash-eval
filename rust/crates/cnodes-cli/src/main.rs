@@ -1,18 +1,20 @@
-//! cnodes 命令行入口（Rust 对等实现）。
+//! cnodes 命令行入口。
 
 mod maintenance_lock;
 
 use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use cnodes_core::types::{
-    BuildPcArgs, BuildPhoneArgs, Config, FetchArgs, GeoArgs, MaintainArgs, PoolArgs, ScanArgs,
-    ServeArgs, StatusArgs, VerifyArgs,
+    BuildPcArgs, BuildPhoneArgs, Config, DaemonArgs, FetchArgs, GeoArgs, InitArgs, MaintainArgs,
+    PoolArgs, ScanArgs, ServeArgs, StatusArgs, VerifyArgs,
 };
 use cnodes_core::{
-    build_pc, build_phone, config as config_mod, geo, pool, scan, scheduler, server,
-    sources as sources_mod, state, status, util, verify,
+    build_pc, build_phone, config as config_mod, daemon, geo, interrupt, pool, scan, scheduler,
+    server, sources as sources_mod, state, status, util, verify,
 };
 
 #[derive(Debug, Parser)]
@@ -79,6 +81,9 @@ enum Command {
         /// 限制候选数量（调试用）
         #[arg(long, default_value_t = 0)]
         limit: usize,
+        /// 不断网旁路策略（auto/interface/process/disable_tun/off）
+        #[arg(long, value_parser = ["auto", "interface", "process", "disable_tun", "off"])]
+        bypass: Option<String>,
     },
     /// 真实流量验证
     Verify {
@@ -89,6 +94,9 @@ enum Command {
         /// 同时请求未列入 verify.require 的诊断站点
         #[arg(long)]
         diagnostics: bool,
+        /// 不断网旁路策略（auto/interface/process/disable_tun/off）
+        #[arg(long, value_parser = ["auto", "interface", "process", "disable_tun", "off"])]
+        bypass: Option<String>,
     },
     /// 构建电脑订阅（默认 dry-run）
     BuildPc {
@@ -118,6 +126,9 @@ enum Command {
         /// 服务目录（默认 output/shadowrocket）
         #[arg(long)]
         dir: Option<String>,
+        /// 访问令牌（覆盖 phone.token）
+        #[arg(long)]
+        token: Option<String>,
     },
     /// 只读环境和订阅自检
     Doctor,
@@ -173,6 +184,51 @@ enum Command {
         apply: bool,
         #[arg(long)]
         run: Option<String>,
+        /// 不断网旁路策略（auto/interface/process/disable_tun/off）
+        #[arg(long, value_parser = ["auto", "interface", "process", "disable_tun", "off"])]
+        bypass: Option<String>,
+    },
+    /// 启动跨平台守护模式（单进程并发 HTTP 订阅服务 + 定时维护）
+    Daemon {
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long, default_value = "0.0.0.0")]
+        bind: String,
+        /// 服务目录（默认 output/shadowrocket）
+        #[arg(long)]
+        dir: Option<String>,
+        /// 访问令牌（覆盖 phone.token）
+        #[arg(long)]
+        token: Option<String>,
+        /// 按小时间隔循环执行维护（默认 6.0 小时）
+        #[arg(long, conflicts_with = "daily_at")]
+        interval_hours: Option<f64>,
+        /// 每日固定时间维护（HH:MM，本机时区）
+        #[arg(long, conflicts_with = "interval_hours")]
+        daily_at: Option<String>,
+        /// 启动时立即执行第一轮维护
+        #[arg(long, conflicts_with = "no_initial_run")]
+        run_on_start: bool,
+        /// 跳过首次立即运行检查（仅按周期/定时等待触发）
+        #[arg(long, conflicts_with = "run_on_start")]
+        no_initial_run: bool,
+        /// 每轮维护同时下发电脑订阅
+        #[arg(long)]
+        apply: bool,
+        /// 使用高并发调度
+        #[arg(long)]
+        throughput: bool,
+        #[arg(long, default_value = "daily", value_parser = ["quick", "daily", "full", "custom"])]
+        mode: String,
+        /// 不断网旁路策略（auto/interface/process/disable_tun/off）
+        #[arg(long, value_parser = ["auto", "interface", "process", "disable_tun", "off"])]
+        bypass: Option<String>,
+        /// 源清单（默认 config/sources.txt）
+        #[arg(long)]
+        sources: Option<String>,
+        /// 最大维护轮数后优雅退出（主要用于测试与批处理）
+        #[arg(long)]
+        max_runs: Option<usize>,
     },
     /// 续跑最近一小时内的维护检查点
     Resume {
@@ -181,10 +237,28 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
-    /// 安装、卸载或查看无人值守计划任务
+    /// 查看或安装无人值守计划任务
     Ops {
         #[command(subcommand)]
         command: OpsCommand,
+    },
+    /// 自动探测本机 Clash 环境并生成安全初始化配置
+    Init {
+        /// 覆盖已存在的配置文件（覆盖前自动备份为 .bak）
+        #[arg(long)]
+        force: bool,
+        /// 仅预览探测结果，不写入文件
+        #[arg(long)]
+        dry_run: bool,
+        /// 显式指定 Clash 客户端配置目录
+        #[arg(long)]
+        clash_dir: Option<PathBuf>,
+        /// 显式指定 mihomo 内核可执行文件路径
+        #[arg(long)]
+        mihomo: Option<PathBuf>,
+        /// 显式指定 Country.mmdb 文件路径
+        #[arg(long)]
+        mmdb: Option<PathBuf>,
     },
 }
 
@@ -207,6 +281,36 @@ enum OpsCommand {
 
 fn main() -> std::process::ExitCode {
     let Cli { config, command } = Cli::parse();
+    if let Command::Init {
+        force,
+        dry_run,
+        clash_dir,
+        mihomo,
+        mmdb,
+    } = command
+    {
+        let root = std::env::var_os("CNODES_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let args = InitArgs {
+            force,
+            dry_run,
+            clash_dir,
+            mihomo,
+            mmdb,
+        };
+        return match cnodes_core::init::run(&root, config.as_deref(), &args) {
+            Ok(_) => std::process::ExitCode::SUCCESS,
+            Err(err) => {
+                if std::env::var_os("CNODES_DEBUG").is_some() {
+                    eprintln!("{err:?}");
+                } else {
+                    util::log(format!("ERROR: {err}"));
+                }
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     let cfg = match config_mod::load(config.as_deref()) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -217,7 +321,7 @@ fn main() -> std::process::ExitCode {
 
     let json_mode = matches!(command, Command::Status { json: true, .. });
     match dispatch(&cfg, command, config.as_deref()) {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             if json_mode {
                 eprintln!("{err}");
@@ -226,12 +330,16 @@ fn main() -> std::process::ExitCode {
             } else {
                 util::log(format!("ERROR: {err}"));
             }
-            std::process::ExitCode::FAILURE
+            ExitCode::FAILURE
         }
     }
 }
 
-fn dispatch(cfg: &Config, command: Command, config_path: Option<&std::path::Path>) -> Result<()> {
+fn dispatch(
+    cfg: &Config,
+    command: Command,
+    config_path: Option<&std::path::Path>,
+) -> Result<ExitCode> {
     let _maintenance_lock = if matches!(
         command,
         Command::Scan { .. }
@@ -259,15 +367,16 @@ fn dispatch(cfg: &Config, command: Command, config_path: Option<&std::path::Path
                 sources,
                 workers,
             },
-        ),
-        Command::Pool { run, dir, base } => cmd_pool(cfg, PoolArgs { run, dir, base }),
-        Command::Geo { run, country } => cmd_geo(cfg, GeoArgs { run, country }),
+        )?,
+        Command::Pool { run, dir, base } => cmd_pool(cfg, PoolArgs { run, dir, base })?,
+        Command::Geo { run, country } => cmd_geo(cfg, GeoArgs { run, country })?,
         Command::Scan {
             run,
             country,
             all,
             no_sub,
             limit,
+            bypass,
         } => cmd_scan(
             cfg,
             ScanArgs {
@@ -276,20 +385,23 @@ fn dispatch(cfg: &Config, command: Command, config_path: Option<&std::path::Path
                 all,
                 no_sub,
                 limit,
+                bypass,
             },
-        ),
+        )?,
         Command::Verify {
             run,
             limit,
             diagnostics,
+            bypass,
         } => cmd_verify(
             cfg,
             VerifyArgs {
                 run,
                 limit,
                 diagnostics,
+                bypass,
             },
-        ),
+        )?,
         Command::BuildPc {
             run,
             apply,
@@ -301,38 +413,45 @@ fn dispatch(cfg: &Config, command: Command, config_path: Option<&std::path::Path
                 apply,
                 no_prune,
             },
-        ),
-        Command::BuildPhone { run, out } => cmd_build_phone(cfg, BuildPhoneArgs { run, out }),
-        Command::Serve { port, bind, dir } => cmd_serve(
+        )?,
+        Command::BuildPhone { run, out } => cmd_build_phone(cfg, BuildPhoneArgs { run, out })?,
+        Command::Serve {
+            port,
+            bind,
+            dir,
+            token,
+        } => cmd_serve(
             cfg,
             ServeArgs {
                 port,
                 bind: Some(bind),
                 dir,
+                token,
             },
-        ),
+        )?,
         Command::Sources { action } if action == "check" => {
             let mut cfg = cfg.clone();
             cfg.data["fetch"]["backoff"] = false.into();
-            cmd_fetch(&cfg, FetchArgs::default())
+            cmd_fetch(&cfg, FetchArgs::default())?;
         }
         Command::Sources { action } => {
             sources_mod::report(cfg, action == "report");
-            Ok(())
         }
-        Command::Metrics { run, last } => cnodes_core::metrics::list(cfg, run.as_deref(), last),
+        Command::Metrics { run, last } => cnodes_core::metrics::list(cfg, run.as_deref(), last)?,
         Command::Compare { base, candidate } => {
-            cnodes_core::metrics::compare(cfg, &base, &candidate)
+            cnodes_core::metrics::compare(cfg, &base, &candidate)?;
         }
-        Command::Doctor => status::doctor(cfg),
-        Command::History { last } => status::history(cfg, last),
+        Command::Doctor => status::doctor(cfg)?,
+        Command::History { last } => status::history(cfg, last)?,
         Command::Status {
             check,
             json,
             verbose,
-        } if json || verbose => status::report(cfg, check, json, verbose),
-        Command::Status { check, .. } => status::run(cfg, &StatusArgs { check }),
-        Command::Resume { run, apply } => cnodes_core::pipeline::resume(cfg, run.as_deref(), apply),
+        } if json || verbose => status::report(cfg, check, json, verbose)?,
+        Command::Status { check, .. } => status::run(cfg, &StatusArgs { check })?,
+        Command::Resume { run, apply } => {
+            cnodes_core::pipeline::resume(cfg, run.as_deref(), apply)?
+        }
         Command::Maintain {
             throughput,
             mode,
@@ -340,6 +459,7 @@ fn dispatch(cfg: &Config, command: Command, config_path: Option<&std::path::Path
             sources,
             apply,
             run,
+            bypass,
         } => cnodes_core::pipeline::maintain(
             cfg,
             MaintainArgs {
@@ -347,6 +467,7 @@ fn dispatch(cfg: &Config, command: Command, config_path: Option<&std::path::Path
                 sources,
                 apply,
                 run,
+                bypass,
             },
             {
                 use cnodes_core::pipeline::Mode;
@@ -358,9 +479,67 @@ fn dispatch(cfg: &Config, command: Command, config_path: Option<&std::path::Path
                 }
             },
             preview,
-        ),
-        Command::Ops { command } => cmd_ops(cfg, command, config_path),
+        )?,
+        Command::Daemon {
+            port,
+            bind,
+            dir,
+            token,
+            interval_hours,
+            daily_at,
+            run_on_start,
+            no_initial_run,
+            apply,
+            throughput,
+            mode,
+            bypass,
+            sources,
+            max_runs,
+        } => {
+            let shutdown = Arc::new(daemon::ShutdownSignal::new());
+            let sig = Arc::clone(&shutdown);
+            let _hook_guard = interrupt::PersistentHookGuard;
+            if !interrupt::set_persistent_hook(move |_| {
+                let first = sig.trigger();
+                if !first {
+                    return false;
+                }
+                util::log("收到 Ctrl-C，正在优雅停止守护服务...");
+                true
+            }) {
+                bail!("无法安装守护模式 Ctrl-C 处理器");
+            }
+            let daemon_args = DaemonArgs {
+                serve: ServeArgs {
+                    port,
+                    bind: Some(bind),
+                    dir,
+                    token,
+                },
+                interval_hours,
+                daily_at,
+                run_on_start,
+                no_initial_run,
+                apply,
+                throughput,
+                mode,
+                bypass,
+                sources,
+                max_runs,
+            };
+            let interrupted = daemon::run_with_lock(cfg, &daemon_args, shutdown, || {
+                maintenance_lock::MaintenanceLock::acquire()
+            })?;
+            return Ok(if interrupted {
+                ExitCode::from(130)
+            } else {
+                ExitCode::SUCCESS
+            });
+        }
+        Command::Ops { command } => cmd_ops(cfg, command, config_path)?,
+        Command::Init { .. } => unreachable!("Init 已在加载配置前处理"),
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_ops(cfg: &Config, command: OpsCommand, config_path: Option<&std::path::Path>) -> Result<()> {

@@ -57,6 +57,7 @@ pub struct ScanArgs {
     pub all: bool,
     pub no_sub: bool,
     pub limit: usize,
+    pub bypass: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -64,6 +65,7 @@ pub struct VerifyArgs {
     pub run: Option<String>,
     pub limit: usize,
     pub diagnostics: bool,
+    pub bypass: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -84,6 +86,7 @@ pub struct ServeArgs {
     pub port: Option<u16>,
     pub bind: Option<String>,
     pub dir: Option<String>,
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -97,6 +100,31 @@ pub struct MaintainArgs {
     pub sources: Option<String>,
     pub apply: bool,
     pub run: Option<String>,
+    pub bypass: Option<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct InitArgs {
+    pub force: bool,
+    pub dry_run: bool,
+    pub clash_dir: Option<PathBuf>,
+    pub mihomo: Option<PathBuf>,
+    pub mmdb: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct DaemonArgs {
+    pub serve: ServeArgs,
+    pub interval_hours: Option<f64>,
+    pub daily_at: Option<String>,
+    pub run_on_start: bool,
+    pub no_initial_run: bool,
+    pub apply: bool,
+    pub throughput: bool,
+    pub mode: String,
+    pub bypass: Option<String>,
+    pub sources: Option<String>,
+    pub max_runs: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------

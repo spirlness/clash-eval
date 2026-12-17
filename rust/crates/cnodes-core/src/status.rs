@@ -105,7 +105,14 @@ pub fn run(cfg: &Config, args: &StatusArgs) -> Result<()> {
         active.display(),
         count_pngs(&active)?
     ));
-    log(format!("  订阅 {}", build_phone::sub_url(cfg)));
+    log(format!(
+        "  订阅 {}",
+        crate::phone_output::display_url(&build_phone::sub_url(cfg))
+    ));
+    log(format!(
+        "  Clash 订阅 {}",
+        crate::phone_output::display_url(&build_phone::clash_sub_url(cfg))
+    ));
     log(format!("  局域网 IP {}", build_phone::lan_ip(cfg)));
     let port = cfg
         .get_i64("phone.port", DEFAULT_PHONE_PORT)
@@ -285,12 +292,19 @@ pub fn phone_http(cfg: &Config) -> Result<bool> {
         return Ok(false);
     }
     let port = cfg.get_i64("phone.port", 59192);
+    let path = match crate::phone_output::resolve_phone_token(cfg, false)
+        .ok()
+        .flatten()
+    {
+        Some(tok) => format!("/{tok}/shadowrocket-sub.txt"),
+        None => "/shadowrocket-sub.txt".to_string(),
+    };
     let response = reqwest::blocking::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
         .build()?
-        .get(format!("http://127.0.0.1:{port}/shadowrocket-sub.txt"))
+        .get(format!("http://127.0.0.1:{port}{path}"))
         .send()?;
     if response.status() != 200 {
         return Ok(false);

@@ -15,8 +15,8 @@ cnodes-cli（子命令、maintain 阶段编排、跨进程维护锁）
  │
  ├─ 流程：sources  pool  geo  scan  verify  build_pc  build_phone
  ├─ 策略：parsing  sanitize  select
- └─ 运行支持：core  tun  interrupt  transaction  phone_output  server
-             config  state  util  net  types  ops  scheduler  status
+ └─ 运行支持：core  tun  bypass  interrupt  transaction  phone_output  server
+             daemon  init  mmdb  metrics  config  state  util  net  types  ops  scheduler  status
 ```
 
 `select` 只消费输入节点与配置，`parsing` 读取本地源文件。本文所列默认值来自内置配置，
@@ -30,20 +30,22 @@ cnodes-cli（子命令、maintain 阶段编排、跨进程维护锁）
 | `parsing` | YAML / base64 / URI → 统一 node dict | 不判连通性 |
 | `sanitize` | 修正 reality short-id、uuid、ss cipher 等 | 不测延迟 |
 | `pool` | 解析当天源，与 `base.json` 对比，产出全量池与新增 | 不测网络 |
-| `geo` | DNS 解析 + ip-api 批量国别标注 | 不判可用 |
+| `geo` | DNS 解析 + 本地 `Country.mmdb` 离线国别标注（可选回退 `ip-api`） | 不判可用 |
 | `net` | TUN 开关、控制探测、TCP 探测、HTTP 抓取 | 不管策略 |
 | `tun` | 记录、核对和恢复 TUN 原状态 | 由扫描和验证共用 |
+| `bypass` | 免关 TUN 物理网卡探测/Socket 绑定（`IP_UNICAST_IF`/`SO_BINDTODEVICE`）与进程规则直连隔离 | 不修改线上规则或订阅 |
 | `core` | 临时内核配置、`-t` 剔除、独立实例启动和控制器 API | 不选节点 |
-| `interrupt` | 进程级 Ctrl-C 分发与清理 guard | — |
+| `interrupt` | 进程级 Ctrl-C 分发（支持阶段与守护持久钩子）与清理 guard | — |
 | `pipeline` | 维护模式、阶段状态、检查点和续跑 | 不绕过 CLI 维护锁 |
-| `workers` | 直连控制探测、多内核生命周期与中断恢复 | 不定义通过标准 |
+| `workers` | 直连控制探测（含 `bypass` 策略分派）、多内核生命周期与中断恢复 | 不定义通过标准 |
 | `scan` | 候选组装、TCP → 握手 → 复测 → 并发出口探测 | 不做 HTTPS 合格判定 |
 | `verify` | 对同一节点并发请求检查站点，按 `verify.require` 判定 | 不下发 |
 | `select` | 底座 / 地区直连 / 手机配额的纯策略 | 不写文件 |
 | `build_pc` | 组装订阅、校验、备份、下发、复核、回滚 | 不抓源 |
-| `build_phone` | URI、二维码、订阅页、zip | 不改电脑订阅 |
+| `build_phone` | URI、二维码、订阅页、zip 与通用 `clash.yaml` | 不改电脑订阅 |
 | `phone_output` | 写入版本目录、切换和解析活动版本 | 版本切换前保留现有 HTTP 产物 |
-| `server` | 静态 HTTP 服务 | 不生成内容 |
+| `server` | 多线程静态 HTTP 服务（`/shadowrocket-sub.txt`、`/clash.yaml`、`/clash-meta.yaml` 别名与可选令牌鉴权） | 不生成内容 |
+| `daemon` | 跨平台单进程守护循环（并发 HTTP 服务 + 周期/每日定时维护 + 日志轮转） | 不长期占用维护互斥锁 |
 | `status` | 只读汇总、无人值守健康检查 | 不改状态 |
 | `ops` | 运行摘要、维护健康判定和手机服务端口检查 | 不安装任务 |
 | `scheduler` | 生成脚本、注册/查询/卸载 Windows 计划任务 | 不改订阅与配置 |
@@ -203,15 +205,19 @@ TCP 探测和缓存按端点复用。每份已选连接配置独立参与协议�
 - 配额：`phone.regions`（默认 HK/US/JP）各 `phone.max_per_region`（默认 2）条；
   `phone.extra_regions` 合并后**同样取 `max_per_region` 条**。默认上限 3×2 + 2 = 8。
   按 `_best` 升序，端点去重。
-- 产物：固定 5 个文件 `index.html`、`shadowrocket-nodes.txt`（明文 URI）、
-  `shadowrocket-sub.txt`（base64 订阅内容）、`00-subscription.png`、`shadowrocket-qr.zip`，
-  另为每个选中节点写一张 `NN-<type>.png`。
+- 产物：固定 6 个核心文件 `index.html`、`shadowrocket-nodes.txt`（明文 URI）、
+  `shadowrocket-sub.txt`（base64 订阅内容）、`clash.yaml`（通用 Clash Meta 订阅）、
+  `00-subscription.png`、`shadowrocket-qr.zip`，另为每个选中节点写一张 `NN-<type>.png`。
+  `server` 同时将 `/clash-meta.yaml` 自动映射到 `clash.yaml`，并附加
+  `profile-update-interval: 24` 与 `Content-Disposition` 响应头。
 - 每轮先写入独立版本目录并刷盘，再原子替换 `.cnodes-current` 指针。`serve` 每个请求
-  只解析一次活动版本。`.cnodes-current` 和各版本目录仅供本机使用，HTTP 保留固定的
-  订阅、二维码和页面路径。
+  只解析一次活动版本。`.cnodes-current`、`.cnodes-generations` 与 `.cnodes-token` 仅供本机使用，
+  禁止 HTTP 访问；启用 `phone.token`（含 `auto` 模式）时订阅、二维码与页面路径前缀为 `/<token>/`。
 - 订阅 URL 的主机与端口来自 `phone.host`（`auto` 时按 192.168 / 10 / 172 网段探测，
   优先 192.168，兜底 127.0.0.1）与 `phone.port`；`serve --port` 只改监听地址，
-  与 `phone.port` 不一致时扫码/订阅地址不可用。
+  与 `phone.port` 不一致时已有二维码可能不可用。
+  `daemon` 将本轮启动确定的发布目录、令牌和实际监听端口传给每次维护，
+  因此新发布的二维码与 HTTP 服务使用相同的访问参数。
 
 ## 无人值守
 
@@ -263,7 +269,7 @@ TCP 探测和缓存按端点复用。每份已选连接配置独立参与协议�
 
 不变量：下发新配置前必须备份并显式传入 `--apply`；未完成事务允许在预览前自动
 恢复旧配置。终端节点必须有 `_https_ok`（电脑历史链路节点参与全量复核）。
-手机订阅 path 固定为 `/shadowrocket-sub.txt`。
+未启用令牌时订阅 path 固定为 `/shadowrocket-sub.txt` 与 `/clash.yaml`，启用 `phone.token` 后为 `/<token>/shadowrocket-sub.txt` 与 `/<token>/clash.yaml`。
 
 ## 扩展点
 

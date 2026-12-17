@@ -151,9 +151,13 @@ foreach ($f in $j.files) {
 ```
 
 默认服务 `output/shadowrocket/`、监听 `0.0.0.0:phone.port`（默认 59192），启动后打印
-订阅地址与二维码页。注意：`--port` / `--bind` **只改变监听地址**；订阅 URL 与二维码
-始终由 `phone.port` / `phone.host` 决定，`status` 也只探测 `phone.port`。`--port`
-与 `phone.port` 不一致时，监听端口与扫码地址对不上，手机无法订阅。
+Shadowrocket 订阅地址、通用 Clash 订阅地址（`/clash.yaml`，兼容别名 `/clash-meta.yaml`，带 `profile-update-interval: 24` 头）与二维码页。启用 `phone.token`（推荐通过 `cnodes init` 自动生成随机令牌，或设为 `auto` 自动持久化到 `.cnodes-token`）后，所有访问均须携带 `/<token>/` 路径前缀并通过恒定时间校验。
+
+`phone.token` 与 `--token` 使用相同的规则。显式令牌允许 ASCII 字母、数字及 `-`、`_`、`.`、`~`，不能是单独的 `.` 或包含连续两个点。空值关闭鉴权。`auto` 表示在实际服务目录中生成或读取 `.cnodes-token`，请勿使用它作为固定口令。
+
+独立运行 `serve` 不会改写已有二维码。若通过 `--port` 或 `--token` 覆盖配置，请确保已有链接仍与监听参数一致。`status` 仍按配置文件中的路径、端口和令牌检查。
+
+完整订阅链接只在交互式终端显示。重定向输出、守护状态快照和日志不保存完整令牌。若旧版日志曾被共享，请更换令牌、重新生成订阅并重启服务。
 
 如果服务仍是升级前启动的旧进程，升级后重启该服务一次即可使用活动版本机制。
 
@@ -163,7 +167,30 @@ foreach ($f in $j.files) {
 netstat -ano | findstr 59192    # 端口以 phone.port 为准
 ```
 
+### 旁路检查与回退
+
+- 物理网卡旁路会检查候选域名的 IPv4 解析。检测到默认 Fake-IP 网段 `198.18.0.0/15` 时，`interface` 直接中止，`auto` 记录原状态、临时关闭 TUN 并重新解析。若仍返回 Fake-IP，本轮中止并恢复 TUN。
+- 启用 TUN 时，进程旁路要求规则模式。请把 CLI 与 `cnodes-mihomo` 的 `PROCESS-NAME` 或完整 `PROCESS-PATH` 直连规则放在其他可能分流的规则前。无法确认顺序时，`process` 中止，`auto` 可回退到临时关闭 TUN。
+- 需要保持 TUN 开启时，请显式使用 `--bypass interface` 或 `--bypass process`。
+
 ## 无人值守
+
+### 跨平台守护模式（推荐，Windows / macOS / Linux 通用）
+
+单进程内并发运行 HTTP 订阅服务与定时维护调度器，免手动分别维护进程；按轮次细粒度获取维护互斥锁，空闲等待期间允许手工执行 `cnodes` 命令：
+
+```powershell
+.\cnodes.cmd daemon --interval-hours 6 --apply --bypass auto --run-on-start
+.\cnodes.cmd daemon --daily-at 03:17 --apply
+```
+
+常用参数：`--interval-hours`（默认 `6` 小时，与 `--daily-at` 互斥）、`--daily-at HH:MM`、`--run-on-start`、`--no-initial-run`、`--apply`、`--throughput`、`--bypass`、`--max-runs`。守护日志写入 `data/ops/daemon.log`（超过 5 MiB 自动轮转为 `daemon.log.1`），运行状态快照写入 `data/ops/daemon-status.json`。
+
+守护模式下，`--dir`、`--token` 与实际监听端口同时用于 HTTP 服务和后续维护发布。相对目录按启动时的工作目录解析。`--bind` 只控制监听地址，订阅主机仍由 `phone.host` 决定。覆盖参数不改写配置文件。续跑时仍须使用与原运行一致的有效配置，自动令牌从已有文件读取，变更令牌后旧检查点将无法通过校验。已有二维码需要等下一次成功发布才会更新。使用 `--run-on-start` 可立即启动维护。
+
+按 `Ctrl-C` 后，守护进程停止调度。正在进行的下载或解析可能需要等到当前阶段结束。程序在切换阶段、发布手机订阅和下发电脑配置前检查停机信号，已开始的下发事务会完成或回滚。正常处理中断时退出码为 130。
+
+### Windows 计划任务
 
 安装计划任务（会修改当前用户的 Windows 任务计划，不需要管理员权限）：
 
@@ -310,9 +337,11 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 | `clash.subscription` / `clash.profile` / `clash.runtime` | 空 | 线上订阅、profile、runtime 路径 |
 | `clash.test_url` | `https://www.gstatic.com/generate_204` | 分组健康检查与 `--apply` 复核 URL |
 | `clash.tun` | `true` | `--apply` 时写入 runtime 的 `tun.enable`（会覆盖当前开关） |
-| `temp_core.port` / `temp_core.mixed_port` / `temp_core.secret` | `9099` / `7893` / `x` | 主临时内核的控制器端口、代理端口和密钥 |
+| `temp_core.port` / `temp_core.mixed_port` / `temp_core.secret` | `9099` / `7893` / 空 | 主临时内核的控制器端口、代理端口和密钥（留空或 `auto` 时每次启动生成 32 位随机一次性密钥） |
+| `geo.online_fallback` | `false` | 缺少离线 `Country.mmdb` 时是否允许回退明文 `ip-api.com` 在线查询 |
 | `network.proxy` / `network.fetch_proxy_first` | `http://127.0.0.1:7897` / `true` | 下载代理与失败回退直连 |
 | `network.control_target` / `network.control_min_ms` | `1.2.3.4:443` / `1500` | 控制探测目标与阈值 |
+| `network.bypass_mode` / `network.bind_interface` / `network.bind_ip` | `disable_tun` / 空 / 空 | 免关 TUN 旁路测速策略（`disable_tun`/`auto`/`interface`/`process`）与物理网卡名/绑定 IPv4 |
 | `fetch.backoff` | `false` | 连续失败源临时退避 |
 | `verify.workers` | `6` | 验证内核上限，1 到 6 |
 | `verify.retry_transport` | `true` | 必需站点仅出现传输故障时完整复试一次 |
@@ -331,7 +360,7 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 | `pc.direct_max_ms` / `pc.direct_per_region` / `pc.regions` | `4000` / `3` / `US,JP,HK,NL,RO,DE` | 新增直连阈值、数量、地区 |
 | `pc.group_regions` | `US,JP,HK` | 地区自动组（整体替换；空列表回退默认） |
 | `pc.group_main` / `pc.group_auto` / `pc.group_base` | `🚀 精选节点` / `⚡ 自动优选` / `🧱 链路底座` | 分组名 |
-| `phone.port` / `phone.host` / `phone.max_per_region` | `59192` / `auto` / `2` | 订阅服务端口与配额 |
+| `phone.port` / `phone.host` / `phone.token` / `phone.max_per_region` | `59192` / `auto` / 空 / `2` | 订阅服务端口、访问令牌（空不鉴权；`auto` 自动生成并持久化 `.cnodes-token`）与配额 |
 | `phone.regions` / `phone.extra_regions` | `HK,US,JP` / `SG,NL,DE,GB,CH,CA,FR,SE,FI` | 主地区与补充地区（extra 复用 `max_per_region`） |
 | `phone.title` | `Shadowrocket 节点二维码` | 手机页标题 |
 | `ops.max_age_hours` / `ops.task_prefix` | `30` / `cnodes` | 成功维护过期阈值（小时）；计划任务名前缀（仅字母、数字、`-`、`_`、`.`） |
@@ -341,11 +370,9 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 ## 从零重建
 
 1. 安装 Rust 1.88+ 与 Clash Verge，按 [README](../README.md#快速开始) 构建。
-2. 把 `coretest/Country.mmdb` 放好（可从 Clash Verge 安装目录复制）。
-3. 复制 `config/settings.example.yaml` 为 `config/settings.yaml`，填写 `clash.*` 与
-   `paths.*`（`paths.backup` 可选）。
-4. `.\cnodes.cmd status` 应能看到订阅、控制器、手机端三块信息。
-5. `.\cnodes.cmd fetch` 开始第一次抓取。
+2. 运行 `.\cnodes.cmd init` 自动探测本机 Clash 目录、控制器密钥、复制 `coretest/Country.mmdb`、生成随机 `phone.token` 与种子订阅（也可手动复制 `config/settings.example.yaml` 为 `config/settings.yaml` 并按需修改）。
+3. `.\cnodes.cmd status` 应能看到订阅、控制器、手机端三块信息。
+4. `.\cnodes.cmd fetch` 开始第一次抓取。
 
 ## 维护检查清单
 

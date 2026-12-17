@@ -71,15 +71,15 @@ pub fn recover_pending(cfg: &Config) -> Result<()> {
 
 enum State {
     Ready,
-    Pending,
-    Restoring,
+    Pending(bool),
+    BypassActive,
+    Restoring(bool),
     Finished,
 }
 
 pub(crate) struct TunGuard {
     cfg: Config,
     path: PathBuf,
-    recovery: Recovery,
     state: Mutex<State>,
 }
 
@@ -88,32 +88,42 @@ impl TunGuard {
         Ok(Self {
             cfg: cfg.clone(),
             path: journal(cfg)?,
-            recovery: Recovery {
-                controller: net::controller_endpoint(cfg),
-                enabled: enabled(cfg).context("无法确认 Clash 控制器的原始 TUN 状态")?,
-            },
             state: Mutex::new(State::Ready),
+        })
+    }
+
+    /// 旁路模式（不触碰线上 Clash TUN）：不写 `tun-recovery.json`，退出时不发 PATCH。
+    pub(crate) fn new_bypass(cfg: &Config) -> Result<Self> {
+        Ok(Self {
+            cfg: cfg.clone(),
+            path: journal(cfg)?,
+            state: Mutex::new(State::BypassActive),
         })
     }
 
     pub(crate) fn disable(&self) -> Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        if !matches!(*state, State::Ready) {
+        if !matches!(*state, State::Ready | State::BypassActive) {
             bail!("TUN 操作已取消");
         }
         if self.path.try_exists()? {
             bail!("已有未完成的 TUN 恢复记录：{}", self.path.display());
         }
-        let bytes = serde_json::to_vec(&self.recovery)?;
+        // auto 可能在 DNS 预检后才回退，此时才读取并保存原始状态。
+        let original = enabled(&self.cfg).context("无法确认 Clash 控制器的原始 TUN 状态")?;
+        let bytes = serde_json::to_vec(&Recovery {
+            controller: net::controller_endpoint(&self.cfg),
+            enabled: original,
+        })?;
         util::write_synced(&self.path, bytes.as_slice())?;
         // A failed PATCH may still have changed the controller.
-        *state = State::Pending;
+        *state = State::Pending(original);
         set_and_check(&self.cfg, false).context("关闭 TUN 失败")
     }
 
     pub(crate) fn ensure_active(&self) -> Result<()> {
         let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        if !matches!(*state, State::Pending) {
+        if !matches!(*state, State::Pending(_) | State::BypassActive) {
             bail!("TUN 操作已取消");
         }
         Ok(())
@@ -121,9 +131,9 @@ impl TunGuard {
 
     pub(crate) fn restore(&self) -> Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        if matches!(*state, State::Pending | State::Restoring) {
-            *state = State::Restoring;
-            restore(&self.cfg, &self.path, self.recovery.enabled)
+        if let State::Pending(original) | State::Restoring(original) = *state {
+            *state = State::Restoring(original);
+            restore(&self.cfg, &self.path, original)
                 .with_context(|| format!("TUN 恢复失败，保留记录 {}", self.path.display()))?;
         }
         *state = State::Finished;

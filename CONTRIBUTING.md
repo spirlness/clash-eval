@@ -1,0 +1,58 @@
+# 贡献指南 (Contributing)
+
+感谢你对 `clash-eval` 的关注与贡献！本项目强调**可重复、可检查、可回滚**的工程可靠性，任何改动都应确保不破坏正在使用的本机网络与线上配置。
+
+## 开发环境准备
+
+- **Rust 工具链**：`1.88+`（需包含 `rustfmt` 与 `clippy`）
+- **PowerShell**：Windows PowerShell 7（`pwsh`）
+- **Python**：`3.10+`（推荐使用 [`uv`](https://docs.astral.sh/uv/) 管理环境）
+- **离线回放与完整 CI 套件（可选）**：Node.js `22+` 与 Windows `.NET Framework 4` 的 `csc.exe`
+
+## 构建与测试工作流
+
+所有 Cargo 命令均在仓库根目录执行，并显式传入 `--manifest-path rust\Cargo.toml` 与 `--locked`：
+
+```powershell
+# 日常开发快速检查（格式、Clippy 零警告、Python 规则单测、全部可移植 Rust 单元与集成测试）
+.\rust\check.ps1 -Suite Fast
+
+# 修改调度、进程/TUN 生命周期、下发事务或恢复逻辑时必跑（含模拟控制器故障注入与独立 release 构建）
+.\rust\check.ps1 -Suite Offline
+```
+
+依赖本机 `verge-mihomo.exe` 与 `coretest/Country.mmdb` 的测试已标记为 `#[ignore]`，仅在本地运行 `-Suite Full` 或 `-Suite Live` 时执行；详细测试口径见 [测试开发指南](docs/TESTING.md)。
+
+## 不可破坏的核心不变量
+
+修改核心逻辑前请务必熟悉 [架构设计文档](docs/ARCHITECTURE.md)，确保始终遵守以下不变量：
+
+1. **直连探测必须先记录并关闭 TUN**：`scan` 与 `verify` 须先读取 `/configs` 中 `tun.enable` 的原状态并落盘 `tun-recovery.json`，关闭 TUN 后用 `network.control_target` 耗时校验绕过生效，并在正常退出及 `Ctrl-C` 回调时恢复原状态且读回核对。
+2. **临时内核与线上完全隔离**：临时 `mihomo` 实例须使用独立的控制器/代理端口与工作目录；出口探测与 HTTPS 验证的代理客户端必须禁用连接复用（`pool_max_idle_per_host(0)`），且等待当前节点请求全部完成后再切换 `GLOBAL`。
+3. **电脑端下发默认 `dry-run`**：仅显式传入 `--apply` 时才可写入线上配置，写前必须备份并维护 `apply-journal.json` 原子事务状态，失败自动回滚。
+4. **终端节点必须通过真实 HTTPS 验证**：除电脑端保留复核的历史链路外，所有下发节点必须具有 `_https_ok == true`。
+5. **涉及 Clash 的命令共用跨进程维护锁**：`scan`、`verify`、`build-pc` 与 `maintain` 必须在维护锁保护下执行。
+
+## 扩展清单（防静默过滤陷阱）
+
+### 1. 新增代理协议
+
+为避免新增协议在解析、清洗或筛选阶段被静默丢弃，必须同步更新以下 **7 处**：
+
+1. `parsing::TYPES`（支持协议白名单）
+2. `parsing` 中的 URI 解析实现
+3. `parsing::is_valid`（协议必填字段校验）
+4. `sanitize::clean_node`（参数规范化与安全清洗）
+5. `build_phone::builder_for`（手机端 URI 序列化）
+6. `select::PHONE_TYPES`（如该协议需要下发至手机端）
+7. `select::BASE_RANK`（如该协议可作为链路底座）
+
+### 2. 新增候选订阅源
+
+- 请先阅读 [候选源说明](docs/SOURCES.md)，切勿提交需要登录、携带个人凭据或一次性 Token 的 URL。
+- 按日期归档发布的公开源请使用动态日期占位符（如 `{YYYY}/{MM}/{YYYYMMDD}.yaml` 或 `{YYYYMMDD:-1d}`），避免硬编码具体日期很快失效。
+
+## 提交与 Pull Request 规范
+
+- 测试 fixture 与单测中仅允许使用合成凭据（如 `00000000-0000-4000-8000-...`）和保留域名（`.example` / `.invalid`），严禁提交真实节点、运行数据或本机 `settings.yaml`。
+- 推送或发起 PR 前，请确认 `.\rust\check.ps1 -Suite Fast` 通过，并运行 `git diff --check` 确认无多余空白或行尾符问题。

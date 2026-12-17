@@ -1,73 +1,272 @@
 //! 订阅 HTTP 服务：把手机端产物目录发布到局域网。
 //!
-//! 与 Python `cnodes/server.py` 对等：静态文件服务，目录请求回落 `index.html`。
-//! 订阅路径固定为 `/shadowrocket-sub.txt`；默认端口来自 `phone.port`（59192），
-//! 但测试与并行任务必须使用别的端口。
+//! 静态文件服务，目录请求回落 `index.html`。
+//! 默认端口来自 `phone.port`（59192）；启用 `phone.token` 或 `--token` 时，
+//! 所有请求须携带 `/<token>/` 路径前缀并通过恒定时间校验。
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use anyhow::Result;
 use tiny_http::{Header, Request, Response, Server, StatusCode};
 
-use crate::build_phone::{lan_ip, sub_url};
+use crate::build_phone::{clash_sub_url_with_token, lan_ip, sub_url_with_token};
 use crate::interrupt;
 use crate::types::{Config, ServeArgs};
 use crate::util::log;
 
+/// 并发工作线程数，防止单个慢连接阻塞整个静态服务。
+const SERVE_WORKERS: usize = 8;
+
+/// 后台运行的 HTTP 静态订阅服务句柄。
+pub struct RunningServer {
+    server: Arc<Server>,
+    stopped: Arc<AtomicBool>,
+    workers: Vec<JoinHandle<()>>,
+    pub listen_addr: String,
+    pub directory: PathBuf,
+    pub sub_url: String,
+    pub clash_url: String,
+    pub page_url: String,
+}
+
+impl RunningServer {
+    /// 启动非阻塞后台 HTTP 订阅服务（启用 8 线程并发处理）。
+    pub fn spawn(cfg: &Config, args: &ServeArgs) -> Result<Self> {
+        Self::spawn_with_config(cfg, args).map(|(server, _)| server)
+    }
+
+    /// HTTP 和守护维护共用一次解析的发布参数，避免端口、目录或令牌不一致。
+    pub(crate) fn spawn_with_config(cfg: &Config, args: &ServeArgs) -> Result<(Self, Config)> {
+        let mut effective = cfg.clone();
+        if let Some(dir) = &args.dir {
+            let absolute = std::path::absolute(dir)?;
+            effective.data["paths"]["output"] = serde_json::json!(absolute);
+            anyhow::ensure!(
+                effective.path("paths.output", None)? == absolute,
+                "--dir 包含无法按原样解析的路径"
+            );
+        }
+        if let Some(token) = &args.token {
+            effective.data["phone"]["token"] = serde_json::json!(token);
+        }
+        let directory = effective.path("paths.output", Some("output/shadowrocket"))?;
+        let token = crate::phone_output::resolve_phone_token_in(&effective, &directory, true)?;
+        std::fs::create_dir_all(&directory)?;
+        effective.data["phone"]["token"] = serde_json::json!(token.as_deref().unwrap_or_default());
+
+        let configured_port = args
+            .port
+            .map(i64::from)
+            .unwrap_or_else(|| cfg.get_i64("phone.port", 59192));
+        let bind = args.bind.as_deref().unwrap_or("0.0.0.0");
+        let server = Arc::new(
+            Server::http(format!("{bind}:{configured_port}"))
+                .map_err(|err| anyhow::anyhow!("无法监听 {bind}:{configured_port}：{err}"))?,
+        );
+
+        let actual_port = server
+            .server_addr()
+            .to_ip()
+            .map(|addr| i64::from(addr.port()))
+            .unwrap_or(configured_port);
+        let listen_addr = server.server_addr().to_string();
+
+        if token.is_none() && !is_loopback_bind(bind) {
+            log("!! 警告：未启用 phone.token 且绑定非回环地址，同网段设备可直接访问订阅；建议运行 `cnodes init`、设置 phone.token 或改用 --bind 127.0.0.1");
+        }
+
+        effective.data["phone"]["port"] = actual_port.into();
+        let ip = lan_ip(&effective);
+        let sub_url = sub_url_with_token(&effective, token.as_deref());
+        let clash_url = clash_sub_url_with_token(&effective, token.as_deref());
+        let page_url = match token.as_deref() {
+            Some(tok) => format!("http://{ip}:{actual_port}/{tok}/index.html"),
+            None => format!("http://{ip}:{actual_port}/index.html"),
+        };
+
+        log(format!("服务目录：{}", directory.display()));
+        for (label, url) in [
+            ("订阅地址", &sub_url),
+            ("Clash 订阅", &clash_url),
+            ("二维码页", &page_url),
+        ] {
+            println!("{label}：{}", crate::phone_output::display_url(url));
+        }
+
+        let root = Arc::new(
+            directory
+                .canonicalize()
+                .unwrap_or_else(|_| directory.clone()),
+        );
+        let token_owned = token.map(Arc::<str>::from);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::with_capacity(SERVE_WORKERS);
+        for _ in 0..SERVE_WORKERS {
+            let server = Arc::clone(&server);
+            let stopped = Arc::clone(&stopped);
+            let root = Arc::clone(&root);
+            let token_ref = token_owned.clone();
+            workers.push(std::thread::spawn(move || {
+                while !stopped.load(Ordering::Acquire) {
+                    match server.recv() {
+                        Ok(request) => handle(request, root.as_path(), token_ref.as_deref()),
+                        Err(_) => break,
+                    }
+                }
+            }));
+        }
+
+        Ok((
+            Self {
+                server,
+                stopped,
+                workers,
+                listen_addr,
+                directory,
+                sub_url,
+                clash_url,
+                page_url,
+            },
+            effective,
+        ))
+    }
+
+    /// 阻塞等待所有 HTTP 工作线程退出。
+    pub fn join(mut self) {
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+
+    /// 唤醒并停止所有 HTTP 工作线程。
+    pub fn stop(&mut self) {
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            for _ in 0..SERVE_WORKERS {
+                self.server.unblock();
+            }
+        }
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// 启动静态服务并阻塞，直到进程被中断。
 pub fn serve(cfg: &Config, args: &ServeArgs) -> Result<()> {
-    let directory = match args.dir.as_deref() {
-        Some(dir) => PathBuf::from(dir),
-        None => cfg.path("paths.output", Some("output/shadowrocket"))?,
-    };
-    std::fs::create_dir_all(&directory)?;
-
-    let port = args
-        .port
-        .map(i64::from)
-        .unwrap_or_else(|| cfg.get_i64("phone.port", 59192));
-    let bind = args.bind.as_deref().unwrap_or("0.0.0.0");
-    let server = Server::http(format!("{bind}:{port}"))
-        .map_err(|err| anyhow::anyhow!("无法监听 {bind}:{port}：{err}"))?;
-
-    install_ctrlc_handler();
-
-    let ip = lan_ip(cfg);
-    log(format!("服务目录：{}", directory.display()));
-    log(format!("订阅地址：{}", sub_url(cfg)));
-    log(format!("二维码页：http://{ip}:{port}/index.html"));
+    let running = RunningServer::spawn(cfg, args)?;
+    install_ctrlc_handler(&running.server, &running.stopped);
     log("Ctrl-C 停止");
-
-    let root = directory.canonicalize().unwrap_or(directory);
-    for request in server.incoming_requests() {
-        handle(request, &root);
-    }
+    running.join();
     Ok(())
 }
 
-/// Ctrl-C 时打印停止信息；退出码 130 由进程级分发器统一处理。
-fn install_ctrlc_handler() {
-    interrupt::set_handler(|| log("已停止"));
+fn is_loopback_bind(bind: &str) -> bool {
+    matches!(bind.trim(), "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 
-fn handle(request: Request, root: &Path) {
+/// Ctrl-C 时打印停止信息并唤醒阻塞的 `server.recv()`；退出码 130 由进程级分发器处理。
+fn install_ctrlc_handler(server: &Arc<Server>, stopped: &Arc<AtomicBool>) {
+    let weak = Arc::downgrade(server);
+    let flag = Arc::downgrade(stopped);
+    interrupt::set_handler(move || {
+        if let Some(f) = flag.upgrade() {
+            f.store(true, Ordering::Release);
+        }
+        if let Some(srv) = weak.upgrade() {
+            for _ in 0..SERVE_WORKERS {
+                srv.unblock();
+            }
+        }
+        log("已停止");
+    });
+}
+
+fn handle(request: Request, root: &Path, token: Option<&str>) {
     let method = request.method().as_str().to_string();
-    let url = request.url().to_string();
+    let logged_url = redact_url(request.url(), token);
     let status = if method == "GET" || method == "HEAD" {
-        serve_file(request, root, method == "HEAD")
+        serve_file(request, root, method == "HEAD", token)
     } else {
-        let response =
-            Response::from_string("501 Not Implemented").with_status_code(StatusCode(501));
+        let response = apply_security_headers(
+            Response::from_string("501 Not Implemented").with_status_code(StatusCode(501)),
+        );
         let _ = request.respond(response);
         501
     };
-    log(format!("  {method} {url} -> {status}"));
+    log(format!("  {method} {logged_url} -> {status}"));
+}
+
+fn redact_url(url: &str, token: Option<&str>) -> String {
+    let path = url.split('?').next().unwrap_or_default();
+    match token {
+        // 认证失败的请求也可能包含历史令牌，不能记录原始路径。
+        Some(tok) => match authorize_and_strip(path, Some(tok)) {
+            Ok((tail, _)) => format!("/<token>{}", tail.replace(tok, "<token>")),
+            Err(_) => "/<redacted>".to_string(),
+        },
+        None => path.to_string(),
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// 恒定时间验证 `/<token>/...` 前缀并返回（剥离令牌后的内部路径，重定向前缀）。
+fn authorize_and_strip<'a>(
+    raw_path: &'a str,
+    token: Option<&str>,
+) -> std::result::Result<(&'a str, String), Option<String>> {
+    let Some(expected) = token else {
+        return Ok((raw_path, String::new()));
+    };
+    let after_slash = raw_path.strip_prefix('/').unwrap_or(raw_path);
+    let (head, tail) = match after_slash.find('/') {
+        Some(idx) => (&after_slash[..idx], Some(&after_slash[idx..])),
+        None => (after_slash, None),
+    };
+    if !ct_eq(head.as_bytes(), expected.as_bytes()) {
+        return Err(None);
+    }
+    match tail {
+        Some(rest) => Ok((rest, format!("/{expected}"))),
+        None => Err(Some(format!("/{expected}/"))),
+    }
 }
 
 /// 返回状态码，便于调用方记录访问日志。
-fn serve_file(request: Request, root: &Path, head_only: bool) -> u16 {
+fn serve_file(request: Request, root: &Path, head_only: bool, token: Option<&str>) -> u16 {
     let raw_path = request.url().split('?').next().unwrap_or("/").to_string();
-    let decoded = percent_encoding::percent_decode_str(&raw_path)
+    let (internal_path, redirect_prefix) = match authorize_and_strip(&raw_path, token) {
+        Ok(parts) => parts,
+        Err(Some(location)) => {
+            let response = apply_security_headers(
+                Response::empty(StatusCode(301)).with_header(header("Location", &location)),
+            );
+            let _ = request.respond(response);
+            return 301;
+        }
+        Err(None) => return respond_text(request, 401, "401 Unauthorized"),
+    };
+
+    let decoded = percent_encoding::percent_decode_str(internal_path)
         .decode_utf8_lossy()
         .to_string();
 
@@ -86,7 +285,13 @@ fn serve_file(request: Request, root: &Path, head_only: bool) -> u16 {
                 return respond_text(request, 503, "503 Service Unavailable");
             }
         };
-    let mut path = match active.join(decoded.trim_start_matches('/')).canonicalize() {
+    let clean_rel = decoded.trim_start_matches('/');
+    let target_rel = if clean_rel == "clash-meta.yaml" && !active.join(clean_rel).exists() {
+        "clash.yaml"
+    } else {
+        clean_rel
+    };
+    let mut path = match active.join(target_rel).canonicalize() {
         Ok(path) => path,
         Err(_) => return respond_text(request, 404, "404 Not Found"),
     };
@@ -95,9 +300,10 @@ fn serve_file(request: Request, root: &Path, head_only: bool) -> u16 {
     }
     if path.is_dir() {
         if !decoded.ends_with('/') {
-            let location = format!("{decoded}/");
-            let response =
-                Response::empty(StatusCode(301)).with_header(header("Location", &location));
+            let location = format!("{redirect_prefix}{decoded}/");
+            let response = apply_security_headers(
+                Response::empty(StatusCode(301)).with_header(header("Location", &location)),
+            );
             let _ = request.respond(response);
             return 301;
         }
@@ -115,15 +321,31 @@ fn serve_file(request: Request, root: &Path, head_only: bool) -> u16 {
     };
     let content_type = content_type(&path);
     let length = bytes.len();
-    let response = if head_only {
+    let mut response = if head_only {
         Response::from_data(Vec::new())
             .with_header(header("Content-Type", content_type))
             .with_header(header("Content-Length", &length.to_string()))
     } else {
         Response::from_data(bytes).with_header(header("Content-Type", content_type))
     };
-    let _ = request.respond(response);
+    let is_clash_sub =
+        clean_rel == "clash-meta.yaml" || path.file_name() == Some(OsStr::new("clash.yaml"));
+    if is_clash_sub {
+        response = response
+            .with_header(header("profile-update-interval", "24"))
+            .with_header(header(
+                "Content-Disposition",
+                "inline; filename=\"clash-eval.yaml\"",
+            ));
+    }
+    let _ = request.respond(apply_security_headers(response));
     200
+}
+
+fn apply_security_headers<R: std::io::Read>(response: Response<R>) -> Response<R> {
+    response
+        .with_header(header("Cache-Control", "no-store"))
+        .with_header(header("X-Content-Type-Options", "nosniff"))
 }
 
 fn is_public(path: &Path, root: &Path) -> bool {
@@ -135,7 +357,9 @@ fn is_public(path: &Path, root: &Path) -> bool {
 }
 
 fn respond_text(request: Request, code: u16, text: &str) -> u16 {
-    let response = Response::from_string(text.to_string()).with_status_code(StatusCode(code));
+    let response = apply_security_headers(
+        Response::from_string(text.to_string()).with_status_code(StatusCode(code)),
+    );
     let _ = request.respond(response);
     code
 }
@@ -157,5 +381,21 @@ fn content_type(path: &Path) -> &'static str {
         Some("zip") => "application/zip",
         Some("yaml") | Some("yml") => "application/yaml",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn logs_hide_current_and_previous_tokens() {
+        use super::redact_url;
+        assert_eq!(
+            redact_url("/current/clash.yaml?token=old", Some("current")),
+            "/<token>/clash.yaml"
+        );
+        assert_eq!(
+            redact_url("/old/clash.yaml", Some("current")),
+            "/<redacted>"
+        );
     }
 }

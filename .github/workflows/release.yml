@@ -47,10 +47,16 @@ jobs:
           New-Item -ItemType Directory -Force $stage | Out-Null
           New-Item -ItemType Directory -Force (Join-Path $stage 'config') | Out-Null
           New-Item -ItemType Directory -Force (Join-Path $stage 'docs') | Out-Null
+          New-Item -ItemType Directory -Force (Join-Path $stage 'rust') | Out-Null
           Copy-Item -LiteralPath 'rust/target/release/cnodes.exe' -Destination (Join-Path $stage 'cnodes.exe')
           Copy-Item -LiteralPath 'cnodes.cmd' -Destination (Join-Path $stage 'cnodes.cmd')
+          Copy-Item -LiteralPath 'start.cmd' -Destination (Join-Path $stage 'start.cmd')
+          Copy-Item -LiteralPath 'rust/start.ps1' -Destination (Join-Path $stage 'rust/start.ps1')
+          Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $stage 'LICENSE')
+          Copy-Item -LiteralPath 'CHANGELOG.md' -Destination (Join-Path $stage 'CHANGELOG.md')
           Copy-Item -LiteralPath 'README.md' -Destination (Join-Path $stage 'README.md')
           Copy-Item -LiteralPath 'docs/RUNBOOK.md' -Destination (Join-Path $stage 'docs/RUNBOOK.md')
+          Copy-Item -LiteralPath 'docs/SOURCES.md' -Destination (Join-Path $stage 'docs/SOURCES.md')
           Copy-Item -LiteralPath 'config/settings.example.yaml' -Destination (Join-Path $stage 'config/settings.example.yaml')
           Copy-Item -LiteralPath 'config/sources.txt' -Destination (Join-Path $stage 'config/sources.txt')
           $zipPath = "dist/cnodes-$tag-windows-x86_64.zip"

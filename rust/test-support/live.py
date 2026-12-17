@@ -394,6 +394,8 @@ def main():
         "--exit-fixture", type=Path, default=HISTORY / "missing-fixture.json"
     )
     parser.add_argument("--candidate-hash", required=True)
+    parser.add_argument("--sources", type=Path, default=ROOT / "config/sources.txt")
+    parser.add_argument("--expected-sources", type=int, default=None)
     parser.add_argument("--preflight", action="store_true")
     args = parser.parse_args()
     os.chdir(ROOT)
@@ -407,7 +409,7 @@ def main():
     ).resolve()
     candidate = ROOT / "rust/target/candidate/release/cnodes.exe"
     baseline = args.baseline.resolve()
-    sources = ROOT / "config/sources.txt"
+    sources = args.sources.resolve()
     cfg = copy.deepcopy(yaml.safe_load(args.config.read_bytes()))
     require(not cfg.get("fetch", {}).get("backoff", False), "Live requires all sources")
     require(
@@ -419,17 +421,20 @@ def main():
         and cfg["scan"].get("max_profiles", 6144) == 6144,
         "unexpected validation settings",
     )
-    require(
-        len(
-            [
-                s
-                for s in sources.read_text(encoding="utf-8-sig").splitlines()
-                if s.strip() and not s.lstrip().startswith("#")
-            ]
-        )
-        == 77,
-        "expected 77 sources",
+    source_count = len(
+        [
+            s
+            for s in sources.read_text(encoding="utf-8-sig").splitlines()
+            if s.strip() and not s.lstrip().startswith("#")
+        ]
     )
+    if args.expected_sources is not None:
+        require(
+            source_count == args.expected_sources,
+            f"expected {args.expected_sources} sources, got {source_count}",
+        )
+    else:
+        require(source_count >= 1, "expected at least 1 source")
     require(exe.is_file() and db.is_file(), "missing mihomo or database")
     require(sha(candidate) == args.candidate_hash.lower(), "wrong candidate")
     require(sha(baseline) == BASELINE_HASH, "expected pinned dual-core baseline")

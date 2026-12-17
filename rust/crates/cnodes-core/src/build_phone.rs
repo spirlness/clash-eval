@@ -17,9 +17,9 @@ use qrcode::render::Renderer;
 use qrcode::{EcLevel, QrCode};
 use serde_json::{Map, Value};
 
-use crate::select::pick_phone;
+use crate::select::{compose_pc, pick_phone};
 use crate::types::{BuildPhoneArgs, Config, Node, PhoneItem, PhonePick, Run};
-use crate::util::{self, value_string};
+use crate::util::{self, https_verified, value_string};
 
 /// 二维码每模块像素数（对应 segno `scale=7`）。
 const QR_SCALE: u32 = 7;
@@ -34,6 +34,16 @@ type UriBuilder = fn(&Node, &str) -> String;
 
 /// 生成手机端全部产物，返回条目列表。
 pub fn build(cfg: &Config, run: &Run, args: &BuildPhoneArgs) -> Result<Vec<PhoneItem>> {
+    build_checked(cfg, run, args, &|| Ok(()))
+}
+
+pub(crate) fn build_checked(
+    cfg: &Config,
+    run: &Run,
+    args: &BuildPhoneArgs,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Vec<PhoneItem>> {
+    check()?;
     let verified = util::read_json(&run.file("verified.json"), Value::Null)?;
     if verified.is_null() {
         bail!(
@@ -72,11 +82,16 @@ pub fn build(cfg: &Config, run: &Run, args: &BuildPhoneArgs) -> Result<Vec<Phone
 
     let uris: Vec<String> = items.iter().map(|item| item.uri.clone()).collect();
     write_subscription_files(directory, &uris)?;
+    let clash_val = build_clash_yaml(cfg, &nodes)?;
+    let clash_yaml = serde_yaml_ng::to_string(&clash_val)?;
+    util::write_text(&directory.join("clash.yaml"), &clash_yaml)?;
 
-    let url = sub_url(cfg);
+    let token = crate::phone_output::resolve_phone_token_in(cfg, &out, true)?;
+    let url = sub_url_with_token(cfg, token.as_deref());
+    let clash_url = clash_sub_url_with_token(cfg, token.as_deref());
     render_qr_png(&url, &directory.join("00-subscription.png"))?;
 
-    let html = index_html(cfg, run, directory, &url, &items)?;
+    let html = index_html(cfg, run, directory, &url, &clash_url, &items)?;
     util::write_text(&directory.join("index.html"), &html)?;
 
     write_zip(directory, &items)?;
@@ -84,9 +99,15 @@ pub fn build(cfg: &Config, run: &Run, args: &BuildPhoneArgs) -> Result<Vec<Phone
     if STANDARD.decode(encoded.trim())? != uris.join("\n").as_bytes() {
         bail!("手机订阅回读校验失败")
     }
+    check()?;
     let published = crate::phone_output::publish(&out, staging)?;
 
-    util::log(format!("已发布 {}（订阅地址 {url}）", published.display()));
+    util::log(format!("已发布 {}", published.display()));
+    println!(
+        "订阅地址 {} · Clash 订阅 {}",
+        crate::phone_output::display_url(&url),
+        crate::phone_output::display_url(&clash_url)
+    );
     Ok(items)
 }
 
@@ -146,13 +167,113 @@ pub fn lan_ip(cfg: &Config) -> String {
         .unwrap_or_else(|| "127.0.0.1".to_string())
 }
 
-/// 订阅 URL。
+/// 订阅 URL（自动从配置解析可选访问令牌）。
 pub fn sub_url(cfg: &Config) -> String {
-    format!(
-        "http://{}:{}/shadowrocket-sub.txt",
-        lan_ip(cfg),
-        cfg.get_i64("phone.port", 59192)
-    )
+    let token = crate::phone_output::resolve_phone_token(cfg, false)
+        .ok()
+        .flatten();
+    sub_url_with_token(cfg, token.as_deref())
+}
+
+/// 按显式令牌组装订阅 URL。
+pub fn sub_url_with_token(cfg: &Config, token: Option<&str>) -> String {
+    let ip = lan_ip(cfg);
+    let port = cfg.get_i64("phone.port", 59192);
+    match token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(tok) => format!("http://{ip}:{port}/{tok}/shadowrocket-sub.txt"),
+        None => format!("http://{ip}:{port}/shadowrocket-sub.txt"),
+    }
+}
+
+/// 通用 Clash Meta 订阅 URL（自动从配置解析可选访问令牌）。
+pub fn clash_sub_url(cfg: &Config) -> String {
+    let token = crate::phone_output::resolve_phone_token(cfg, false)
+        .ok()
+        .flatten();
+    clash_sub_url_with_token(cfg, token.as_deref())
+}
+
+/// 按显式令牌组装通用 Clash Meta 订阅 URL。
+pub fn clash_sub_url_with_token(cfg: &Config, token: Option<&str>) -> String {
+    let ip = lan_ip(cfg);
+    let port = cfg.get_i64("phone.port", 59192);
+    match token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(tok) => format!("http://{ip}:{port}/{tok}/clash.yaml"),
+        None => format!("http://{ip}:{port}/clash.yaml"),
+    }
+}
+
+/// 基于已验证节点构造通用 Clash Meta (`mihomo`) 订阅配置对象。
+pub fn build_clash_yaml(cfg: &Config, verified: &[Node]) -> Result<Value> {
+    let group_main = cfg.get_str("pc.group_main", "🚀 精选节点");
+    let template = serde_json::json!({
+        "mixed-port": 7890,
+        "allow-lan": false,
+        "mode": "rule",
+        "log-level": "warning",
+        "ipv6": false,
+        "unified-delay": true,
+        "tcp-concurrent": true,
+        "find-process-mode": "strict",
+        "dns": {
+            "enable": true,
+            "enhanced-mode": "fake-ip",
+            "fake-ip-range": "198.18.0.1/16",
+            "nameserver": [
+                "223.5.5.5",
+                "119.29.29.29"
+            ],
+            "fallback": [
+                "https://dns.cloudflare.com/dns-query",
+                "https://dns.google/dns-query"
+            ]
+        },
+        "proxies": [],
+        "proxy-groups": [],
+        "rules": [
+            "GEOIP,LAN,DIRECT,no-resolve",
+            "GEOIP,CN,DIRECT,no-resolve",
+            format!("MATCH,{group_main}")
+        ]
+    });
+
+    let mut merged_regions = Vec::new();
+    for key in ["pc.regions", "phone.regions", "phone.extra_regions"] {
+        for region in cfg.get_string_list(key) {
+            if !region.is_empty() && !merged_regions.contains(&region) {
+                merged_regions.push(region);
+            }
+        }
+    }
+
+    let mut merged_cfg = cfg.clone();
+    if let Some(pc) = merged_cfg.data.as_object_mut().and_then(|root| {
+        root.entry("pc")
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+    }) {
+        if !merged_regions.is_empty() {
+            pc.insert(
+                "regions".to_string(),
+                Value::Array(merged_regions.into_iter().map(Value::String).collect()),
+            );
+        }
+    }
+
+    match compose_pc(&merged_cfg, verified, &template) {
+        Ok((val, _)) => Ok(val),
+        Err(err) => {
+            if !verified.iter().any(https_verified) {
+                return Err(err);
+            }
+            if let Some(pc) = merged_cfg.data.get_mut("pc").and_then(Value::as_object_mut) {
+                pc.insert("base_max_ms".to_string(), serde_json::json!(60_000));
+                pc.insert("direct_max_ms".to_string(), serde_json::json!(60_000));
+            }
+            let (val, _) = compose_pc(&merged_cfg, verified, &template)?;
+            Ok(val)
+        }
+    }
 }
 
 /// VLESS URI（参数顺序：type, encryption, security[, pbk, sid, sni, fp, flow]
@@ -575,6 +696,7 @@ fn index_html(
     run: &Run,
     out: &Path,
     url: &str,
+    clash_url: &str,
     items: &[PhoneItem],
 ) -> Result<String> {
     let title = cfg.get_str("phone.title", "None");
@@ -585,6 +707,7 @@ fn index_html(
     let mut cards = format!(
         "<div class=\"card sub-card\"><div class=\"hd\">📲 一键订阅（{count} 条）</div>\n      \
          <div class=\"ty\">{url}</div>\n      \
+         <div class=\"ty\">Clash 通用订阅：{clash_url}</div>\n      \
          <div class=\"st\">手机与电脑需同一 Wi-Fi</div>\n      \
          <img src=\"data:image/png;base64,{subscription}\" alt=\"subscription\"></div>"
     );
@@ -765,7 +888,9 @@ mod tests {
             png: Some(dir.path().join("01-vless.png")),
         }];
         let url = "http://192.168.77.5:59192/shadowrocket-sub.txt";
-        let html = index_html(&cfg, &run, dir.path(), url, &items).expect("生成 index.html");
+        let clash_url = "http://192.168.77.5:59192/clash.yaml";
+        let html =
+            index_html(&cfg, &run, dir.path(), url, clash_url, &items).expect("生成 index.html");
 
         assert!(html.starts_with("<!doctype html><html lang=\"zh\">"));
         assert!(html.ends_with("</body></html>"));
@@ -775,6 +900,7 @@ mod tests {
         assert!(html.contains("img{width:100%;max-width:260px"));
         assert!(html.contains("📲 一键订阅（1 条）"));
         assert!(html.contains(url));
+        assert!(html.contains(clash_url));
         assert!(html.contains("alt=\"🇭🇰 HK 01 vless 0.3s\""));
         assert_eq!(html.matches("<div class=\"card").count(), 2);
         assert!(html.contains("data:image/png;base64,"));

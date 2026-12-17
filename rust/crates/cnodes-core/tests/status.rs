@@ -213,6 +213,114 @@ fn port_open_detects_listening_socket() {
 }
 
 #[test]
+fn geo_run_queries_offline_mmdb_without_network() {
+    fn encode_ctrl(type_num: usize, size: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let (base_type, ext) = if type_num <= 7 {
+            (type_num as u8, None)
+        } else {
+            (0u8, Some((type_num - 7) as u8))
+        };
+        out.push((base_type << 5) | (size as u8));
+        if let Some(e) = ext {
+            out.push(e);
+        }
+        out
+    }
+    fn encode_str(s: &str) -> Vec<u8> {
+        let mut out = encode_ctrl(2, s.len());
+        out.extend_from_slice(s.as_bytes());
+        out
+    }
+    fn encode_uint(type_num: usize, val: u64) -> Vec<u8> {
+        let bytes = val.to_be_bytes();
+        let first_nz = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+        let payload = &bytes[first_nz..];
+        let mut out = encode_ctrl(type_num, payload.len());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    let (dir, run) = temp_run();
+    let cfg = test_config(dir.path());
+    std::fs::create_dir_all(dir.path().join("coretest")).unwrap();
+
+    // 合成最小 IPv4 MMDB：仅 1.2.3.4 -> HK
+    let bits = u32::from(std::net::Ipv4Addr::new(1, 2, 3, 4));
+    let node_count = 32usize;
+    let mut tree = Vec::with_capacity(node_count * 6);
+    for depth in 0..32 {
+        let bit = ((bits >> (31 - depth)) & 1) as usize;
+        let next = if depth == 31 {
+            node_count + 16
+        } else {
+            depth + 1
+        };
+        let left = if bit == 0 { next } else { node_count };
+        let right = if bit == 1 { next } else { node_count };
+        tree.extend_from_slice(&[
+            ((left >> 16) & 0xff) as u8,
+            ((left >> 8) & 0xff) as u8,
+            (left & 0xff) as u8,
+            ((right >> 16) & 0xff) as u8,
+            ((right >> 8) & 0xff) as u8,
+            (right & 0xff) as u8,
+        ]);
+    }
+    let mut data = Vec::new();
+    data.extend_from_slice(&encode_ctrl(7, 1));
+    data.extend_from_slice(&encode_str("country"));
+    data.extend_from_slice(&encode_ctrl(7, 1));
+    data.extend_from_slice(&encode_str("iso_code"));
+    data.extend_from_slice(&encode_str("HK"));
+    let mut meta = Vec::new();
+    meta.extend_from_slice(&encode_ctrl(7, 4));
+    meta.extend_from_slice(&encode_str("binary_format_major_version"));
+    meta.extend_from_slice(&encode_uint(5, 2));
+    meta.extend_from_slice(&encode_str("node_count"));
+    meta.extend_from_slice(&encode_uint(6, node_count as u64));
+    meta.extend_from_slice(&encode_str("record_size"));
+    meta.extend_from_slice(&encode_uint(5, 24));
+    meta.extend_from_slice(&encode_str("ip_version"));
+    meta.extend_from_slice(&encode_uint(5, 4));
+    let mut mmdb = Vec::new();
+    mmdb.extend_from_slice(&tree);
+    mmdb.extend_from_slice(&[0u8; 16]);
+    mmdb.extend_from_slice(&data);
+    mmdb.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+    mmdb.extend_from_slice(&meta);
+    std::fs::write(dir.path().join("coretest/Country.mmdb"), mmdb).unwrap();
+
+    let pool = json!([
+        {"type": "ss", "server": "1.2.3.4", "port": 8388, "cipher": "aes-128-gcm", "password": "p"},
+        {"type": "ss", "server": "1.2.3.5", "port": 8388, "cipher": "aes-128-gcm", "password": "p"}
+    ]);
+    util::write_json(&run.file("pool.json"), &pool).expect("写 pool.json");
+
+    let info = geo::run(&cfg, &run, &GeoArgs::default()).expect("离线 geo 应成功");
+    assert_eq!(info.geo.get("HK"), Some(&1));
+    assert_eq!(info.geo.get("?"), Some(&1));
+    let ip_cache = util::read_json(&run.file("ip-geo.json"), Value::Null).expect("读 ip-geo");
+    assert_eq!(ip_cache["1.2.3.4"], json!("HK"));
+    assert_eq!(ip_cache["1.2.3.5"], Value::Null);
+}
+
+#[test]
+fn geo_run_refuses_cleartext_ip_api_when_mmdb_missing_by_default() {
+    let (dir, run) = temp_run();
+    let cfg = test_config(dir.path());
+    let pool = json!([
+        {"type": "ss", "server": "1.2.3.4", "port": 8388, "cipher": "aes-128-gcm", "password": "p"}
+    ]);
+    util::write_json(&run.file("pool.json"), &pool).expect("写 pool.json");
+
+    let err = geo::run(&cfg, &run, &GeoArgs::default())
+        .expect_err("缺少 Country.mmdb 且未开启 online_fallback 时应拒绝联网");
+    assert!(err.to_string().contains("Country.mmdb"), "{err}");
+    assert!(err.to_string().contains("cnodes init"), "{err}");
+}
+
+#[test]
 #[ignore = "联网测试：请求 http://ip-api.com/batch"]
 fn ip_api_live_lookup() {
     let dir = tempfile::tempdir().expect("创建临时目录");

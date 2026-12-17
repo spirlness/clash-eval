@@ -15,8 +15,13 @@ use crate::parsing::{decode_utf8_ignore, py_splitlines};
 use crate::types::{Config, FetchStats};
 use crate::util::{human_bytes, log, write_synced};
 
-/// 读取源清单；无法读取时返回空列表。
+/// 读取源清单（使用当前本地日期展开 URL 中的日期占位符）；无法读取时返回空列表。
 pub fn load_sources(path: &Path) -> Vec<(String, String)> {
+    load_sources_on(path, chrono::Local::now().date_naive())
+}
+
+/// 读取源清单，并用给定基准日期 `today` 展开 URL 中的日期占位符；无法读取时返回空列表。
+pub fn load_sources_on(path: &Path, today: chrono::NaiveDate) -> Vec<(String, String)> {
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
@@ -28,14 +33,83 @@ pub fn load_sources(path: &Path) -> Vec<(String, String)> {
             continue;
         }
         match split_whitespace_once(line) {
-            Some((name, url)) if url.starts_with("http") => out.push((name, url)),
+            Some((name, url)) if url.starts_with("http") => {
+                out.push((name, expand_source_url(&url, today)));
+            }
             _ if line.starts_with("http") => {
-                out.push((format!("src{}", out.len() + 1), line.to_string()));
+                out.push((
+                    format!("src{}", out.len() + 1),
+                    expand_source_url(line, today),
+                ));
             }
             _ => {}
         }
     }
     out
+}
+
+/// 展开订阅源 URL 中的动态日期占位符（`{YYYY}`、`{MM}`、`{DD}`、`{YYYYMMDD}` 及 `:-Nd` 偏移）。
+///
+/// 非法、超范围或未闭合的占位符将原样保留。
+pub fn expand_source_url(url: &str, today: chrono::NaiveDate) -> String {
+    let mut out = String::with_capacity(url.len());
+    let mut rest = url;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let next_open = after_open.find('{');
+        let close = after_open.find('}');
+        match (close, next_open) {
+            (Some(c), Some(n)) if n < c => {
+                out.push('{');
+                out.push_str(&after_open[..n]);
+                rest = &after_open[n..];
+            }
+            (Some(c), _) => {
+                let expr = &after_open[..c];
+                if let Some(formatted) = format_date_placeholder(expr, today) {
+                    out.push_str(&formatted);
+                } else {
+                    out.push('{');
+                    out.push_str(expr);
+                    out.push('}');
+                }
+                rest = &after_open[c + 1..];
+            }
+            (None, _) => {
+                out.push('{');
+                rest = after_open;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn format_date_placeholder(expr: &str, today: chrono::NaiveDate) -> Option<String> {
+    let (token, offset_days) = match expr.split_once(":-") {
+        Some((token, suffix)) => {
+            let days_str = suffix.strip_suffix('d')?;
+            if days_str.is_empty() || !days_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let days: u64 = days_str.parse().ok()?;
+            if days > 30 {
+                return None;
+            }
+            (token, days)
+        }
+        None => (expr, 0),
+    };
+    let target = today.checked_sub_days(chrono::Days::new(offset_days))?;
+    let fmt = match token {
+        "YYYY" => "%Y",
+        "MM" => "%m",
+        "DD" => "%d",
+        "YYYYMMDD" => "%Y%m%d",
+        _ => return None,
+    };
+    Some(target.format(fmt).to_string())
 }
 
 /// 并发下载全部源到 `outdir`；gzip 内容自动解压。
@@ -451,6 +525,61 @@ mod tests {
             assert_eq!(rows[index]["written_bytes"], 1);
         }
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 5);
+    }
+
+    #[test]
+    fn expand_source_url_formats_today_and_day_offsets() {
+        let d1 = chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        assert_eq!(
+            expand_source_url("https://example.com/{YYYY}/{MM}/{DD}/{YYYYMMDD}.yaml", d1),
+            "https://example.com/2026/12/17/20261217.yaml"
+        );
+        let d2 = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        assert_eq!(
+            expand_source_url(
+                "https://example.com/{YYYY:-1d}/{MM:-1d}/0-{YYYYMMDD:-1d}.yaml",
+                d2
+            ),
+            "https://example.com/2025/12/0-20251231.yaml"
+        );
+        let d3 = chrono::NaiveDate::from_ymd_opt(2024, 3, 1).unwrap();
+        assert_eq!(
+            expand_source_url("https://example.com/{YYYYMMDD:-1d}.yaml", d3),
+            "https://example.com/20240229.yaml"
+        );
+        assert_eq!(
+            expand_source_url(
+                "https://example.com/{foo}/{YYYY:-31d}/{YYYY:+1d}/{a{YYYY}}/{YYYY",
+                d1
+            ),
+            "https://example.com/{foo}/{YYYY:-31d}/{YYYY:+1d}/{a2026}/{YYYY"
+        );
+    }
+
+    #[test]
+    fn load_sources_on_expands_templated_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sources.txt");
+        std::fs::write(
+            &path,
+            "daily\thttps://example.com/{YYYY}/{MM}/{YYYYMMDD}.yaml\nhttps://example.com/{YYYYMMDD:-1d}.txt\n",
+        )
+        .unwrap();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let got = load_sources_on(&path, today);
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "daily".to_string(),
+                    "https://example.com/2026/12/20261217.yaml".to_string()
+                ),
+                (
+                    "src2".to_string(),
+                    "https://example.com/20261216.txt".to_string()
+                ),
+            ]
+        );
     }
 
     #[test]

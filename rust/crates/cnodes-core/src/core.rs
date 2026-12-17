@@ -131,13 +131,19 @@ pub fn run_config_test(
 /// `run_config_test` 的可失败版本：启动失败、等待失败与超时都返回 `Err`，
 /// 与 Python 版抛出 `FileNotFoundError` / `TimeoutExpired` 的行为一致，
 /// 避免把超时输出误当成 `proxy N:` 校验错误而误删节点。
+fn resolve_core_exe(cfg: &Config) -> String {
+    crate::bypass::active_core_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| cfg.get_str("clash.exe", ""))
+}
+
 fn config_test(
     cfg: &Config,
     path: &Path,
     data_dir: Option<&Path>,
     timeout: Duration,
 ) -> Result<(bool, String)> {
-    let exe = cfg.get_str("clash.exe", "");
+    let exe = resolve_core_exe(cfg);
     let workdir = match data_dir {
         Some(dir) => dir.to_path_buf(),
         None => cfg
@@ -225,8 +231,26 @@ fn read_pipe<R: Read + Send + 'static>(
     })
 }
 
-/// 组装临时内核配置（键顺序与 Python `build_config` 一致）。
+fn resolve_temp_secret(cfg: &Config) -> Result<String> {
+    let raw = match cfg.get("temp_core.secret") {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Null) | None => String::new(),
+        Some(_) => cfg.get_str("temp_core.secret", ""),
+    };
+    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+        crate::util::random_hex_token(16)
+    } else {
+        Ok(raw)
+    }
+}
+
+/// 组装临时内核配置（键顺序固定，密钥未配置时使用随机一次性密钥）。
 pub fn build_config(cfg: &Config, nodes: &[Node]) -> Value {
+    let secret = resolve_temp_secret(cfg).unwrap_or_else(|_| "cnodes-fallback".to_string());
+    build_config_with_secret(cfg, nodes, &secret)
+}
+
+fn build_config_with_secret(cfg: &Config, nodes: &[Node], secret: &str) -> Value {
     let names: Vec<Value> = nodes
         .iter()
         .map(|node| node.get("name").cloned().unwrap_or(Value::Null))
@@ -247,10 +271,10 @@ pub fn build_config(cfg: &Config, nodes: &[Node]) -> Value {
         "external-controller".to_string(),
         Value::String(format!("127.0.0.1:{}", cfg.get_i64("temp_core.port", 9099))),
     );
-    root.insert(
-        "secret".to_string(),
-        Value::String(cfg.get_str("temp_core.secret", "x")),
-    );
+    root.insert("secret".to_string(), Value::String(secret.to_string()));
+    if let Some(iface) = crate::bypass::active_interface_name() {
+        root.insert("interface-name".to_string(), Value::String(iface));
+    }
     root.insert("proxies".to_string(), Value::Array(proxies));
     root.insert(
         "proxy-groups".to_string(),
@@ -419,6 +443,7 @@ impl TempCore {
             .no_proxy()
             .build()
             .context("无法创建临时内核 HTTP 客户端")?;
+        let secret = resolve_temp_secret(cfg)?;
         let mut core = Self {
             cfg: cfg.clone(),
             nodes,
@@ -426,7 +451,7 @@ impl TempCore {
             path: workdir.join(format!("core-{tag}.yaml")),
             log_path: log_path.to_path_buf(),
             port: cfg.get_i64("temp_core.port", 9099),
-            secret: cfg.get_str("temp_core.secret", "x"),
+            secret,
             client,
             proc: None,
             log_handle: None,
@@ -533,7 +558,10 @@ impl TempCore {
             if self.nodes.is_empty() {
                 bail!("没有可用的候选节点");
             }
-            dump_yaml(&self.path, &build_config(&self.cfg, &self.nodes))?;
+            dump_yaml(
+                &self.path,
+                &build_config_with_secret(&self.cfg, &self.nodes, &self.secret),
+            )?;
             let (ok, msg) = config_test(
                 &self.cfg,
                 &self.path,
@@ -562,7 +590,10 @@ impl TempCore {
     /// 启动内核并轮询 `/version`。
     pub fn start(&mut self) -> Result<()> {
         ensure_ports_available(self.port, self.cfg.get_i64("temp_core.mixed_port", 7893))?;
-        dump_yaml(&self.path, &build_config(&self.cfg, &self.nodes))?;
+        dump_yaml(
+            &self.path,
+            &build_config_with_secret(&self.cfg, &self.nodes, &self.secret),
+        )?;
         let handle = File::create(&self.log_path)
             .with_context(|| format!("无法写入内核日志 {}", self.log_path.display()))?;
         let out = handle.try_clone().context("无法复制内核日志句柄")?;
@@ -572,7 +603,7 @@ impl TempCore {
             .cfg
             .path("paths.coretest", Some("coretest"))
             .unwrap_or_else(|_| self.cfg.root.join("coretest"));
-        let exe = self.cfg.get_str("clash.exe", "");
+        let exe = resolve_core_exe(&self.cfg);
         let mut cmd = Command::new(&exe);
         cmd.arg("-d")
             .arg(&coretest)
@@ -720,6 +751,11 @@ impl TempCore {
     /// 被内核剔除的节点名称。
     pub fn dropped(&self) -> &[String] {
         &self.dropped
+    }
+
+    /// 当前实例使用的临时控制器密钥。
+    pub fn secret(&self) -> &str {
+        &self.secret
     }
 }
 

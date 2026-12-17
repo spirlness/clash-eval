@@ -4,7 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "cnodes 命令行入口（Rust 对等实现）"
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../../README.md"
+description = "clash-eval (cnodes) 命令行工具：免费节点扫描、真实流量验证与订阅下发"
 
 [[bin]]
 name = "cnodes"
