@@ -808,7 +808,14 @@ mod tests {
         )
         .expect("解析 zip");
         let mut names: Vec<String> = (0..archive.len())
-            .map(|index| archive.by_index(index).expect("条目").name().to_string())
+            .map(|index| {
+                archive
+                    .by_index(index)
+                    .expect("条目")
+                    .name()
+                    .expect("条目名应为合法 UTF-8")
+                    .to_string()
+            })
             .collect();
         names.sort();
         assert_eq!(
