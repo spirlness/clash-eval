@@ -431,11 +431,11 @@ doctor 只读检查配置路径、端口、控制器、恢复事务及手机订�
 
 | 配置 | 高并发模式 |
 | --- | ---: |
-| fetch.workers | 16 |
+| fetch.workers | 24 |
 | scan.tcp_workers | 256 |
 | scan.handshake_workers | 96 |
 | scan.refine_workers | 32 |
-| pc.recheck_workers | 6 |
+| pc.recheck_workers | 10 |
 
 使用 `maintain --throughput --preview` 可预览。正常维护会发布手机订阅，另加 `--apply` 才会正式下发电脑。
 Windows 的 TCP 在途上限取配置和 256 中的较小值，低并发配置同样生效。握手并发按两个实例的合计值控制。样本不少于 400 且并发允许时，双实例平分预算，单实例最多分到 96 个名额。辅助实例启动失败时回到单实例配置。扫描指标的 `*_workers_configured` 表示配置值，`tcp_workers` 和 `handshake_workers` 表示有效额度，`handshake_peak` 是实测最忙时同时进行的首轮握手任务数。
