@@ -57,22 +57,8 @@ function Invoke-MenuAction {
         '4' {
             Write-Host ''
             Write-Host '>> 检查并重启手机订阅服务...'
-            $task = Get-ScheduledTask -TaskName 'cnodes-serve' -ErrorAction SilentlyContinue
-            if ($task) {
-                Write-Host '检测到计划任务 cnodes-serve，正在重启...'
-                Stop-ScheduledTask -TaskName 'cnodes-serve' -ErrorAction SilentlyContinue
-                Start-Sleep -Seconds 1
-                Get-Process cnodes -ErrorAction SilentlyContinue | Stop-Process -Force
-                Start-Sleep -Seconds 1
-                Start-ScheduledTask -TaskName 'cnodes-serve'
-                Start-Sleep -Seconds 2
-                & $cnodesCmd status | Out-Host
-                return $LASTEXITCODE
-            } else {
-                Write-Host '未检测到 cnodes-serve 计划任务，改为前台启动订阅服务（按 Ctrl+C 停止）...'
-                & $cnodesCmd serve | Out-Host
-                return $LASTEXITCODE
-            }
+            & $cnodesCmd ops restart-serve | Out-Host
+            return $LASTEXITCODE
         }
         '5' {
             Write-Host ''

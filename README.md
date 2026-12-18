@@ -74,6 +74,7 @@ Windows 日常推荐直接双击根目录的 `start.cmd` 打开交互式中文�
 | `resume` | 在原目录中续跑未完成的维护 | `--run` / `--apply` |
 | `maintain` | 恢复中断事务后执行 fetch → pool → scan → verify → phone → pc | `--sources` `--mode` `--throughput` `--apply` `--preview` `--bypass` |
 | `ops install` | 安装每日维护与登录启动服务任务 | `--apply` `--daily-at 03:17` |
+| `ops restart-serve` | 按当前配置重启手机订阅任务，未安装时前台启动 | — |
 | `ops status` / `ops uninstall` | 查看 / 卸载本工具的计划任务 | — |
 
 配置依次取显式 `--config`、`CNODES_CONFIG` 和 `config/settings.yaml`。根目录由

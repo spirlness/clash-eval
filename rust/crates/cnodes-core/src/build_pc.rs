@@ -56,7 +56,11 @@ pub fn recover_pending(cfg: &Config) -> Result<()> {
         })
     };
     for parent in backup_parents(cfg)? {
-        transaction::recover_pending(&parent, &mut reload)?;
+        transaction::recover_checked(
+            &parent,
+            &mut |files, prior| validate_recovery(cfg, files, prior),
+            &mut reload,
+        )?;
     }
     Ok(())
 }
@@ -76,21 +80,74 @@ pub(crate) fn pending(cfg: &Config) -> Result<bool> {
     }
     Ok(false)
 }
+fn validate_recovery(
+    cfg: &Config,
+    files: &[transaction::FileBackup],
+    prior: Option<&ControllerState>,
+) -> Result<()> {
+    if prior.is_some_and(|p| p.endpoint != net::controller_endpoint(cfg)) {
+        bail!("事务属于其他 Clash 控制器，请用原配置恢复");
+    }
+    let mut expected = std::collections::BTreeSet::new();
+    for key in ["clash.subscription", "clash.profile", "clash.runtime"] {
+        // 旧版纯文件事务可能只配置订阅。
+        if prior.is_none() && cfg.get_str(key, "").trim().is_empty() {
+            continue;
+        }
+        if !expected.insert(required_cfg_path(cfg, key)?) {
+            bail!("当前下发目标重复");
+        }
+    }
+    if files.is_empty()
+        || files.len() != expected.len()
+        || files.iter().any(|f| !expected.remove(&f.target))
+    {
+        bail!("事务目标与当前配置不一致，请用原配置恢复");
+    }
+    if !cfg.get_str("clash.runtime", "").trim().is_empty() {
+        let runtime = required_cfg_path(cfg, "clash.runtime")?;
+        let f = files
+            .iter()
+            .find(|f| f.target == runtime && f.existed)
+            .context("缺少 runtime 备份")?;
+        if !load_yaml(&f.backup)?.is_object() {
+            bail!("runtime 备份格式异常");
+        }
+    }
+    Ok(())
+}
+
 fn backup_parents(cfg: &Config) -> Result<Vec<std::path::PathBuf>> {
     let data = cfg.path("paths.data", Some("data"))?;
-    let root = state::runs_root(cfg);
     let mut parents = vec![data.join("backups")];
-    match std::fs::read_dir(&root) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry?;
-                if entry.file_type()?.is_dir() {
-                    parents.push(entry.path().join("backup"));
+    // 兼容旧版嵌套运行目录。跳过链接，避免遍历到其他数据目录。
+    let mut dirs = vec![state::runs_root(cfg)];
+    while let Some(root) = dirs.pop() {
+        let entries = match std::fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("读取运行目录 {}", root.display())),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if entry.metadata()?.file_attributes() & 0x400 != 0 {
+                    continue;
                 }
             }
+            let path = entry.path();
+            if entry.file_name() == "backup" {
+                parents.push(path.clone());
+            }
+            if !path.join(transaction::JOURNAL_NAME).try_exists()? {
+                dirs.push(path);
+            }
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err).with_context(|| format!("读取运行目录 {}", root.display())),
     }
     if !cfg.get_str("paths.backup", "").trim().is_empty() {
         parents.push(cfg.path("paths.backup", None)?);
@@ -199,7 +256,7 @@ pub(crate) fn build_checked(
     }
 
     check()?;
-    _apply(cfg, &mut data, run, !args.no_prune)?;
+    _apply(cfg, &mut data, !args.no_prune)?;
     Ok(info)
 }
 
@@ -376,7 +433,7 @@ type PushHook<'a> = dyn FnMut(&Value) -> Result<()> + 'a;
 
 /// 备份并下发订阅；`prune` 时做全量延迟复核与二次下发。任何异常都从备份回滚
 /// 三个文件，并在可能时重 PUT 旧 runtime。
-fn _apply(cfg: &Config, data: &mut Value, run: &Run, prune: bool) -> Result<()> {
+fn _apply(cfg: &Config, data: &mut Value, prune: bool) -> Result<()> {
     let live = controller_state(cfg).context("无法记录下发前的 Clash 控制器状态")?;
     let mut push = |runtime: &Value| push_runtime(cfg, runtime);
     let mut set = |data: &Value| set_global(cfg, data);
@@ -388,7 +445,6 @@ fn _apply(cfg: &Config, data: &mut Value, run: &Run, prune: bool) -> Result<()> 
     _apply_with(
         cfg,
         data,
-        run,
         prune,
         live,
         ApplyHooks {
@@ -408,7 +464,6 @@ struct ApplyHooks<'a> {
 fn _apply_with(
     cfg: &Config,
     data: &mut Value,
-    run: &Run,
     prune: bool,
     live: ControllerState,
     hooks: ApplyHooks<'_>,
@@ -430,7 +485,7 @@ fn _apply_with(
 
     let backup_parent =
         std::path::absolute(if cfg.get_str("paths.backup", "").trim().is_empty() {
-            run.file("backup")
+            cfg.path("paths.data", Some("data"))?.join("backups")
         } else {
             cfg.path("paths.backup", None)?
         })?;
@@ -868,10 +923,6 @@ mod tests {
             source: None,
             root: tmp.path().to_path_buf(),
         };
-        let run = Run {
-            path: tmp.path().join("run"),
-        };
-        std::fs::create_dir_all(&run.path).unwrap();
         let mut subscription_data = json!({
             "proxies": [node("P1", None)],
             "proxy-groups": [group("Main", &["P1"])],
@@ -894,7 +945,6 @@ mod tests {
         let err = _apply_with(
             &cfg,
             &mut subscription_data,
-            &run,
             false,
             ControllerState {
                 endpoint: net::controller_endpoint(&cfg),
@@ -917,6 +967,8 @@ mod tests {
             b"mode: rule\nrules:\n  - MATCH,DIRECT\n"
         );
         assert!(restored, "失败后应重新推送旧 runtime");
+        assert!(tmp.path().join("data/backups").is_dir());
+        assert!(!pending(&cfg).unwrap());
     }
 
     #[test]

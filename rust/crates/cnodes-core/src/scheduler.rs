@@ -1,6 +1,6 @@
 //! Windows 计划任务：定时维护与订阅服务持久化。
 //!
-//! 只管理本工具生成的 `cnodes-*` 任务，不查询或清理其他任务/进程。
+//! 只管理本工具生成的 `cnodes-*` 任务，不修改其他任务或按进程名停止服务。
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,29 +8,10 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 
 use crate::types::Config;
-use crate::util::{log, write_text};
+use crate::util::log;
 
 pub const DEFAULT_PREFIX: &str = "cnodes";
 const TASK_LOG_LIMIT: u64 = 5 * 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Trigger {
-    Daily,
-    AtLogOn,
-}
-
-#[derive(Debug, Clone)]
-struct TaskSpec {
-    name: String,
-    script: PathBuf,
-    root: PathBuf,
-    trigger: Trigger,
-    time: String,
-    description: String,
-    restart_count: u32,
-    restart_minutes: u32,
-    execution_hours: u32,
-}
 
 #[derive(Debug)]
 pub struct Installed {
@@ -50,90 +31,72 @@ pub fn install(
     let dir = cfg.path("paths.data", Some("data"))?.join("ops");
     std::fs::create_dir_all(&dir)?;
 
-    let maintain_script = dir.join("maintain-task.cmd");
-    let serve_script = dir.join("serve-task.cmd");
-    write_text(
-        &maintain_script,
-        &task_script(
-            &cfg.root,
-            "maintain",
-            apply,
-            config_path,
-            &dir.join("maintain-task.log"),
-        ),
-    )
-    .with_context(|| format!("写入 {}", maintain_script.display()))?;
-    write_text(
-        &serve_script,
-        &task_script(
-            &cfg.root,
-            "serve",
-            false,
-            config_path,
-            &dir.join("serve-task.log"),
-        ),
-    )
-    .with_context(|| format!("写入 {}", serve_script.display()))?;
-
-    let serve_name = format!("{prefix}-serve");
-    let maintain_name = format!("{prefix}-maintain");
-    let serve = TaskSpec {
-        name: serve_name.clone(),
-        script: serve_script.clone(),
-        root: cfg.root.clone(),
-        trigger: Trigger::AtLogOn,
-        time: String::new(),
-        description: "cnodes 手机订阅 HTTP 服务（登录时启动）".to_string(),
-        restart_count: 10,
-        restart_minutes: 1,
-        execution_hours: 0,
-    };
-    let maintain = TaskSpec {
-        name: maintain_name.clone(),
-        script: maintain_script.clone(),
-        root: cfg.root.clone(),
-        trigger: Trigger::Daily,
-        time: time.clone(),
-        description: "cnodes 每日维护（抓取→扫描→验证→手机/电脑下发）".to_string(),
-        restart_count: 3,
-        restart_minutes: 5,
-        execution_hours: 6,
-    };
-
-    if let Err(err) = register(&serve) {
-        let _ = remove_tasks(&[serve_name.clone(), maintain_name]);
-        return Err(err.context("安装 serve 计划任务失败，已尝试回滚"));
-    }
-    if let Err(err) = register(&maintain) {
-        let _ = remove_tasks(&[serve_name.clone(), maintain_name]);
-        return Err(err.context("安装 maintain 计划任务失败，已尝试回滚"));
-    }
-    // 安装后立即拉起订阅服务；维护任务等每日触发，避免安装命令意外跑长任务。
-    if let Err(err) = start_task(&serve_name) {
-        log(format!("!! 订阅服务任务已安装但启动失败：{err:#}"));
-    }
-    log(format!("已安装计划任务：{maintain_name}（每日 {time}）"));
-    log(format!("已安装计划任务：{serve_name}（用户登录时）"));
+    manage(cfg, "install", apply, &time, config_path)?;
+    let tasks = vec![format!("{prefix}-maintain"), format!("{prefix}-serve")];
+    log(format!(
+        "已安装计划任务 {}（每日 {time}）及 {}",
+        tasks[0], tasks[1]
+    ));
     Ok(Installed {
-        tasks: vec![maintain_name, serve_name],
+        tasks,
         directory: dir,
     })
 }
 
 pub fn uninstall(cfg: &Config) -> Result<()> {
-    ensure_windows()?;
-    let prefix = task_prefix(cfg)?;
-    let names = [format!("{prefix}-serve"), format!("{prefix}-maintain")];
-    remove_tasks(&names)?;
-    let dir = cfg.path("paths.data", Some("data"))?.join("ops");
-    for name in ["maintain-task.cmd", "serve-task.cmd"] {
-        let path = dir.join(name);
-        if path.exists() {
-            std::fs::remove_file(&path).with_context(|| format!("删除 {}", path.display()))?;
-        }
-    }
+    manage(cfg, "uninstall", false, "", cfg.source.as_deref())?;
     log("计划任务与生成的启动脚本已卸载");
     Ok(())
+}
+
+pub fn restart_serve(cfg: &Config) -> Result<bool> {
+    match manage(cfg, "restart", false, "", cfg.source.as_deref())?.as_str() {
+        "missing" => Ok(false),
+        "started" => Ok(true),
+        other => bail!("无法确认服务任务状态：{other}"),
+    }
+}
+
+const MANAGEMENT: &str = include_str!("scheduler.ps1");
+
+fn task_plan(
+    cfg: &Config,
+    mode: &str,
+    apply: bool,
+    time: &str,
+    config: Option<&Path>,
+) -> Result<String> {
+    let prefix = task_prefix(cfg)?;
+    let dir = cfg.path("paths.data", Some("data"))?.join("ops");
+    let mut items = Vec::new();
+    for kind in ["serve", "maintain"] {
+        let log = dir.join(format!("{kind}-task.log"));
+        let script = |flag| {
+            task_script(&cfg.root, kind, kind == "maintain" && flag, config, &log)
+                .replace('\n', "\r\n")
+        };
+        items.push(serde_json::json!({
+            "name":format!("{prefix}-{kind}"),"kind":kind,
+            "path":dir.join(format!("{kind}-task.cmd")),
+            "text":script(apply),"alternate":script(!apply)
+        }));
+        if mode == "restart" {
+            break;
+        }
+    }
+    Ok(serde_json::json!({"mode":mode,"root":cfg.root,"time":time,"items":items}).to_string())
+}
+
+fn manage(
+    cfg: &Config,
+    mode: &str,
+    apply: bool,
+    time: &str,
+    config: Option<&Path>,
+) -> Result<String> {
+    ensure_windows()?;
+    let plan = task_plan(cfg, mode, apply, time, config)?;
+    run_with_plan(MANAGEMENT, &plan)
 }
 
 pub fn status(cfg: &Config) -> Result<String> {
@@ -222,71 +185,24 @@ fn task_script(
     )
 }
 
-fn register(task: &TaskSpec) -> Result<()> {
-    run_powershell(&register_command(task)).map(|_| ())
-}
-
-fn register_command(task: &TaskSpec) -> String {
-    let trigger = match task.trigger {
-        Trigger::Daily => format!(
-            "$trigger = New-ScheduledTaskTrigger -Daily -At {}",
-            ps_quote(&task.time)
-        ),
-        Trigger::AtLogOn => "$trigger = New-ScheduledTaskTrigger -AtLogOn".to_string(),
-    };
-    let execution_limit = if task.execution_hours == 0 {
-        "([TimeSpan]::Zero)".to_string()
-    } else {
-        format!("(New-TimeSpan -Hours {})", task.execution_hours)
-    };
-    let argument = format!("/c \"\"{}\"\"", task.script.display());
-    format!(
-        "$ErrorActionPreference = 'Stop'\n\
-         $action = New-ScheduledTaskAction -Execute {} -Argument {} -WorkingDirectory {}\n\
-         $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -RestartCount {} -RestartInterval (New-TimeSpan -Minutes {}) -ExecutionTimeLimit {} -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries\n\
-         {trigger}\n\
-         Register-ScheduledTask -TaskName {} -Action $action -Trigger $trigger -Settings $settings -Description {} -Force | Out-Null",
-        ps_quote("cmd.exe"),
-        ps_quote(&argument),
-        ps_quote(task.root.to_string_lossy()),
-        task.restart_count,
-        task.restart_minutes,
-        execution_limit,
-        ps_quote(&task.name),
-        ps_quote(&task.description),
-    )
-}
-
-fn start_task(name: &str) -> Result<()> {
-    run_powershell(&start_command(name)).map(|_| ())
-}
-
-fn start_command(name: &str) -> String {
-    format!(
-        "$ErrorActionPreference = 'Stop'; Start-ScheduledTask -TaskName {}",
-        ps_quote(name)
-    )
-}
-
-fn remove_tasks(names: &[String]) -> Result<()> {
-    run_powershell(&remove_command(names)).map(|_| ())
-}
-
-fn remove_command(names: &[String]) -> String {
-    let names = names.iter().map(ps_quote).collect::<Vec<_>>().join(", ");
-    format!(
-        "$ErrorActionPreference = 'Stop'\n\
-         foreach ($n in @({names})) {{ Unregister-ScheduledTask -TaskName $n -Confirm:$false -ErrorAction SilentlyContinue }}"
-    )
-}
-
 fn ps_quote(text: impl AsRef<str>) -> String {
     format!("'{}'", text.as_ref().replace('\'', "''"))
 }
 
 fn run_powershell(script: &str) -> Result<String> {
+    run_with_plan(script, "")
+}
+
+fn run_with_plan(script: &str, plan: &str) -> Result<String> {
     let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("CNODES_TASK_PLAN", plan)
+        .env("CNODES_TASK_COMMAND", script.trim_start_matches('\u{feff}'))
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "& ([ScriptBlock]::Create($env:CNODES_TASK_COMMAND))",
+        ])
         .output()
         .context("无法启动 powershell.exe")?;
     if !output.status.success() {
@@ -365,30 +281,27 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn simulated_task_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            root: dir.path().to_owned(),
+            source: None,
+            data: crate::config::defaults(),
+        };
+        cfg.data["ops"]["task_prefix"] = serde_json::json!("custom");
+        std::fs::create_dir_all(dir.path().join("data/ops")).unwrap();
+        let plan = task_plan(&cfg, "install", true, "03:17", None).unwrap();
+        let script = include_str!("../../../test-support/scheduler-mock.ps1")
+            .replace("# MANAGEMENT", MANAGEMENT.trim_start_matches('\u{feff}'));
+        assert_eq!(run_with_plan(&script, &plan).unwrap(), "ok");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn registration_commands_parse_as_powershell() {
-        let root = tempfile::tempdir().unwrap();
-        for (trigger, time, hours) in [
-            (Trigger::Daily, "03:17".to_string(), 6),
-            (Trigger::AtLogOn, String::new(), 0),
-        ] {
-            let task = TaskSpec {
-                name: "cnodes-test".to_string(),
-                script: root.path().join("task.cmd"),
-                root: root.path().to_path_buf(),
-                trigger,
-                time,
-                description: "test's task".to_string(),
-                restart_count: 3,
-                restart_minutes: 1,
-                execution_hours: hours,
-            };
-            powershell_parses(&register_command(&task)).expect("注册命令必须能被 PowerShell 解析");
-        }
+        powershell_parses(MANAGEMENT).unwrap();
         let names = vec!["cnodes-serve".to_string(), "cnodes-maintain".to_string()];
         powershell_parses(&status_command(&names)).expect("查询命令必须能被 PowerShell 解析");
-        powershell_parses(&start_command("cnodes-serve"))
-            .expect("启动命令必须能被 PowerShell 解析");
-        powershell_parses(&remove_command(&names)).expect("卸载命令必须能被 PowerShell 解析");
     }
 
     #[cfg(windows)]

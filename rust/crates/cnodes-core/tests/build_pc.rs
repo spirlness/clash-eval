@@ -117,8 +117,9 @@ fn build_requires_subscription_config() {
 fn build_recovers_pending_transaction_even_on_dry_run() {
     let tmp = TempDir::new().unwrap();
     let run = temp_run(&tmp);
-    let cfg = test_config(tmp.path());
+    let mut cfg = test_config(tmp.path());
     let target = tmp.path().join("online-subscription.yaml");
+    set_subscription(&mut cfg, &target);
     fs::write(&target, b"old").unwrap();
 
     let transaction = Transaction::begin(
@@ -190,4 +191,71 @@ fn build_dry_run_writes_preview() {
             .is_some_and(|value| value.as_array().is_some_and(|a| !a.is_empty())),
         "预览必须包含节点"
     );
+}
+
+#[test]
+fn pending_recovery_preflights_all_targets_and_finds_nested_runs() {
+    use cnodes_core::transaction::ControllerState;
+    for case in [
+        "controller",
+        "target",
+        "runtime",
+        "damaged",
+        "foreign_backup",
+    ] {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let mut cfg = test_config(root);
+        let mut files = Vec::new();
+        for key in ["subscription", "profile", "runtime"] {
+            let path = root.join(key);
+            fs::write(&path, "mode: rule").unwrap();
+            cfg.data["clash"][key] = json!(path);
+            files.push(path);
+        }
+        let parent = if case == "controller" {
+            root.join("data/runs/group/child/backup")
+        } else {
+            root.join("data/backups")
+        };
+        let txn = Transaction::begin_with_controller(
+            &parent,
+            &files,
+            Some(ControllerState {
+                endpoint: cfg.get_str("clash.controller", ""),
+                mode: "rule".into(),
+                tun: false,
+                global: "DIRECT".into(),
+            }),
+        )
+        .unwrap();
+        for path in &files {
+            txn.replace(path, b"new").unwrap();
+        }
+        let journal = txn.directory().join("apply-journal.json");
+        match case {
+            "controller" => cfg.data["clash"]["controller"] = json!("http://127.0.0.1:1"),
+            "target" => cfg.data["clash"]["profile"] = json!(root.join("other")),
+            "damaged" => fs::write(txn.directory().join("0-backup"), "truncated").unwrap(),
+            "runtime" => fs::write(txn.directory().join("2-backup"), "bad: [").unwrap(),
+            _ => {
+                let mut doc: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+                doc["files"][1]["backup"] = json!(files[0]);
+                fs::write(&journal, doc.to_string()).unwrap();
+            }
+        }
+        assert!(cnodes_core::ops::health(&cfg, true)
+            .unwrap()
+            .alerts
+            .iter()
+            .any(|s| s.contains("待恢复电脑")));
+        assert!(build_pc::recover_pending(&cfg).is_err());
+        for path in files {
+            assert_eq!(fs::read(path).unwrap(), b"new", "{case}");
+        }
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(journal).unwrap()).unwrap()["state"],
+            "pending"
+        );
+    }
 }

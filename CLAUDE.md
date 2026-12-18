@@ -59,7 +59,7 @@ sources → parsing/sanitize → pool → scan → verify → build_pc / build_p
 3. **`-t` 报错按 `proxy N:` 删除。** mihomo 索引 0-based；删后重建含 GLOBAL 的配置，
    循环到 `test is successful`；上限：扫描 300 次、下发校验 60 次。
 4. **下发只走 CLI。** `build-pc` 默认 dry-run。显式加 `--apply` 才会下发新配置，写前
-   备份到 `paths.backup`（为空时为 `<run>/backup/`）。恢复未完成的下发事务可以写回旧配置，
+   备份到 `paths.backup`（为空时为 `<paths.data>/backups/`）。恢复未完成的下发事务可以写回旧配置，
    包括在下次 dry-run 开始时。
 5. **终端节点必须有 `_https_ok`。** 电脑端历史链路节点是例外（保留，但参与全量复核；
    无可用底座时随底座一起丢弃）；手机端无例外；无合格节点时 `build-phone` 报错且

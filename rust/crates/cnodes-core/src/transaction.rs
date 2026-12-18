@@ -41,6 +41,14 @@ pub type RestoreController<'a> =
     dyn FnMut(&[FileBackup], Option<&ControllerState>) -> Result<()> + 'a;
 
 pub fn recover_pending(parent: &Path, on_restored: &mut RestoreController<'_>) -> Result<()> {
+    recover_checked(parent, &mut |_, _| Ok(()), on_restored)
+}
+
+pub(crate) fn recover_checked(
+    parent: &Path,
+    check: &mut RestoreController<'_>,
+    on_restored: &mut RestoreController<'_>,
+) -> Result<()> {
     let entries = match fs::read_dir(parent) {
         Ok(entries) => entries,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
@@ -59,7 +67,7 @@ pub fn recover_pending(parent: &Path, on_restored: &mut RestoreController<'_>) -
     }
     journals.sort();
     for journal in journals {
-        restore_journal(&journal, on_restored)?;
+        restore_journal(&journal, check, on_restored)?;
     }
     Ok(())
 }
@@ -165,13 +173,35 @@ fn unique_directory(parent: &Path) -> Result<PathBuf> {
     bail!("无法分配唯一备份目录：{}", parent.display())
 }
 
+// 仅用于发现存储损坏。旧版清单没有摘要，仍需通过路径及配置校验。
+fn backup_digest(path: &Path) -> Result<String> {
+    use ring::digest::{Context as Digest, SHA256};
+    use std::io::Read;
+    let mut file = File::open(path)?;
+    let mut hash = Digest::new(&SHA256);
+    let mut chunk = [0u8; 16384];
+    loop {
+        let size = file.read(&mut chunk)?;
+        if size == 0 {
+            break;
+        }
+        hash.update(&chunk[..size]);
+    }
+    Ok(hash
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
 fn write_journal(
     path: &Path,
     state: &str,
     files: &[FileBackup],
     controller: Option<&ControllerState>,
 ) -> Result<()> {
-    let value = json!({
+    let mut value = json!({
         "version": VERSION,
         "state": state,
         "controller": controller,
@@ -181,10 +211,21 @@ fn write_journal(
             "existed": file.existed,
         })).collect::<Vec<_>>(),
     });
+    if state == "pending" {
+        for (idx, file) in files.iter().enumerate() {
+            if file.existed {
+                value["files"][idx]["sha256"] = backup_digest(&file.backup)?.into();
+            }
+        }
+    }
     write_synced(path, serde_json::to_vec_pretty(&value)?.as_slice())
 }
 
-fn restore_journal(path: &Path, on_restored: &mut RestoreController<'_>) -> Result<()> {
+fn restore_journal(
+    path: &Path,
+    check: &mut RestoreController<'_>,
+    on_restored: &mut RestoreController<'_>,
+) -> Result<()> {
     let value = read_json(path, Value::Null)
         .with_context(|| format!("读取下发事务失败：{}", path.display()))?;
     if value["version"].as_u64() != Some(VERSION) {
@@ -196,6 +237,7 @@ fn restore_journal(path: &Path, on_restored: &mut RestoreController<'_>) -> Resu
     let entries = value["files"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("下发事务缺少 files：{}", path.display()))?;
+    let dir = path.parent().context("缺少事务目录")?.canonicalize()?;
     let mut files = Vec::new();
     for entry in entries {
         let target = required_path(entry, "target", path)?;
@@ -206,8 +248,25 @@ fn restore_journal(path: &Path, on_restored: &mut RestoreController<'_>) -> Resu
         let existed = entry["existed"]
             .as_bool()
             .ok_or_else(|| anyhow::anyhow!("下发事务缺少 existed：{}", path.display()))?;
-        if existed && !backup.is_file() {
-            bail!("下发事务备份缺失：{}", backup.display());
+        let expected = dir.join(format!("{}-backup", files.len()));
+        if backup.parent().context("缺少备份目录")?.canonicalize()? != dir
+            || backup.file_name() != expected.file_name()
+        {
+            bail!("备份不属于当前事务：{}", backup.display());
+        }
+        if existed {
+            if !fs::symlink_metadata(&backup)?.is_file() || backup.canonicalize()? != expected {
+                bail!("备份不是独立的普通文件：{}", backup.display());
+            }
+            let digest = backup_digest(&backup).context("备份不可读")?;
+            if entry
+                .get("sha256")
+                .is_some_and(|saved| saved.as_str() != Some(&digest))
+            {
+                bail!("备份内容校验失败：{}", backup.display());
+            }
+        } else if entry.get("sha256").is_some() || backup.try_exists()? {
+            bail!("备份存在状态与清单不一致");
         }
         files.push(FileBackup {
             target,
@@ -218,6 +277,7 @@ fn restore_journal(path: &Path, on_restored: &mut RestoreController<'_>) -> Resu
     let controller: Option<ControllerState> =
         serde_json::from_value(value["controller"].clone())
             .with_context(|| format!("解析控制器恢复状态 {}", path.display()))?;
+    check(&files, controller.as_ref())?;
     restore_and_retire(path, &files, controller.as_ref(), on_restored)
 }
 

@@ -99,7 +99,7 @@ scan.json / verified.json       扫描 / 验证结果
 summary.json                   maintain 的阶段、耗时、计数与最终状态
 pc-preview.yaml                 电脑订阅预览
 work/check-pc.yaml              build-pc 的 -t 临时配置
-backup/                         paths.backup 为空时 --apply 的备份与事务清单
+backup/                         旧版运行的备份与事务清单
 logs/maintain.log               一键维护的各阶段日志
 logs/scan.log / logs/verify.log 分步扫描及验证日志
 logs/temp-core.log              主临时内核日志（同一运行先扫描后验证时会覆盖）
@@ -185,7 +185,7 @@ TCP 探测和缓存按端点复用。每份已选连接配置独立参与协议�
 5. `--apply`：备份 → 写订阅 / profile / runtime → 热加载 → 全量 delay 复核（剔除失败）→
    再热加载 → GLOBAL 指向自动优选组。runtime 会写入 `mode: global`、
    `find-process-mode: off` 与 `clash.tun`；`clash.test_url` 同时用于分组健康检查
-   和复核的延迟测试。备份到 `paths.backup`（空则 `<run>/backup/`）。
+   和复核的延迟测试。备份到 `paths.backup`（空则 `<paths.data>/backups/`）。
 
 事务先保存旧文件和控制器的 mode、TUN、GLOBAL。三份新文件分别在同目录写到临时文件，
 刷盘后原子替换。备份目录中的 `apply-journal.json` 保存目标路径、备份路径和控制器
@@ -194,8 +194,8 @@ TCP 探测和缓存按端点复用。每份已选连接配置独立参与协议�
 任何一步失败时，原子恢复文件、重载旧 runtime，再恢复并核对控制器快照。两个部分都
 完成后才写 `restored`。回滚失败或进程被强杀时保留 `pending`，下次
 `build-pc`（含 dry-run）或 `maintain` 持锁后重试。恢复会扫描
-`<paths.data>/backups/`、`paths.backup`（如已配置）和各运行的 `backup/`。旧版清单可继续恢复，它们通过
-重新加载旧 runtime 恢复控制器配置。
+`<paths.data>/backups/`、`paths.backup`（如已配置）和运行树中的旧版 `backup/`，兼容嵌套运行名。新事务的默认位置与运行目录无关。
+恢复前核对控制器、完整目标集合、备份序号与目录、可读性及旧 runtime 格式。新 pending 清单还会核对文件 SHA-256。旧版无摘要或无控制器快照的清单仍必须匹配当前配置的文件集合。任何预检失败都保留 pending，拒绝写盘。
 
 `skip-cert-verify`：解析阶段拒绝带该选项的新节点；已有节点放行，由真实流量验证兜底。
 

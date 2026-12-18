@@ -275,6 +275,8 @@ enum OpsCommand {
     },
     /// 卸载本工具创建的计划任务
     Uninstall,
+    /// 仅重启本配置的订阅任务，未安装时在前台启动
+    RestartServe,
     /// 查看计划任务状态
     Status,
 }
@@ -544,11 +546,33 @@ fn dispatch(
 
 fn cmd_ops(cfg: &Config, command: OpsCommand, config_path: Option<&std::path::Path>) -> Result<()> {
     match command {
+        OpsCommand::RestartServe => {
+            let started = {
+                let _lock = maintenance_lock::MaintenanceLock::acquire()?;
+                scheduler::restart_serve(cfg)?
+            };
+            if !started {
+                util::log("未安装订阅任务，前台启动服务，按 Ctrl+C 停止");
+                return cnodes_core::server::serve(cfg, &ServeArgs::default());
+            }
+            for _ in 0..10 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if status::phone_http(cfg).unwrap_or(false) {
+                    util::log("手机订阅服务已启动，HTTP 内容与活动版本一致");
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("已请求启动任务，但未确认订阅内容，请检查活动版本与服务日志")
+        }
         OpsCommand::Install { apply, daily_at } => {
+            let _lock = maintenance_lock::MaintenanceLock::acquire()?;
             scheduler::install(cfg, apply, &daily_at, config_path.or(cfg.source.as_deref()))?;
             Ok(())
         }
-        OpsCommand::Uninstall => scheduler::uninstall(cfg),
+        OpsCommand::Uninstall => {
+            let _lock = maintenance_lock::MaintenanceLock::acquire()?;
+            scheduler::uninstall(cfg)
+        }
         OpsCommand::Status => {
             let text = scheduler::status(cfg)?;
             if text.is_empty() {

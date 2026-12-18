@@ -119,12 +119,14 @@ GLOBAL 指向自动优选组。
 代码改动时，可以用 [Rust 测试](../rust/README.md#测试) 在临时目录验证预览和恢复。
 
 **备份位置**：`paths.backup` 配置的目录；未配置（默认空）时为
-`data/runs/<run>/backup/clash-verge-maint-<时间戳>/`。以 `--apply` 日志的
+`<paths.data>/backups/clash-verge-maint-<时间戳>/`。以 `--apply` 日志的
 「已备份到 …」为准。目录内以 `0-backup`、`1-backup`、`2-backup` 保存订阅、
 profile、runtime 的独立备份，`apply-journal.json` 记录每个备份对应的绝对目标；
 同名文件不会再互相覆盖。
 
-回滚（任选其一）：
+新建的 pending 清单含备份摘要。出现控制器、路径、摘要或 runtime 校验错误时，先核实原始配置与备份，不要直接改清单或删除 pending。旧版嵌套运行目录会被自动检查。若旧版备份位于运行树以外，请将原配置中的 `paths.backup` 指向包含事务子目录的备份根，再用原控制器恢复。
+
+可选择自动或手动回滚。
 
 1. **自动恢复**：用原配置重跑 `.\cnodes.cmd build-pc`（dry-run 也会触发恢复）或
    `.\cnodes.cmd maintain`。未完成的事务会先恢复三个文件及旧 runtime。新事务还会核对
@@ -191,6 +193,10 @@ netstat -ano | findstr 59192    # 端口以 phone.port 为准
 按 `Ctrl-C` 后，守护进程停止调度。正在进行的下载或解析可能需要等到当前阶段结束。程序在切换阶段、发布手机订阅和下发电脑配置前检查停机信号，已开始的下发事务会完成或回滚。正常处理中断时退出码为 130。
 
 ### Windows 计划任务
+
+菜单 [4] 调用 `cnodes ops restart-serve`，需要配套版本的程序。维护进行中会拒绝重启。操作会检查当前配置的前缀、工作目录、启动命令及脚本内容，只重启匹配的服务任务。重启后核对 HTTP 内容，缺少已发布订阅时无法确认成功。未安装且没有遗留脚本时改为前台运行，按 Ctrl+C 停止。
+
+安装或卸载前会先检查两项任务并导出已有定义。同名任务归属不符、脚本被手动更改或只剩脚本时会停止操作。请使用安装时相同的配置路径。如需更换前缀，先用原配置卸载。注册或注销失败时尝试恢复本次已修改的任务与脚本，若报告回滚异常，请核对任务计划程序和脚本后再重试。
 
 安装计划任务（会修改当前用户的 Windows 任务计划，不需要管理员权限）：
 
@@ -270,7 +276,7 @@ netstat -ano | findstr "9099 7893"
    `ops status` 的服务状态为 `Ready` 表示任务已注册，需启动后再检查端口。
 
    ```powershell
-   Start-ScheduledTask -TaskName 'cnodes-serve'    # 自定义前缀时替换任务名
+   .\cnodes.cmd ops restart-serve
    .\cnodes.cmd status --check
    curl.exe --noproxy "*" --fail --max-time 5 --head http://127.0.0.1:59192/shadowrocket-sub.txt
    ```
@@ -313,7 +319,7 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 | `rust/target/release/cnodes.exe` | `cnodes.cmd` 优先使用的运行程序 |
 | 指定给 `build-phone --out` 的临时验证目录 | 核对结果后可清理，手机当前发布位置由 `paths.output` 指定 |
 | `data/runs/` | 保留正在执行的运行、最近一次成功维护及其摘要，还有复盘或回滚所需的目录 |
-| `paths.backup` 或各运行目录下的 `backup/` | 保留仍需回滚的备份，所有 `state: pending` 的事务保留到恢复完成 |
+| `paths.backup`、`<paths.data>/backups/` 或旧版运行目录下的 `backup/` | 保留仍需回滚的备份，所有 `state: pending` 的事务保留到恢复完成 |
 | `<paths.data>/tun-recovery.json` | TUN 恢复成功后由程序清除 |
 | `config/settings.yaml`、`data/pools/base.json`、`coretest/Country.mmdb`、`data/ops/` | 本机配置、历史基线、内核数据、已注册任务的脚本与日志 |
 | `data/compare/`、`docs/reports/`、`legacy/` | 基准对比和历史归档。清点其中可重建的构建缓存时，保留输入、结果、源码及复现脚本 |
@@ -331,7 +337,7 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
 | `paths.data` / `paths.output` / `paths.coretest` | `data` / `output/shadowrocket` / `coretest` | 运行目录、产物目录、临时内核工作目录 |
-| `paths.backup` | 空 | 备份根目录；空时随 run 落到 `<run>/backup/` |
+| `paths.backup` | 空 | 备份根目录；空时使用 `<paths.data>/backups/` |
 | `clash.exe` | `C:\Program Files\Clash Verge\verge-mihomo.exe` | mihomo 可执行文件（`-t` 校验与临时内核都用它） |
 | `clash.controller` / `clash.secret` | `http://127.0.0.1:9097` / 空 | 控制器地址与密钥 |
 | `clash.subscription` / `clash.profile` / `clash.runtime` | 空 | 线上订阅、profile、runtime 路径 |
