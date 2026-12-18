@@ -1,0 +1,1178 @@
+{
+  "base_commit": "de2610e",
+  "candidate_sha256": "A6B693E79DACBA7ECDBB56DC36D50E90F5E712C8B6E9269BA9522A55C1C89B5D",
+  "baseline_commit": "f180d29",
+  "baseline_sha256": "7DB09BC29412CFAD1A3AD73526AE0BB1810208215FD5110AB6A21536F0AC93FD",
+  "rust_passed": 240,
+  "ignored": 4,
+  "python_passed": 13,
+  "smoke": [
+    {
+      "label": "daemon-fetch-ctrlc",
+      "exit": 130,
+      "tunWrites": 0
+    },
+    {
+      "label": "checkpoint",
+      "restored": true,
+      "scan": 1,
+      "verify": 2,
+      "published": false
+    },
+    {
+      "label": "apply-commit",
+      "reloads": 1,
+      "state": "committed"
+    },
+    {
+      "label": "six-verify",
+      "stage": "verify",
+      "seconds": 17.472318299999998,
+      "peakMiB": 155.37109375,
+      "cores": 6,
+      "requests": 180,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "six-scan",
+      "stage": "scan",
+      "seconds": 39.36516279999999,
+      "peakMiB": 153.9921875,
+      "cores": 6,
+      "requests": 90,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "verify-B",
+      "stage": "verify",
+      "seconds": 9.776477599999998,
+      "peakMiB": 58.27734375,
+      "cores": 2,
+      "requests": 32,
+      "sameNodePeak": 4
+    },
+    {
+      "label": "verify-fail",
+      "stage": "verify",
+      "seconds": 12.150689599999998,
+      "peakMiB": 34.84375,
+      "cores": 1,
+      "requests": 24,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "verify-switch",
+      "stage": "verify",
+      "seconds": 13.2599565,
+      "peakMiB": 57.3828125,
+      "cores": 2,
+      "requests": 24,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "scan-B",
+      "stage": "scan",
+      "seconds": 10.394126000000004,
+      "peakMiB": 57.87109375,
+      "cores": 2,
+      "requests": 8,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "fallback-B",
+      "stage": "scan",
+      "seconds": 13.431036599999992,
+      "peakMiB": 35.2265625,
+      "cores": 1,
+      "requests": 8,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "switch-fallback-B",
+      "stage": "scan",
+      "seconds": 14.42314500000002,
+      "peakMiB": 57.75390625,
+      "cores": 2,
+      "requests": 8,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "handshake-ctrlc",
+      "seconds": 4.818332399999985,
+      "exit": 130,
+      "restored": true,
+      "cores": 1
+    },
+    {
+      "label": "refine-ctrlc",
+      "seconds": 4.764164499999985,
+      "exit": 130,
+      "restored": true,
+      "cores": 1
+    },
+    {
+      "label": "verify-ctrlc",
+      "seconds": 6.12976019999999,
+      "exit": 130,
+      "restored": true,
+      "cores": 2
+    },
+    {
+      "label": "ctrlc-B",
+      "seconds": 6.0941679,
+      "exit": 130,
+      "restored": true,
+      "cores": 2
+    }
+  ],
+  "bench": {
+    "8": [
+      {
+        "label": "scan-A0",
+        "stage": "scan",
+        "seconds": 10.384819499999999,
+        "peakMiB": 57.109375,
+        "cores": 2,
+        "requests": 8,
+        "sameNodePeak": 1
+      },
+      {
+        "label": "scan-B0",
+        "stage": "scan",
+        "seconds": 10.185506399999998,
+        "peakMiB": 57.9375,
+        "cores": 2,
+        "requests": 8,
+        "sameNodePeak": 1
+      },
+      {
+        "label": "verify-A0",
+        "stage": "verify",
+        "seconds": 9.745650699999999,
+        "peakMiB": 56.80859375,
+        "cores": 2,
+        "requests": 24,
+        "sameNodePeak": 3
+      },
+      {
+        "label": "verify-B0",
+        "stage": "verify",
+        "seconds": 9.760227500000001,
+        "peakMiB": 57.9453125,
+        "cores": 2,
+        "requests": 24,
+        "sameNodePeak": 3
+      },
+      {
+        "label": "scan-B1",
+        "stage": "scan",
+        "seconds": 10.399374599999996,
+        "peakMiB": 57.87890625,
+        "cores": 2,
+        "requests": 8,
+        "sameNodePeak": 1
+      },
+      {
+        "label": "scan-A1",
+        "stage": "scan",
+        "seconds": 10.3622788,
+        "peakMiB": 56.921875,
+        "cores": 2,
+        "requests": 8,
+        "sameNodePeak": 1
+      },
+      {
+        "label": "verify-B1",
+        "stage": "verify",
+        "seconds": 9.763465299999996,
+        "peakMiB": 57.98828125,
+        "cores": 2,
+        "requests": 24,
+        "sameNodePeak": 3
+      },
+      {
+        "label": "verify-A1",
+        "stage": "verify",
+        "seconds": 9.752104000000006,
+        "peakMiB": 57.08984375,
+        "cores": 2,
+        "requests": 24,
+        "sameNodePeak": 3
+      },
+      {
+        "label": "scan-A2",
+        "stage": "scan",
+        "seconds": 10.416498900000006,
+        "peakMiB": 56.921875,
+        "cores": 2,
+        "requests": 8,
+        "sameNodePeak": 1
+      },
+      {
+        "label": "scan-B2",
+        "stage": "scan",
+        "seconds": 10.204829700000001,
+        "peakMiB": 58.01171875,
+        "cores": 2,
+        "requests": 8,
+        "sameNodePeak": 1
+      },
+      {
+        "label": "verify-A2",
+        "stage": "verify",
+        "seconds": 9.711657399999996,
+        "peakMiB": 56.9765625,
+        "cores": 2,
+        "requests": 24,
+        "sameNodePeak": 3
+      },
+      {
+        "label": "verify-B2",
+        "stage": "verify",
+        "seconds": 9.740090499999992,
+        "peakMiB": 57.96484375,
+        "cores": 2,
+        "requests": 24,
+        "sameNodePeak": 3
+      }
+    ],
+    "48": [
+      {
+        "label": "scan-A0",
+        "stage": "scan",
+        "seconds": 30.7550836,
+        "peakMiB": 61.37109375,
+        "cores": 2,
+        "requests": 48,
+        "sameNodePeak": 1
+      },
+      {
+        "label": "scan-B0",
+        "stage": "scan",
+        "seconds": 30.837898799999998,
+        "peakMiB": 62.09375,
+        "cores": 2,
+        "requests": 48,
+        "sameNodePeak": 1
+      },
+      {
+        "label": "verify-A0",
+        "stage": "verify",
+        "seconds": 27.017852699999995,
+        "peakMiB": 61.6875,
+        "cores": 2,
+        "requests": 144,
+        "sameNodePeak": 3
+      },
+      {
+        "label": "verify-B0",
+        "stage": "verify",
+        "seconds": 27.0242206,
+        "peakMiB": 62.69140625,
+        "cores": 2,
+        "requests": 144,
+        "sameNodePeak": 3
+      },
+      {
+        "label": "scan-B1",
+        "stage": "scan",
+        "seconds": 30.55002680000001,
+        "peakMiB": 62.0859375,
+        "cores": 2,
+        "requests": 48,
+        "sameNodePeak": 1
+      },
+      {
+        "label": "scan-A1",
+        "stage": "scan",
+        "seconds": 30.517451499999996,
+        "peakMiB": 61.8203125,
+        "cores": 2,
+        "requests": 48,
+        "sameNodePeak": 1
+      },
+      {
+        "label": "verify-B1",
+        "stage": "verify",
+        "seconds": 27.256440100000006,
+        "peakMiB": 62.875,
+        "cores": 2,
+        "requests": 144,
+        "sameNodePeak": 3
+      },
+      {
+        "label": "verify-A1",
+        "stage": "verify",
+        "seconds": 26.99697760000001,
+        "peakMiB": 61.79296875,
+        "cores": 2,
+        "requests": 144,
+        "sameNodePeak": 3
+      },
+      {
+        "label": "scan-A2",
+        "stage": "scan",
+        "seconds": 30.594184099999985,
+        "peakMiB": 61.41796875,
+        "cores": 2,
+        "requests": 48,
+        "sameNodePeak": 1
+      },
+      {
+        "label": "scan-B2",
+        "stage": "scan",
+        "seconds": 30.771477599999983,
+        "peakMiB": 61.9765625,
+        "cores": 2,
+        "requests": 48,
+        "sameNodePeak": 1
+      },
+      {
+        "label": "verify-A2",
+        "stage": "verify",
+        "seconds": 27.206782200000017,
+        "peakMiB": 61.33984375,
+        "cores": 2,
+        "requests": 144,
+        "sameNodePeak": 3
+      },
+      {
+        "label": "verify-B2",
+        "stage": "verify",
+        "seconds": 27.057654700000015,
+        "peakMiB": 62.6484375,
+        "cores": 2,
+        "requests": 144,
+        "sameNodePeak": 3
+      }
+    ],
+    "160": [
+      {
+        "label": "scan-A0",
+        "stage": "scan",
+        "seconds": 87.8085581,
+        "peakMiB": 70.12890625,
+        "cores": 2,
+        "requests": 160,
+        "sameNodePeak": 1
+      },
+      {
+        "label": "scan-B0",
+        "stage": "scan",
+        "seconds": 87.75092330000001,
+        "peakMiB": 69.9375,
+        "cores": 2,
+        "requests": 160,
+        "sameNodePeak": 1
+      },
+      {
+        "label": "verify-A0",
+        "stage": "verify",
+        "seconds": 76.00710919999997,
+        "peakMiB": 69.6953125,
+        "cores": 2,
+        "requests": 480,
+        "sameNodePeak": 3
+      },
+      {
+        "label": "verify-B0",
+        "stage": "verify",
+        "seconds": 75.64912790000002,
+        "peakMiB": 70.55078125,
+        "cores": 2,
+        "requests": 480,
+        "sameNodePeak": 3
+      },
+      {
+        "label": "scan-B1",
+        "stage": "scan",
+        "seconds": 87.80669440000004,
+        "peakMiB": 70.2890625,
+        "cores": 2,
+        "requests": 160,
+        "sameNodePeak": 1
+      },
+      {
+        "label": "scan-A1",
+        "stage": "scan",
+        "seconds": 87.96264549999998,
+        "peakMiB": 70.06640625,
+        "cores": 2,
+        "requests": 160,
+        "sameNodePeak": 1
+      },
+      {
+        "label": "verify-B1",
+        "stage": "verify",
+        "seconds": 75.71078649999998,
+        "peakMiB": 70.87109375,
+        "cores": 2,
+        "requests": 480,
+        "sameNodePeak": 3
+      },
+      {
+        "label": "verify-A1",
+        "stage": "verify",
+        "seconds": 75.49599949999991,
+        "peakMiB": 69.859375,
+        "cores": 2,
+        "requests": 480,
+        "sameNodePeak": 3
+      },
+      {
+        "label": "scan-A2",
+        "stage": "scan",
+        "seconds": 87.81816480000003,
+        "peakMiB": 70.5,
+        "cores": 2,
+        "requests": 160,
+        "sameNodePeak": 1
+      },
+      {
+        "label": "scan-B2",
+        "stage": "scan",
+        "seconds": 88.12069440000003,
+        "peakMiB": 69.984375,
+        "cores": 2,
+        "requests": 160,
+        "sameNodePeak": 1
+      },
+      {
+        "label": "verify-A2",
+        "stage": "verify",
+        "seconds": 75.67048019999999,
+        "peakMiB": 69.62109375,
+        "cores": 2,
+        "requests": 480,
+        "sameNodePeak": 3
+      },
+      {
+        "label": "verify-B2",
+        "stage": "verify",
+        "seconds": 75.56826879999996,
+        "peakMiB": 69.8203125,
+        "cores": 2,
+        "requests": 480,
+        "sameNodePeak": 3
+      }
+    ]
+  },
+  "probes": [
+    {
+      "probe": "recovery",
+      "nested": false,
+      "health_detected_pending": true,
+      "recover_ok": false,
+      "controller_mismatch": true,
+      "files_changed": 0,
+      "pending_after": true
+    },
+    {
+      "probe": "recovery",
+      "nested": true,
+      "health_detected_pending": true,
+      "recover_ok": false,
+      "controller_mismatch": true,
+      "files_changed": 0,
+      "pending_after": true
+    },
+    {
+      "probe": "legacy_integer_accessor_not_used_by_fetch",
+      "accepted": true,
+      "seconds_used": 0
+    },
+    {
+      "probe": "name_collision",
+      "verified": 2,
+      "new_reported": 1,
+      "returned": 2,
+      "includes_new": true
+    },
+    {
+      "probe": "token_race",
+      "pairs": 12,
+      "different": 0,
+      "failed_pairs": 0
+    },
+    {
+      "probe": "yaml",
+      "nodes": 128,
+      "ambiguous": false,
+      "microseconds": [
+        1075,
+        1150,
+        616
+      ]
+    },
+    {
+      "probe": "yaml",
+      "nodes": 128,
+      "ambiguous": true,
+      "microseconds": [
+        828,
+        1521,
+        774
+      ]
+    },
+    {
+      "probe": "yaml",
+      "nodes": 512,
+      "ambiguous": false,
+      "microseconds": [
+        3240,
+        3492,
+        3204
+      ]
+    },
+    {
+      "probe": "yaml",
+      "nodes": 512,
+      "ambiguous": true,
+      "microseconds": [
+        4190,
+        3321,
+        5346
+      ]
+    },
+    {
+      "probe": "yaml",
+      "nodes": 2048,
+      "ambiguous": false,
+      "microseconds": [
+        15510,
+        16393,
+        17232
+      ]
+    },
+    {
+      "probe": "yaml",
+      "nodes": 2048,
+      "ambiguous": true,
+      "microseconds": [
+        16264,
+        15831,
+        19427
+      ]
+    }
+  ],
+  "prior_yaml": [
+    {
+      "probe": "yaml",
+      "nodes": 128,
+      "ambiguous": false,
+      "microseconds": [
+        570,
+        959,
+        527
+      ]
+    },
+    {
+      "probe": "yaml",
+      "nodes": 128,
+      "ambiguous": true,
+      "microseconds": [
+        1840,
+        3114,
+        1955
+      ]
+    },
+    {
+      "probe": "yaml",
+      "nodes": 512,
+      "ambiguous": false,
+      "microseconds": [
+        2284,
+        2600,
+        2032
+      ]
+    },
+    {
+      "probe": "yaml",
+      "nodes": 512,
+      "ambiguous": true,
+      "microseconds": [
+        16188,
+        16540,
+        13853
+      ]
+    },
+    {
+      "probe": "yaml",
+      "nodes": 2048,
+      "ambiguous": false,
+      "microseconds": [
+        13773,
+        10763,
+        9188
+      ]
+    },
+    {
+      "probe": "yaml",
+      "nodes": 2048,
+      "ambiguous": true,
+      "microseconds": [
+        151430,
+        155153,
+        150690
+      ]
+    }
+  ],
+  "supplemental": {
+    "timeout_ms": 500,
+    "delays_ms": {
+      "accepted": 150,
+      "rejected": 950
+    },
+    "scan": [
+      {
+        "samples": 399,
+        "handshake_cores": 1,
+        "budget": 7,
+        "peak": 7
+      },
+      {
+        "samples": 400,
+        "handshake_cores": 2,
+        "budget": 7,
+        "peak": 7
+      }
+    ],
+    "http": {
+      "mixed_get_head": 16,
+      "file_bytes": 2097152
+    },
+    "failed_stage": [
+      "direct_prepare",
+      "direct_restore"
+    ],
+    "retained_failed_fixture": true,
+    "release_mock_cases": 8,
+    "menu": [
+      "blank",
+      "5",
+      "8"
+    ]
+  },
+  "yaml_paired": [
+    {
+      "version": "A",
+      "values": [
+        {
+          "probe": "yaml",
+          "nodes": 128,
+          "ambiguous": false,
+          "microseconds": [
+            497,
+            532,
+            499
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 128,
+          "ambiguous": true,
+          "microseconds": [
+            1798,
+            1980,
+            2036
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 512,
+          "ambiguous": false,
+          "microseconds": [
+            2085,
+            2154,
+            2111
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 512,
+          "ambiguous": true,
+          "microseconds": [
+            17135,
+            9994,
+            17814
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 2048,
+          "ambiguous": false,
+          "microseconds": [
+            8648,
+            8470,
+            8704
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 2048,
+          "ambiguous": true,
+          "microseconds": [
+            95049,
+            94023,
+            96544
+          ]
+        }
+      ]
+    },
+    {
+      "version": "B",
+      "values": [
+        {
+          "probe": "yaml",
+          "nodes": 128,
+          "ambiguous": false,
+          "microseconds": [
+            556,
+            528,
+            501
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 128,
+          "ambiguous": true,
+          "microseconds": [
+            639,
+            622,
+            633
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 512,
+          "ambiguous": false,
+          "microseconds": [
+            2151,
+            2147,
+            2094
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 512,
+          "ambiguous": true,
+          "microseconds": [
+            2609,
+            2624,
+            2583
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 2048,
+          "ambiguous": false,
+          "microseconds": [
+            8732,
+            8551,
+            8515
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 2048,
+          "ambiguous": true,
+          "microseconds": [
+            10402,
+            10422,
+            10814
+          ]
+        }
+      ]
+    },
+    {
+      "version": "B",
+      "values": [
+        {
+          "probe": "yaml",
+          "nodes": 128,
+          "ambiguous": false,
+          "microseconds": [
+            661,
+            570,
+            546
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 128,
+          "ambiguous": true,
+          "microseconds": [
+            707,
+            715,
+            1348
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 512,
+          "ambiguous": false,
+          "microseconds": [
+            2629,
+            2266,
+            3386
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 512,
+          "ambiguous": true,
+          "microseconds": [
+            2868,
+            2868,
+            2836
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 2048,
+          "ambiguous": false,
+          "microseconds": [
+            9710,
+            10215,
+            11669
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 2048,
+          "ambiguous": true,
+          "microseconds": [
+            12921,
+            12864,
+            12625
+          ]
+        }
+      ]
+    },
+    {
+      "version": "A",
+      "values": [
+        {
+          "probe": "yaml",
+          "nodes": 128,
+          "ambiguous": false,
+          "microseconds": [
+            718,
+            532,
+            483
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 128,
+          "ambiguous": true,
+          "microseconds": [
+            2214,
+            1890,
+            2106
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 512,
+          "ambiguous": false,
+          "microseconds": [
+            2185,
+            2107,
+            2034
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 512,
+          "ambiguous": true,
+          "microseconds": [
+            17880,
+            20171,
+            17562
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 2048,
+          "ambiguous": false,
+          "microseconds": [
+            9737,
+            8704,
+            9220
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 2048,
+          "ambiguous": true,
+          "microseconds": [
+            146426,
+            122095,
+            165971
+          ]
+        }
+      ]
+    },
+    {
+      "version": "A",
+      "values": [
+        {
+          "probe": "yaml",
+          "nodes": 128,
+          "ambiguous": false,
+          "microseconds": [
+            832,
+            775,
+            731
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 128,
+          "ambiguous": true,
+          "microseconds": [
+            2154,
+            2855,
+            2576
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 512,
+          "ambiguous": false,
+          "microseconds": [
+            2578,
+            2466,
+            2218
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 512,
+          "ambiguous": true,
+          "microseconds": [
+            25185,
+            20660,
+            17794
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 2048,
+          "ambiguous": false,
+          "microseconds": [
+            10200,
+            10559,
+            10115
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 2048,
+          "ambiguous": true,
+          "microseconds": [
+            199076,
+            141587,
+            124359
+          ]
+        }
+      ]
+    },
+    {
+      "version": "B",
+      "values": [
+        {
+          "probe": "yaml",
+          "nodes": 128,
+          "ambiguous": false,
+          "microseconds": [
+            517,
+            561,
+            496
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 128,
+          "ambiguous": true,
+          "microseconds": [
+            713,
+            659,
+            936
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 512,
+          "ambiguous": false,
+          "microseconds": [
+            2590,
+            3337,
+            2546
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 512,
+          "ambiguous": true,
+          "microseconds": [
+            2890,
+            2684,
+            3147
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 2048,
+          "ambiguous": false,
+          "microseconds": [
+            8998,
+            11013,
+            15488
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 2048,
+          "ambiguous": true,
+          "microseconds": [
+            11882,
+            12112,
+            12292
+          ]
+        }
+      ]
+    },
+    {
+      "version": "B",
+      "values": [
+        {
+          "probe": "yaml",
+          "nodes": 128,
+          "ambiguous": false,
+          "microseconds": [
+            838,
+            642,
+            512
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 128,
+          "ambiguous": true,
+          "microseconds": [
+            667,
+            657,
+            629
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 512,
+          "ambiguous": false,
+          "microseconds": [
+            2629,
+            2229,
+            2445
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 512,
+          "ambiguous": true,
+          "microseconds": [
+            3268,
+            2729,
+            2640
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 2048,
+          "ambiguous": false,
+          "microseconds": [
+            10642,
+            9954,
+            10211
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 2048,
+          "ambiguous": true,
+          "microseconds": [
+            10674,
+            11522,
+            10563
+          ]
+        }
+      ]
+    },
+    {
+      "version": "A",
+      "values": [
+        {
+          "probe": "yaml",
+          "nodes": 128,
+          "ambiguous": false,
+          "microseconds": [
+            511,
+            892,
+            502
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 128,
+          "ambiguous": true,
+          "microseconds": [
+            1842,
+            2522,
+            1881
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 512,
+          "ambiguous": false,
+          "microseconds": [
+            2196,
+            2690,
+            2218
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 512,
+          "ambiguous": true,
+          "microseconds": [
+            10098,
+            19216,
+            10091
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 2048,
+          "ambiguous": false,
+          "microseconds": [
+            11265,
+            11117,
+            9651
+          ]
+        },
+        {
+          "probe": "yaml",
+          "nodes": 2048,
+          "ambiguous": true,
+          "microseconds": [
+            132647,
+            174281,
+            153378
+          ]
+        }
+      ]
+    }
+  ]
+}

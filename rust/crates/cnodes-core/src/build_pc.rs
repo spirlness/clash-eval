@@ -190,19 +190,20 @@ fn reload_recovered_runtime(
 /// 非 `args.apply` 时只写 `pc-preview.yaml` 并记录 dry-run 日志；`apply` 为真时
 /// 继续调用 [`_apply`] 下发（测试绝不触发）。开始前会恢复上次未完成的下发事务。
 pub fn build(cfg: &Config, run: &Run, args: &BuildPcArgs) -> Result<PcInfo> {
-    build_checked(cfg, run, args, &|| Ok(()))
+    recover_pending(cfg)?;
+    let raw = read_json(&run.file("verified.json"), Value::Null)?;
+    let verified = verified_nodes(&raw, run)?;
+    build_checked(cfg, run, args, &verified, &|| Ok(()))
 }
 
 pub(crate) fn build_checked(
     cfg: &Config,
     run: &Run,
     args: &BuildPcArgs,
+    verified: &[Node],
     check: &dyn Fn() -> Result<()>,
 ) -> Result<PcInfo> {
     check()?;
-    recover_pending(cfg)?;
-    let verified_raw = read_json(&run.file("verified.json"), Value::Null)?;
-    let verified = verified_nodes(&verified_raw, run)?;
 
     let sub_path = required_cfg_path(cfg, "clash.subscription")?;
     let sub = load_yaml(&sub_path)?;
@@ -210,7 +211,7 @@ pub(crate) fn build_checked(
         bail!("线上订阅为空或格式异常");
     }
 
-    let (mut data, info) = select::compose_pc(cfg, &verified, &sub)?;
+    let (mut data, info) = select::compose_pc(cfg, verified, &sub)?;
     log(format!(
         "存活直连 {}，出口 {}",
         info.surv,

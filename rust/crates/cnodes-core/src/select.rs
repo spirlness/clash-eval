@@ -264,16 +264,16 @@ pub fn compose_pc(cfg: &Config, verified: &[Node], sub: &Value) -> Result<(Value
                 continue;
             }
             existing_eps.insert(endpoint);
-            let seq = next_seq(&mut counter, cc);
-            got += 1;
             let (mut proxy, kind) = output_proxy(node);
-            proxy.insert(
-                "name".to_string(),
-                Value::String(format!(
-                    "{cc}{seq:02}-{kind}-direct-{:.2}s",
-                    best_ms as f64 / 1000.0
-                )),
-            );
+            let name = loop {
+                let seq = next_seq(&mut counter, cc);
+                let name = format!("{cc}{seq:02}-{kind}-direct-{:.2}s", best_ms as f64 / 1000.0);
+                if used_names.insert(name.clone()) {
+                    break name;
+                }
+            };
+            got += 1;
+            proxy.insert("name".to_string(), Value::String(name));
             new_direct.push(proxy);
         }
     }
@@ -532,4 +532,25 @@ fn subscription_proxies(root: &Map<String, Value>) -> Result<Vec<&Node>> {
         }
     }
     Ok(out)
+}
+
+#[test]
+fn direct_name_skips_occupied_sequence() {
+    let mut cfg = Config {
+        data: crate::config::defaults(),
+        root: Default::default(),
+        source: None,
+    };
+    cfg.data["pc"]["max_bases"] = json!(0);
+    let old = json!({"name":"US02-ss-direct-0.20s","server":"a.example","type":"ss","port":443});
+    let mut first = old.clone();
+    first["_https_ok"] = json!(true);
+    first["_exit"] = json!("US");
+    first["_best"] = json!(200);
+    let mut second = first.clone();
+    second["server"] = json!("b.example");
+    let verified: Vec<Node> = serde_json::from_value(json!([first, second])).unwrap();
+    let (result, info) = compose_pc(&cfg, &verified, &json!({"proxies":[old]})).unwrap();
+    assert_eq!(info.new_direct, ["US03-ss-direct-0.20s"]);
+    assert_eq!(result["proxies"][1]["server"], "b.example");
 }

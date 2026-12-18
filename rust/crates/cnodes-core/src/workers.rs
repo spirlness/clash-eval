@@ -14,6 +14,7 @@ use std::{
 const MAX_LANES: usize = 6;
 #[derive(Default)]
 pub(crate) struct CoreGuard {
+    pub(crate) dns: net::DnsCache,
     retired: [std::sync::atomic::AtomicBool; MAX_LANES],
     init_failures: std::sync::atomic::AtomicUsize,
     cores: Arc<[Mutex<Option<TempCore>>; MAX_LANES]>,
@@ -73,11 +74,12 @@ impl CoreGuard {
         tun: &crate::tun::TunGuard,
         create: impl FnOnce() -> Result<TempCore>,
     ) -> Result<()> {
+        tun.ensure_active()?;
+        let mut core = create()?;
+        core.restrict_endpoints(&self.dns, tun)?;
         let mut slot = self.cores[lane]
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        tun.ensure_active()?;
-        let mut core = create()?;
         core.prepare_while(|| tun.ensure_active())?;
         tun.ensure_active()?;
         core.start()?;
@@ -279,6 +281,7 @@ pub(crate) fn with_direct_session<T>(
     let interrupt_cores = Arc::clone(&core_guard.cores);
     let _interrupt_clear = interrupt::ClearGuard;
     if !interrupt::set_handler(move || {
+        interrupt_tun.cancel();
         interrupt_tun.restore_or_log();
         close_shared_cores(interrupt_cores.as_ref());
     }) {

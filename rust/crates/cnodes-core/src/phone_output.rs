@@ -1,7 +1,7 @@
 //! Immutable phone output generations, selected by an atomically replaced pointer.
 
 use std::fs::{self, OpenOptions};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -150,14 +150,28 @@ pub fn resolve_phone_token_in(
                 }
                 fs::create_dir_all(output_dir)?;
                 let generated = crate::util::random_hex_token(16)?;
-                crate::util::write_synced(&token_path, generated.as_bytes())
-                    .context("写入手机订阅令牌失败")?;
+                // 同目录先完整写入，再以不覆盖方式发布。竞争失败者读取胜方的值。
+                let mut tmp = tempfile::NamedTempFile::new_in(output_dir)?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600));
+                    tmp.as_file()
+                        .set_permissions(fs::Permissions::from_mode(0o600))?;
                 }
-                return Ok(Some(generated));
+                tmp.write_all(generated.as_bytes())?;
+                tmp.as_file().sync_all()?;
+                match tmp.persist_noclobber(&token_path) {
+                    Ok(_) => return Ok(Some(generated)),
+                    Err(e)
+                        if e.error.kind() == ErrorKind::AlreadyExists
+                            || token_path.try_exists()? =>
+                    {
+                        let winner = fs::read_to_string(&token_path)?;
+                        validate_phone_token(winner.trim())?;
+                        return Ok(Some(winner.trim().to_owned()));
+                    }
+                    Err(e) => return Err(e.error).context("写入手机订阅令牌失败"),
+                }
             }
             Err(err) => {
                 return Err(err).with_context(|| format!("读取令牌文件 {}", token_path.display()));
@@ -226,5 +240,34 @@ mod tests {
             .expect("应复用已持久化令牌");
         assert_eq!(first, second);
         assert!(is_private(TOKEN_FILE));
+    }
+
+    #[test]
+    fn concurrent_first_use_returns_only_the_persisted_token() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            data: config::defaults(),
+            root: root.path().into(),
+            source: None,
+        };
+        cfg.data["phone"]["token"] = "auto".into();
+        for i in 0..12 {
+            let dir = root.path().join(i.to_string());
+            let barrier = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            resolve_phone_token_in(&cfg, &dir, true).unwrap().unwrap()
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    let token = h.join().unwrap();
+                    assert!(fs::read_to_string(dir.join(TOKEN_FILE)).unwrap() == token);
+                }
+            });
+        }
     }
 }

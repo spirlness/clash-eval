@@ -6,7 +6,7 @@
 //! - 日志持久化至 `<paths.data>/ops/daemon.log`（超过 5 MiB 自动轮转为
 //!   `daemon.log.1`），状态快照原子写入 `<paths.data>/ops/daemon-status.json`。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -21,8 +21,6 @@ use crate::server::RunningServer;
 use crate::types::{Config, DaemonArgs, MaintainArgs};
 use crate::util::{self, log};
 
-/// 守护进程日志文件大小上限（5 MiB），超过后自动轮转为 `daemon.log.1`。
-const DAEMON_LOG_LIMIT: u64 = 5 * 1024 * 1024;
 /// 默认维护间隔（小时）。
 const DEFAULT_INTERVAL_HOURS: f64 = 6.0;
 
@@ -184,13 +182,12 @@ struct DaemonStatus {
 }
 
 struct DaemonLogGuard {
-    daemon_log: PathBuf,
+    target: util::LogTarget,
 }
 
 impl Drop for DaemonLogGuard {
     fn drop(&mut self) {
-        rotate_log_if_needed(&self.daemon_log);
-        util::set_log(Some(&self.daemon_log));
+        util::set_target(self.target.clone());
     }
 }
 
@@ -199,16 +196,6 @@ struct LogResetGuard;
 impl Drop for LogResetGuard {
     fn drop(&mut self) {
         util::set_log(None);
-    }
-}
-
-fn rotate_log_if_needed(path: &Path) {
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() > DAEMON_LOG_LIMIT {
-            let backup = path.with_file_name("daemon.log.1");
-            let _ = std::fs::remove_file(&backup);
-            let _ = std::fs::rename(path, &backup);
-        }
     }
 }
 
@@ -269,7 +256,6 @@ where
     std::fs::create_dir_all(&ops_dir)?;
     let daemon_log = ops_dir.join("daemon.log");
     let status_path = ops_dir.join("daemon-status.json");
-    rotate_log_if_needed(&daemon_log);
     util::set_log(Some(&daemon_log));
     let _reset_log = LogResetGuard;
 
@@ -351,7 +337,7 @@ where
         log(format!("开始第 {attempted_runs} 轮维护..."));
         let outcome = {
             let _log_guard = DaemonLogGuard {
-                daemon_log: daemon_log.clone(),
+                target: util::log_target(),
             };
             acquire_lock().and_then(|_lock| {
                 pipeline::maintain_until(&effective, maintain_args, mode, false, &|| {

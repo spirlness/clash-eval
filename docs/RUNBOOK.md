@@ -220,17 +220,17 @@ netstat -ano | findstr 59192    # 端口以 phone.port 为准
 仓库根与显式 `--config`；移动仓库后需重新执行 `ops install`。
 
 `maintain` 创建运行目录后会在正常完成或报错退出时更新 `<run>/summary.json`，
-阶段报错时记录 `failed_stage`。
+阶段报错时记录 `failed_stage`。直连会话准备失败标为 `direct_prepare`，验证结束后的恢复失败标为 `direct_restore`，检查点写入失败标为 `checkpoint`。
 `status` 会显示最近维护、失败阶段、电脑下发状态与健康告警；`status --check` 在
 以下任一情况返回非零，可直接接到外部监控：
 
 - 没有成功摘要，最近成功摘要完成时间无法解析，或已超过 `ops.max_age_hours`（默认 30）。
 - 最近的维护摘要记录失败，或从近期运行向后查找最近成功维护时读到损坏的摘要。
 - 最近成功维护之后有一轮写了 `logs/maintain.log`，但缺少完成摘要。该轮可能在执行或已中断。
-- `phone.port` 没有监听。
+- 手机端口没有监听，活动订阅缺失、无效或与 HTTP 返回内容不一致。
+- 控制器访问失败，或电脑订阅无法读取、解析。
 
-电脑订阅读取情况、Clash 控制器响应和电脑下发状态需查看 `status` 的对应输出。
-手机端退出码只按端口监听判断，可另发 HTTP HEAD 确认实际订阅文件可读。
+`status --json` 中的 `alerts` 是告警数量，`reasons` 返回故障类别，依次检查维护或端口、手机 HTTP、控制器、电脑订阅。仅端口监听不足以确认发布成功。
 
 卸载（只删除本工具创建的两个任务与生成的 `data/ops/*.cmd`，不动其他任务和进程）：
 
@@ -352,7 +352,7 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 | `verify.workers` | `6` | 验证内核上限，1 到 6 |
 | `verify.retry_transport` | `true` | 必需站点仅出现传输故障时完整复试一次 |
 | `pc.recheck_workers` | `4` | 下发复核并发数，1 到 16 |
-| `fetch.workers` / `fetch.timeout` | `6` / `30` | 源下载并发与超时 |
+| `fetch.workers` / `fetch.timeout` | `6` / `30` | 源下载并发与超时（秒，允许正小数） |
 | `fetch.max_download_bytes` / `fetch.max_decoded_bytes` | `8388608` / `16777216` | 每源 HTTP 响应体和解码后内容的上限，单位为字节，须为正整数 |
 | `scan.max_profiles` / `scan.max_profiles_per_endpoint` | `6144` / `4` | 普通扫描总预算与每端点额外配置预算。有效的当前订阅候选始终保留。各项为 `0` 时对应预算不限，`--all` 同时跳过两项 |
 | `scan.tcp_workers` / `scan.tcp_timeout` | `200` / `2.2` | TCP 探测并发与超时 |
@@ -412,6 +412,8 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 成功扫描和验证的子阶段计时分别保存在 scan-metrics.json 和 verify-metrics.json。
 
 在候选池、扫描结束后写入 checkpoint.json。续跑需要同一程序、配置、源清单、候选文件和本机依赖。
+菜单空回车仅刷新。[5] 续跑原本带 `--apply` 的任务，[8] 续跑手机更新或预览。两者均选择最近运行，若需指定旧运行，请使用 `resume --run <名称>` 并与原任务保持相同的下发选项。
+
 本地指纹用于检测意外变动，只应使用可信运行目录。续跑总会重新验证 HTTPS，手机版本可能再次发布。
 超过一小时、输入已变化、无检查点或已进入电脑正式下发时重新执行 maintain。
 旧运行目录只支持原有的分步操作。请勿在同一运行目录内并行手动改写数据。
@@ -420,8 +422,7 @@ fetch.backoff 默认关闭。启用时，连续 3 次失败的源退避 1 小时
 若所有源都会被跳过，则改为全量尝试。历史 HTTPS 贡献按 _src 计数，去重后只归属于留下的来源。
 历史统计不改变验证门槛。
 
-status --check 保留原有无人值守检查，在存在活动订阅文件时额外核对 HTTP 内容。
-status --json --check 和 status --verbose --check 还要求控制器、电脑订阅和手机 HTTP 内容均可用。
+`status --check`、`status --json --check` 和 `status --verbose --check` 使用相同判定。每次命令只进行一轮健康探测。
 doctor 只读检查配置路径、端口、控制器、恢复事务及手机订阅。详细历史用 history --last 5。
 
 ## 高并发维护
@@ -437,6 +438,8 @@ doctor 只读检查配置路径、端口、控制器、恢复事务及手机订�
 | pc.recheck_workers | 6 |
 
 使用 `maintain --throughput --preview` 可预览。正常维护会发布手机订阅，另加 `--apply` 才会正式下发电脑。
+Windows 的 TCP 在途上限取配置和 256 中的较小值，低并发配置同样生效。握手并发按两个实例的合计值控制。样本不少于 400 且并发允许时，双实例平分预算，单实例最多分到 96 个名额。辅助实例启动失败时回到单实例配置。扫描指标的 `*_workers_configured` 表示配置值，`tcp_workers` 和 `handshake_workers` 表示有效额度，`handshake_peak` 是实测最忙时同时进行的首轮握手任务数。
+
 以上并发数覆盖对应本机值，不改变扫描预算、站点规则、探测超时或复核轮数。已有自定义并发限制的机器应先评估内存与带宽。
 验证和出口内核上限仍分别受 verify.workers 和 scan.exit_workers 控制。
 

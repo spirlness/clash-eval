@@ -240,29 +240,36 @@ fn node_name(node: &Node) -> String {
     nstr(node, "name").unwrap_or_default().to_string()
 }
 
-fn detach_meta(node: &Node) -> Node {
-    let mut node = node.clone();
-    for key in ["_why", "_src", "_srv_cc"] {
-        node.remove(key);
-    }
-    node
-}
-
-/// 从源节点生成 `mNNNN` 命名的握手样本；返回样本名。
-fn push_sample(nodes: &mut Vec<Node>, source: &Node) -> String {
-    let mut node = detach_meta(source);
-    let name = format!("m{:04}", nodes.len());
-    node.insert("name".to_string(), Value::String(name.clone()));
-    nodes.push(node);
-    name
-}
-
-/// 握手样本的原始元数据（出口写回 `_src/_why/_srv_cc/_ip/_tcp_ms` 用）。
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct NodeMeta {
-    node: Node,
+    source: Value,
+    reason: Value,
+    region: Value,
     ip: Option<String>,
     ms: Option<i64>,
+}
+
+fn push_sample(
+    nodes: &mut Vec<Node>,
+    meta: &mut HashMap<String, NodeMeta>,
+    mut node: Node,
+    ip: Option<String>,
+    ms: Option<i64>,
+) {
+    let name = format!("m{:04}", nodes.len());
+    let mut take = |k: &str| node.remove(k).unwrap_or(Value::Null);
+    meta.insert(
+        name.clone(),
+        NodeMeta {
+            source: take("_src"),
+            reason: take("_why"),
+            region: take("_srv_cc"),
+            ip,
+            ms,
+        },
+    );
+    node.insert("name".into(), Value::String(name));
+    nodes.push(node);
 }
 
 /// 一轮或多轮 delay 的结果。
@@ -425,14 +432,14 @@ fn scan_with_tun(
     let started = Instant::now();
     let tcp_workers = cfg.concurrency()?.scan.tcp_workers.max(1);
     let tcp_timeout = Duration::from_secs_f64(cfg.get_f64("scan.tcp_timeout", 2.2).max(0.001));
-    let dns = net::DnsCache::default();
-    crate::workers::check_interface_dns(cfg, tun, tcp_c.iter().chain(udp_c), &dns)?;
+    let dns = &core_guard.dns;
+    crate::workers::check_interface_dns(cfg, tun, tcp_c.iter().chain(udp_c), dns)?;
     let progress = crate::progress::Progress::new("TCP", todo.len());
     let probes: Vec<(&str, net::TcpProbe)> = if todo.is_empty() {
         Vec::new()
     } else {
         let todo_refs: Vec<(&str, &Node)> = todo.iter().map(|(k, n)| (k.as_str(), *n)).collect();
-        net::tcp_probe_batch(&todo_refs, tcp_timeout, &dns, tcp_workers, &|| {
+        net::tcp_probe_batch(&todo_refs, tcp_timeout, dns, tcp_workers, &|| {
             progress.tick()
         })
     };
@@ -472,33 +479,18 @@ fn scan_with_tun(
     let mut nodes: Vec<Node> = Vec::new();
     let mut meta: HashMap<String, NodeMeta> = HashMap::new();
     for row in rows {
-        let name = push_sample(&mut nodes, &row.node);
-        meta.insert(
-            name,
-            NodeMeta {
-                node: row.node.clone(),
-                ip: row.ip.clone(),
-                ms: Some(row.ms),
-            },
-        );
+        push_sample(&mut nodes, &mut meta, row.node, row.ip, Some(row.ms));
     }
     for node in udp_c {
-        let name = push_sample(&mut nodes, node);
-        meta.insert(
-            name,
-            NodeMeta {
-                node: node.clone(),
-                ip: None,
-                ms: None,
-            },
-        );
+        push_sample(&mut nodes, &mut meta, node.clone(), None, None);
     }
+    let submitted = nodes.len();
     log(format!("握手样本 {}", nodes.len()));
     if nodes.is_empty() {
         log("没有可达候选，本次扫描为空");
         let empty = json!({"candidates":tcp_c.len()+udp_c.len(),"raw_candidates":raw_candidates,
             "tcp_ms":tcp_ms,"tcp_attempts":todo.len(),"tcp_passed":fresh.len(),"passed":0,
-            "tcp_workers":tcp_workers.min(todo.len()),"latency_ms":latency,"unknown_exits":0,
+            "tcp_workers_configured":tcp_workers,"tcp_workers":net::effective_tcp_workers(tcp_workers,todo.len()),"latency_ms":latency,"unknown_exits":0,
             "init_failures":0});
         write_json(&run_dir.file("scan-metrics.json"), &empty)?;
         write_json(&run_dir.file("scan.json"), &Value::Array(Vec::new()))?;
@@ -541,6 +533,8 @@ fn scan_with_tun(
     let handshake::Report {
         res,
         handshake_ms,
+        effective_workers,
+        peak_workers,
         refine_ms,
         retried,
         rescued,
@@ -563,8 +557,8 @@ fn scan_with_tun(
             rounds: all_rounds,
             best,
         } = sample;
-        let origin = meta.get(&node_name(&node)).cloned().unwrap_or_default();
-        let mut q = node.clone();
+        let origin = meta.remove(&node_name(&node)).unwrap_or_default();
+        let mut q = node;
         q.insert(
             "_rounds".to_string(),
             Value::Array(all_rounds.iter().map(|ms| Value::from(*ms)).collect()),
@@ -576,26 +570,17 @@ fn scan_with_tun(
         );
         q.insert(
             "_ip".to_string(),
-            origin.ip.clone().map(Value::String).unwrap_or(Value::Null),
+            origin.ip.map(Value::String).unwrap_or(Value::Null),
         );
-        q.insert(
-            "_src".to_string(),
-            origin.node.get("_src").cloned().unwrap_or(Value::Null),
-        );
-        q.insert(
-            "_why".to_string(),
-            origin.node.get("_why").cloned().unwrap_or(Value::Null),
-        );
-        q.insert(
-            "_srv_cc".to_string(),
-            origin.node.get("_srv_cc").cloned().unwrap_or(Value::Null),
-        );
+        q.insert("_src".to_string(), origin.source);
+        q.insert("_why".to_string(), origin.reason);
+        q.insert("_srv_cc".to_string(), origin.region);
         log(format!(
             "  D {best:>5}ms {:<16} {:<9} {}:{} [{}]",
             py_int_list(&all_rounds),
-            nstr(&node, "type").unwrap_or_default(),
-            nstr(&node, "server").unwrap_or_default(),
-            util::ni64_or(&node, "port", 0),
+            nstr(&q, "type").unwrap_or_default(),
+            nstr(&q, "server").unwrap_or_default(),
+            util::ni64_or(&q, "port", 0),
             q.get("_why").map(value_string).unwrap_or_default(),
         ));
         ok.push(q);
@@ -616,10 +601,10 @@ fn scan_with_tun(
         "retried_handshakes":retried,"recovered_handshakes":rescued,
         "exit_retries":exit_retries,"unknown_exits":ok.iter().filter(|n|unknown_exit(n)).count(),
         "handshake_latency_ms":handshake_latency,"handshake_attempts":core_nodes.len(),
-        "handshake_passed":handshake_passed,"rejected_by_core":meta.len().saturating_sub(core_nodes.len()),
-        "raw_candidates":raw_candidates,"tcp_workers":tcp_workers.min(todo.len()),"latency_ms":latency,
+        "handshake_passed":handshake_passed,"rejected_by_core":submitted.saturating_sub(core_nodes.len()),
+        "raw_candidates":raw_candidates,"tcp_workers_configured":tcp_workers,"tcp_workers":net::effective_tcp_workers(tcp_workers,todo.len()),"latency_ms":latency,
         "cache_hits":tcp_c.iter().map(cache_key).filter(|k|cache.contains_key(k)).collect::<HashSet<_>>().len(),
-        "handshake_workers":cfg.concurrency()?.scan.handshake_workers.min(core_nodes.len()),"refine_workers":cfg.concurrency()?.scan.refine_workers.min(handshake_passed),
+        "handshake_workers_configured":cfg.concurrency()?.scan.handshake_workers,"handshake_workers":effective_workers,"handshake_peak":peak_workers,"refine_workers":cfg.concurrency()?.scan.refine_workers.min(handshake_passed),
         "exit_workers":core_guard.started(),"switch_failures":core_guard.failures(),"init_failures":core_guard.init_failures(),
         "tcp_ms":tcp_ms,"tcp_attempts":todo.len(),"tcp_passed":fresh.len(),
         "resolve_thread_ms":resolve_time.as_millis(),"connect_thread_ms":connect_time.as_millis(),

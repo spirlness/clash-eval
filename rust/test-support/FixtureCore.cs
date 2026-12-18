@@ -14,6 +14,7 @@ class FixtureCore {
     static string eventFile;
     static int active;
     static int requestDelay;
+    static int delayCalls;
     static bool failSwitch;
 
     // Sample only this run's CLI and the two fixture PIDs. Never inspect live services.
@@ -110,6 +111,13 @@ class FixtureCore {
             lock (Gate) {
                 current = Regex.Match(body, "\"name\"\\s*:\\s*\"([^\"]+)\"").Groups[1].Value;
                 Event("switch", current, active.ToString());
+            }
+        }
+        if (line.Contains("/delay?") && Environment.GetEnvironmentVariable("CNODES_INTERRUPT_DELAY") != null) {
+            int threshold = int.Parse(Environment.GetEnvironmentVariable("CNODES_INTERRUPT_DELAY"));
+            if (Interlocked.Increment(ref delayCalls) == threshold) {
+                Event("begin", "delay", threshold.ToString());
+                Thread.Sleep(4000);
             }
         }
         string payload = line.Contains("/delay?") ? "{\"delay\":173}" : "{\"version\":\"fixture\"}";

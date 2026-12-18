@@ -1,6 +1,8 @@
 //! 无人值守运维：维护运行摘要与健康检查。
 
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -10,7 +12,7 @@ use serde_json::Value;
 
 use crate::state::list_runs;
 use crate::types::{Config, Run};
-use crate::util::{read_json, write_json};
+use crate::util::write_json;
 
 pub const SUMMARY_FILE: &str = "summary.json";
 const VERSION: u32 = 1;
@@ -138,27 +140,14 @@ impl RunSummary {
         self.counts.online_nodes = if pc_applied { online_nodes(cfg) } else { None };
     }
 
-    pub fn finish(&mut self, run: &Run, status: &str, error: Option<String>, pc_applied: bool) {
+    pub fn finish(&mut self, _run: &Run, status: &str, error: Option<String>, pc_applied: bool) {
         self.current_stage = None;
         self.status = status.to_string();
         self.error = error;
         self.pc_applied |= pc_applied;
         self.finished_at = Some(Local::now().to_rfc3339());
         self.duration_ms = elapsed_since(&self.started_at);
-        self.counts.pool_new = number(&run.file("pool-stats.json"), "new");
-        self.counts.pool_union = number(&run.file("pool-stats.json"), "union");
-        self.counts.scanned = array_len(&run.file("scan.json"));
-        self.counts.verified = array_len(&run.file("verified.json"));
-        self.counts.https_ok = read_json(&run.file("verified.json"), Value::Null)
-            .ok()
-            .and_then(|value| value.as_array().map(|items| items.to_vec()))
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|node| node.get("_https_ok").and_then(Value::as_bool) == Some(true))
-                    .count()
-            })
-            .unwrap_or(0);
+        // 已完成阶段的计数由流水线直接维护。异常收尾不读取可能不完整的中间产物。
     }
 
     pub fn write(&self, run: &Run) -> Result<()> {
@@ -209,20 +198,6 @@ fn elapsed_since(started_at: &str) -> u64 {
                 .ok()
         })
         .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn number(path: &Path, key: &str) -> usize {
-    read_json(path, Value::Null)
-        .ok()
-        .and_then(|value| value.get(key).and_then(Value::as_u64))
-        .unwrap_or(0) as usize
-}
-
-fn array_len(path: &Path) -> usize {
-    read_json(path, Value::Null)
-        .ok()
-        .and_then(|value| value.as_array().map(Vec::len))
         .unwrap_or(0)
 }
 

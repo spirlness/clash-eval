@@ -12,8 +12,9 @@ const fixture = path.join(root, 'fixture-core.exe');
 const oldExe = process.env.CNODES_BASELINE;
 const newExe = path.join(root, process.env.CNODES_PROFILE || 'debug', 'cnodes.exe');
 const dir = fs.mkdtempSync(path.join(root, 'fixture-'));
+// Numeric fixture shared with ops.rs. UDP profiles run only in FixtureCore, never resolve public DNS.
 const nodes = Array.from({ length: samples }, (_, i) => ({
-  name: 'sample-' + i, server: 'fixture.example', port: 4000 + i,
+  name: 'sample-' + i, server: '8.8.4.4', port: 4000 + i,
   type: 'hysteria2', password: 'test', _best: 200 + i, _exit: 'US',
 }));
 let tun = true;
@@ -21,6 +22,8 @@ let mode = 'global';
 let globalNow = 'DIRECT';
 let reloads = 0;
 let writes = [];
+let failRestore = false;
+let failPrepare = false;
 const controller = http.createServer(async (req, res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
@@ -57,6 +60,17 @@ const controller = http.createServer(async (req, res) => {
     return;
   }
   assert.equal(req.url, '/configs', `Unexpected controller request: ${req.method} ${req.url}`);
+  if (failPrepare && req.method === 'GET' && !fs.existsSync(path.join(dir,'recovery','tun-recovery.json'))) {
+    failPrepare = false;
+    res.writeHead(503);
+    res.end();
+    return;
+  }
+  if (failRestore && req.method === 'PATCH' && rawBody.includes('"enable":true')) {
+    res.writeHead(503);
+    res.end();
+    return;
+  }
   if (req.method === 'PATCH') {
     const patch = JSON.parse(rawBody);
     if (patch.tun && typeof patch.tun.enable === 'boolean') {
@@ -86,16 +100,25 @@ function run(exe, args, env, file) {
     const log = fs.openSync(file, 'w');
     const child = spawn(exe, args, { env, windowsHide:true, stdio:['ignore',log,log] });
     fs.closeSync(log);
-    child.on('error', reject);
+    let sampler;
+    const watchdog=setTimeout(()=>{
+      child.kill();
+      if(sampler) sampler.kill();
+      reject(new Error('Replay timed out: '+path.basename(path.dirname(file))));
+    }, 2*60*60*1000);
+    watchdog.unref();
+    const done=code=>{clearTimeout(watchdog);resolve(code);};
+    const fail=err=>{clearTimeout(watchdog);child.kill();if(sampler) sampler.kill();reject(err);};
+    child.on('error', fail);
     if(env.CNODES_MEASURE==='1' && child.pid) {
-      const sampler=spawn(fixture,['--measure',String(child.pid),path.dirname(file)],{windowsHide:true,stdio:'ignore'});
-      sampler.on('error', reject);
+      sampler=spawn(fixture,['--measure',String(child.pid),path.dirname(file)],{windowsHide:true,stdio:'ignore'});
+      sampler.on('error', fail);
       const exited=proc=>new Promise(done=>proc.once('exit',done));
       Promise.all([exited(child),exited(sampler)]).then(([code,measured])=>{
-        if(measured!==0) reject(new Error('Working set sampler failed'));
-        else resolve(code);
+        if(measured!==0) fail(new Error('Working set sampler failed'));
+        else done(code);
       });
-    } else child.on('exit', resolve);
+    } else child.on('exit', done);
   });
 }
 function events(runDir, lane) {
@@ -127,7 +150,7 @@ async function exercise(label, exe, stage, extra = {}) {
   fs.writeFileSync(cfgFile, JSON.stringify({
     paths:{coretest:work, data:runDir},
     clash:{exe:fixture,controller:'http://127.0.0.1:'+controller.address().port},
-    verify:{retry_transport:!!extra.retry,workers:extra.large?6:2},scan:{exit_workers:extra.large?6:2,retry_exit:!!extra.large},
+    verify:{retry_transport:!!extra.retry,workers:extra.large?6:2},scan:{exit_workers:extra.large?6:2,retry_exit:!!extra.large,...(extra.delayStop?{handshake_workers:1,refine_workers:1}:{})},
     temp_core:{port,mixed_port},
     network:{control_target:'127.0.0.1:1',control_min_ms:0},
   }));
@@ -139,7 +162,7 @@ async function exercise(label, exe, stage, extra = {}) {
   writes = [];
   const exit = extra.interrupt
     ? await run(fixture, ['--interrupt-run', exe,
-      args.map(arg => '"'+arg+'"').join(' '), path.join(runDir,'secondary.tsv')], env, path.join(runDir,'signal.log'))
+      args.map(arg => '"'+arg+'"').join(' '), path.join(runDir,extra.delayStop?'primary.tsv':'secondary.tsv')], env, path.join(runDir,'signal.log'))
     : await run(exe, args, env, path.join(runDir,'console.log'));
   const seconds = (performance.now() - before) / 1000;
   assert.equal(exit, extra.interrupt ? 130 : 0, runDir);
@@ -151,6 +174,13 @@ async function exercise(label, exe, stage, extra = {}) {
   const second = secondaryEvents(runDir);
   if(extra.large) assert.equal(second.filter(r=>r[0]==='pid').length,5);
   checkClosed(first.concat(second));
+  if (extra.delayStop) {
+    assert.equal(first.filter(row=>row[0]==='begin' && row[1]==='delay').length,1);
+    assert.equal(first.filter(row=>row[0]==='begin' && row[1]==='delay')[0][2],String(extra.delayStop));
+    assert(!fs.existsSync(path.join(runDir,'scan-metrics.json')));
+    console.log(JSON.stringify({label,seconds,exit,restored:tun,cores:1}));
+    return;
+  }
   if (extra.interrupt) {
     assert(first.some(row => row[0] === 'pid') && second.some(row => row[0] === 'begin'));
     console.log(JSON.stringify({label, seconds, exit, restored:tun, cores:2}));
@@ -248,7 +278,9 @@ async function recovery() {
   }));
   const env={...process.env,CNODES_ROOT:base,CNODES_FIXTURE_DIR:base,CNODES_MEASURE:'0',CNODES_FIXTURE_DELAY:'150'};
   const folder=path.join(base,'runs','case');
-  const summary=()=>JSON.parse(fs.readFileSync(path.join(folder,'summary.json')));
+  const latestSummary=()=>path.join(base,'runs',fs.readdirSync(path.join(base,'runs')).sort().at(-1),'summary.json');
+  const summary=()=>JSON.parse(fs.readFileSync(latestSummary()));
+  const currentSummary=()=>JSON.parse(fs.readFileSync(path.join(folder,'summary.json')));
   writes=[];
   const invoke=(args,label)=>run(newExe,['--config',cfg,...args,'--run','case'],env,path.join(base,label+'.log'));
   assert.equal(await invoke(['maintain','--preview','--sources',source],'first'),1,base);
@@ -258,19 +290,46 @@ async function recovery() {
   assert.equal(metrics.verify.passed,0);
   assert(metrics.tun_ms.scan>0 && metrics.tun_ms.verify>0);
   assert.equal(JSON.parse(fs.readFileSync(path.join(folder,'checkpoint.json'))).version,2);
-  assert(!JSON.stringify(metrics).includes('fixture.example'));
+  assert(!JSON.stringify(metrics).includes(nodes[0].server));
   assert.deepEqual(writes,[false,true]);
+  failRestore=true;
+  assert.equal(await invoke(['maintain','--preview','--sources',source],'restore-failure'),1,base);
+  assert.equal(summary().failed_stage,'direct_restore');
+  assert.equal(summary().counts.verified,samples);
+  assert.equal(summary().counts.https_ok,0);
+  failRestore=false;
+  failPrepare=true;
+  assert.equal(await invoke(['resume'],'prepare-failure'),1,base);
+  assert.equal(currentSummary().failed_stage,'direct_prepare');
+  assert(!fs.existsSync(path.join(base,'tun-recovery.json')));
+  assert.equal(tun,true);
+  writes=[];
+  assert.equal(await invoke(['maintain','--preview','--sources',source],'retained'),1,base);
+  assert.deepEqual(writes,[false,true]);
+  failRestore=false;
+  writes=[];
+  failRestore=true;
+  assert.equal(await invoke(['maintain','--preview','--sources',source],'restore-resume-failure'),1,base);
+  assert.equal(summary().failed_stage,'direct_restore');
+  assert.equal(summary().counts.verified,samples);
+  assert.equal(summary().counts.https_ok,0);
+  failRestore=false;
+  writes=[];
+  assert.equal(await invoke(['maintain','--preview','--sources',source],'final'),1,base);
+  assert.deepEqual(writes,[true,false,true]);
+  writes=[];
   assert.equal(await invoke(['resume'],'retry'),1,base);
-  assert.deepEqual(writes,[false,true,false,true]);
-  const stages=summary().stages;
+  assert.deepEqual(writes,[false,true]);
+  const stages=currentSummary().stages;
   assert.equal(stages.filter(s=>s.name==='scan').length,1);
   assert.equal(stages.filter(s=>s.name==='verify').length,2);
-  assert.equal(summary().failed_stage,'phone');
+  assert.equal(currentSummary().failed_stage,'phone');
+  assert.equal(currentSummary().counts.verified,samples);
   assert(!fs.existsSync(output));
   assert.equal(fs.readFileSync(subscription,'utf8'),'proxies: []\n');
   fs.appendFileSync(source,'# changed');
   assert.equal(await invoke(['resume'],'changed'),1);
-  assert.equal(writes.length,4);
+  assert.equal(writes.length,2);
   console.log(JSON.stringify({label:'checkpoint',restored:tun,scan:1,verify:2,published:false}));
 }
 
@@ -354,6 +413,7 @@ async function applyFlow() {
 }
 
 (async () => {
+  let passed=false;
   await listen(controller);
   try {
     if (process.argv.includes('--smoke')) {
@@ -368,8 +428,12 @@ async function applyFlow() {
       await exercise('scan-B',newExe,'scan');
       await exercise('fallback-B',newExe,'scan',{env:{CNODES_FAIL_SECONDARY:'1'}});
       await exercise('switch-fallback-B',newExe,'scan',{env:{CNODES_FAIL_SWITCH:'1'}});
+      for (const [label,threshold] of [['handshake-ctrlc',1],['refine-ctrlc',samples+1]]) {
+        await exercise(label,newExe,'scan',{interrupt:true,delayStop:threshold,env:{CNODES_INTERRUPT_DELAY:String(threshold)}});
+      }
       await exercise('verify-ctrlc',newExe,'verify',{interrupt:true,env:{CNODES_FIXTURE_DELAY:'3000'}});
       await exercise('ctrlc-B',newExe,'scan',{interrupt:true,env:{CNODES_FIXTURE_DELAY:'3000'}});
+      passed=true;
       return;
     }
     assert(oldExe && fs.existsSync(oldExe),'Set CNODES_BASELINE to the previous cnodes.exe');
@@ -379,10 +443,12 @@ async function applyFlow() {
         for (const [side,exe] of order) await exercise(stage+'-'+side+i,exe,stage);
       }
     }
+    passed=true;
   } finally {
     controller.closeAllConnections();
     controller.close();
-    if (!process.exitCode && process.env.CNODES_KEEP_FIXTURE !== '1') {
+    if (!passed) console.error('Replay evidence retained: '+dir);
+    if (passed && process.env.CNODES_KEEP_FIXTURE !== '1') {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }

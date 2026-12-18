@@ -34,16 +34,6 @@ type UriBuilder = fn(&Node, &str) -> String;
 
 /// 生成手机端全部产物，返回条目列表。
 pub fn build(cfg: &Config, run: &Run, args: &BuildPhoneArgs) -> Result<Vec<PhoneItem>> {
-    build_checked(cfg, run, args, &|| Ok(()))
-}
-
-pub(crate) fn build_checked(
-    cfg: &Config,
-    run: &Run,
-    args: &BuildPhoneArgs,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<Vec<PhoneItem>> {
-    check()?;
     let verified = util::read_json(&run.file("verified.json"), Value::Null)?;
     if verified.is_null() {
         bail!(
@@ -51,16 +41,25 @@ pub(crate) fn build_checked(
             run.name()
         );
     }
+    let nodes = parse_verified(&verified)?;
+    build_checked(cfg, run, args, &nodes, &|| Ok(()))
+}
+
+pub(crate) fn build_checked(
+    cfg: &Config,
+    run: &Run,
+    args: &BuildPhoneArgs,
+    nodes: &[Node],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Vec<PhoneItem>> {
+    check()?;
     let out = match args.out.as_deref() {
         Some(path) if !path.is_empty() => PathBuf::from(path),
         _ => cfg.path("paths.output", None)?,
     };
     std::fs::create_dir_all(&out)?;
 
-    // 与 Python 一致：verified.json 只做存在性检查；目录创建后才解析节点。
-    let nodes = parse_verified(&verified)?;
-
-    let picks = pick_phone(cfg, &nodes);
+    let picks = pick_phone(cfg, nodes);
     let mut items = items_from_picks(&picks)?;
     if items.is_empty() {
         bail!("没有通过真实流量验证的手机节点，未生成产物");
@@ -82,7 +81,7 @@ pub(crate) fn build_checked(
 
     let uris: Vec<String> = items.iter().map(|item| item.uri.clone()).collect();
     write_subscription_files(directory, &uris)?;
-    let clash_val = build_clash_yaml(cfg, &nodes)?;
+    let clash_val = build_clash_yaml(cfg, nodes)?;
     let clash_yaml = serde_yaml_ng::to_string(&clash_val)?;
     util::write_text(&directory.join("clash.yaml"), &clash_yaml)?;
 

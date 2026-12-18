@@ -298,7 +298,7 @@ fn scan_aborts_when_control_probe_is_too_fast_and_restores_tun() {
 }
 
 #[test]
-fn status_check_passes_for_fresh_applied_summary_and_serving_port() {
+fn status_formats_reject_missing_content_even_with_fresh_summary_and_open_port() {
     let tmp = tempfile::tempdir().expect("临时目录");
     let listener = TcpListener::bind("127.0.0.1:0").expect("监听临时端口");
     let port = listener.local_addr().unwrap().port();
@@ -326,17 +326,23 @@ fn status_check_passes_for_fresh_applied_summary_and_serving_port() {
     );
     summary.write(&run).expect("写入摘要");
 
-    let output = binary()
-        .env("CNODES_ROOT", tmp.path())
-        .args(["status", "--check"])
-        .output()
-        .expect("启动 cnodes");
-    assert!(
-        output.status.success(),
-        "status --check 应成功：stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    for extra in [None, Some("--verbose"), Some("--json")] {
+        let output = binary()
+            .env("CNODES_ROOT", tmp.path())
+            .args(["status", "--check"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        if extra == Some("--json") {
+            let doc = String::from_utf8(output.stdout).unwrap();
+            assert!(doc.contains(r#""healthy":false"#));
+            assert!(doc.contains(r#""alerts":3"#));
+            assert!(doc.contains(r#""phone_http","controller","subscription""#));
+        } else {
+            assert!(String::from_utf8_lossy(&output.stdout).contains("手机订阅缺失"));
+        }
+    }
     drop(listener);
 }
 

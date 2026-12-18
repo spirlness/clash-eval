@@ -110,10 +110,13 @@ impl RunningServer {
             let stopped = Arc::clone(&stopped);
             let root = Arc::clone(&root);
             let token_ref = token_owned.clone();
+            let access_log = crate::util::log_target();
             workers.push(std::thread::spawn(move || {
                 while !stopped.load(Ordering::Acquire) {
                     match server.recv() {
-                        Ok(request) => handle(request, root.as_path(), token_ref.as_deref()),
+                        Ok(request) => {
+                            handle(request, root.as_path(), token_ref.as_deref(), &access_log)
+                        }
                         Err(_) => break,
                     }
                 }
@@ -191,11 +194,11 @@ fn install_ctrlc_handler(server: &Arc<Server>, stopped: &Arc<AtomicBool>) {
     });
 }
 
-fn handle(request: Request, root: &Path, token: Option<&str>) {
+fn handle(request: Request, root: &Path, token: Option<&str>, access_log: &crate::util::LogTarget) {
     let method = request.method().as_str().to_string();
     let logged_url = redact_url(request.url(), token);
     let status = if method == "GET" || method == "HEAD" {
-        serve_file(request, root, method == "HEAD", token)
+        serve_file(request, root, token)
     } else {
         let response = apply_security_headers(
             Response::from_string("501 Not Implemented").with_status_code(StatusCode(501)),
@@ -203,7 +206,7 @@ fn handle(request: Request, root: &Path, token: Option<&str>) {
         let _ = request.respond(response);
         501
     };
-    log(format!("  {method} {logged_url} -> {status}"));
+    access_log.log(format!("  {method} {logged_url} -> {status}"));
 }
 
 fn redact_url(url: &str, token: Option<&str>) -> String {
@@ -214,7 +217,12 @@ fn redact_url(url: &str, token: Option<&str>) -> String {
             Ok((tail, _)) => format!("/<token>{}", tail.replace(tok, "<token>")),
             Err(_) => "/<redacted>".to_string(),
         },
-        None => path.to_string(),
+        None => match path {
+            "/" | "/index.html" | "/clash.yaml" | "/clash-meta.yaml" | "/shadowrocket-sub.txt" => {
+                path.to_owned()
+            }
+            _ => "/<redacted>".to_owned(),
+        },
     }
 }
 
@@ -252,7 +260,7 @@ fn authorize_and_strip<'a>(
 }
 
 /// 返回状态码，便于调用方记录访问日志。
-fn serve_file(request: Request, root: &Path, head_only: bool, token: Option<&str>) -> u16 {
+fn serve_file(request: Request, root: &Path, token: Option<&str>) -> u16 {
     let raw_path = request.url().split('?').next().unwrap_or("/").to_string();
     let (internal_path, redirect_prefix) = match authorize_and_strip(&raw_path, token) {
         Ok(parts) => parts,
@@ -315,19 +323,14 @@ fn serve_file(request: Request, root: &Path, head_only: bool, token: Option<&str
             return respond_text(request, 403, "403 Forbidden");
         }
     }
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(_) => return respond_text(request, 404, "404 Not Found"),
+    let file = match std::fs::File::open(&path) {
+        Ok(file) if file.metadata().is_ok_and(|m| m.is_file()) => file,
+        _ => return respond_text(request, 404, "404 Not Found"),
     };
-    let content_type = content_type(&path);
-    let length = bytes.len();
-    let mut response = if head_only {
-        Response::from_data(Vec::new())
-            .with_header(header("Content-Type", content_type))
-            .with_header(header("Content-Length", &length.to_string()))
-    } else {
-        Response::from_data(bytes).with_header(header("Content-Type", content_type))
-    };
+    // tiny_http 自动省略 HEAD 的响应体，保留文件长度。
+    let mut response = Response::from_file(file)
+        .with_chunked_threshold(usize::MAX)
+        .with_header(header("Content-Type", content_type(&path)));
     let is_clash_sub =
         clean_rel == "clash-meta.yaml" || path.file_name() == Some(OsStr::new("clash.yaml"));
     if is_clash_sub {
@@ -389,6 +392,7 @@ mod tests {
     #[test]
     fn logs_hide_current_and_previous_tokens() {
         use super::redact_url;
+        assert_eq!(redact_url("/old/clash.yaml", None), "/<redacted>");
         assert_eq!(
             redact_url("/current/clash.yaml?token=old", Some("current")),
             "/<token>/clash.yaml"

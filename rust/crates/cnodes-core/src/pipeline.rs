@@ -153,6 +153,7 @@ fn execute(
         cp.apply,
         cfg.get_str("network.bypass_mode", "disable_tun")
     ));
+    let mut boundary = "prepare";
     let outcome = (|| -> Result<()> {
         // 上次下发若停在 pending，先恢复线上文件与旧 runtime；失败也要留下摘要。
         summary.stage(&run, "recover", || {
@@ -187,9 +188,18 @@ fn execute(
             summary.counts.pool_new = pool_info.new;
             summary.counts.pool_union = pool_info.union;
 
+            boundary = "checkpoint";
             cp.save(cfg, &run)?;
         }
         check()?;
+        boundary = "direct_prepare";
+        let record_verified = |summary: &mut ops::RunSummary, verified: &[Node]| {
+            summary.counts.verified = verified.len();
+            summary.counts.https_ok = verified
+                .iter()
+                .filter(|node| util::https_verified(node))
+                .count();
+        };
         let verified = if !cp.scanned {
             if resuming && run.file("tcp-cache.json").exists() {
                 // Failed attempts may have left a cache without a completed scan.
@@ -218,26 +228,38 @@ fn execute(
                 })?;
                 summary.counts.scanned = scanned.len();
                 cp.scanned = true;
+                boundary = "checkpoint";
                 cp.save(cfg, &run)?;
 
                 check()?;
+                boundary = "direct_restore";
                 util::log("[4/6] 真实流量验证");
-                summary.stage(&run, "verify", || {
+                let verified = summary.stage(&run, "verify", || {
                     verify::run_in_window(cfg, &run, &VerifyArgs::default(), cores, tun)
-                })
+                })?;
+                record_verified(&mut summary, &verified);
+                Ok(verified)
             })?
         } else {
             check()?;
             util::log("[4/6] 真实流量验证");
-            summary.stage(&run, "verify", || {
-                verify::run(cfg, &run, &VerifyArgs::default())
+            boundary = "direct_prepare";
+            let verify_started = std::time::Instant::now();
+            verify::run_for_maintain(cfg, &run, |step| match step {
+                verify::MaintainStep::Prepared => boundary = "verify",
+                verify::MaintainStep::Verified(verified) => {
+                    record_verified(&mut summary, verified);
+                    summary.stages.push(ops::StageRecord {
+                        name: "verify".into(),
+                        status: "success".into(),
+                        duration_ms: verify_started.elapsed().as_millis() as u64,
+                        error: None,
+                    });
+                    boundary = "direct_restore";
+                }
             })?
         };
-        summary.counts.verified = verified.len();
-        summary.counts.https_ok = verified
-            .iter()
-            .filter(|node| util::https_verified(node))
-            .count();
+        boundary = "publish";
 
         check()?;
         util::log("[5/6] 手机端产物");
@@ -251,6 +273,7 @@ fn execute(
                         .preview
                         .then(|| run.file("phone-preview").to_string_lossy().into_owned()),
                 },
+                &verified,
                 check,
             )
         })?;
@@ -272,6 +295,7 @@ fn execute(
                     apply: cp.apply,
                     no_prune: false,
                 },
+                &verified,
                 check,
             )
             .map(|_| ())
@@ -281,6 +305,12 @@ fn execute(
 
     if let Err(err) = outcome {
         if summary.finished_at.is_none() {
+            summary.failed_stage = Some(
+                summary
+                    .current_stage
+                    .clone()
+                    .unwrap_or_else(|| boundary.into()),
+            );
             summary.finish(&run, "failed", Some(format!("{err:#}")), false);
         }
         if let Err(write) = summary.write(&run) {

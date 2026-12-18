@@ -910,6 +910,12 @@ fn domain_ok(host: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+// 保持解析器原有的 Python 分类语义，连接目标另外要求单播。
+pub(crate) fn public_endpoint(address: IpAddr) -> bool {
+    let address = address.to_canonical();
+    !address.is_multicast() && ip_is_global(address)
+}
+
 fn ip_is_global(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(v4) => ipv4_global(v4),

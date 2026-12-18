@@ -468,8 +468,53 @@ struct DetectedAdapter {
 }
 
 #[cfg(windows)]
-fn enumerate_adapters() -> Vec<DetectedAdapter> {
+type Adapter = windows_sys::Win32::NetworkManagement::IpHelper::IP_ADAPTER_ADDRESSES_LH;
+
+#[cfg(windows)]
+fn adapter_buffer(
+    mut query: impl FnMut(*mut Adapter, &mut u32) -> u32,
+) -> Option<Vec<std::mem::MaybeUninit<Adapter>>> {
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    let mut bytes = 16 * 1024u32;
+    for _ in 0..3 {
+        let count = (bytes as usize).div_ceil(std::mem::size_of::<Adapter>());
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(count).ok()?;
+        buf.resize_with(count, std::mem::MaybeUninit::<Adapter>::zeroed);
+        match query(buf.as_mut_ptr().cast(), &mut bytes) {
+            NO_ERROR => return Some(buf),
+            ERROR_BUFFER_OVERFLOW if bytes > 0 => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+#[test]
+fn adapter_query_requires_success() {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, NO_ERROR};
+    let mut n = 0;
+    assert!(adapter_buffer(|ptr, len| {
+        assert!(ptr.is_aligned());
+        n += 1;
+        *len += 512;
+        ERROR_BUFFER_OVERFLOW
+    })
+    .is_none());
+    assert_eq!(n, 3);
+    assert!(adapter_buffer(|_, _| ERROR_NO_DATA).is_none());
+    assert!(adapter_buffer(|_, len| if *len == 16384 {
+        *len += 1;
+        ERROR_BUFFER_OVERFLOW
+    } else {
+        NO_ERROR
+    })
+    .is_some());
+}
+
+#[cfg(windows)]
+fn enumerate_adapters() -> Vec<DetectedAdapter> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, IF_TYPE_ETHERNET_CSMACD,
         IF_TYPE_IEEE80211, IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
@@ -500,27 +545,18 @@ fn enumerate_adapters() -> Vec<DetectedAdapter> {
         Some(String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned())
     }
 
-    let mut buf_len: u32 = 16 * 1024;
-    let mut buf: Vec<u8> = vec![0; buf_len as usize];
-    for _ in 0..3 {
-        let rc = unsafe {
-            GetAdaptersAddresses(
-                u32::from(AF_INET),
-                GAA_FLAG_INCLUDE_GATEWAYS,
-                std::ptr::null(),
-                buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
-                &mut buf_len,
-            )
-        };
-        if rc == NO_ERROR {
-            break;
-        }
-        if rc == ERROR_BUFFER_OVERFLOW && buf_len > 0 {
-            buf.resize(buf_len as usize, 0);
-            continue;
-        }
+    // 仅成功时遍历系统填充的链表。缓冲区按 Adapter 对齐且在整个遍历期间不移动。
+    let Some(buf) = adapter_buffer(|ptr, len| unsafe {
+        GetAdaptersAddresses(
+            u32::from(AF_INET),
+            GAA_FLAG_INCLUDE_GATEWAYS,
+            std::ptr::null(),
+            ptr,
+            len,
+        )
+    }) else {
         return Vec::new();
-    }
+    };
 
     let mut out = Vec::new();
     let mut cur = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();

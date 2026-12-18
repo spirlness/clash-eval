@@ -34,6 +34,17 @@ pub fn port_open(port: u16) -> bool {
 
 /// `status` 子命令：打印运行目录、订阅、控制器与手机端状态。
 pub fn run(cfg: &Config, args: &StatusArgs) -> Result<()> {
+    report(cfg, args.check, false, false)
+}
+
+fn print_status(
+    cfg: &Config,
+    health: &ops::HealthReport,
+    listening: bool,
+    http: bool,
+    subscription: Result<(PathBuf, usize, String)>,
+    controller: Result<(String, String, Option<String>)>,
+) -> Result<()> {
     log("== 运行目录 ==");
     let runs = list_runs(cfg);
     if runs.is_empty() {
@@ -78,7 +89,7 @@ pub fn run(cfg: &Config, args: &StatusArgs) -> Result<()> {
     }
 
     log("== 电脑订阅 ==");
-    match subscription_summary(cfg) {
+    match subscription {
         Ok((path, proxies, groups)) => {
             log(format!("  {}", path.display()));
             log(format!("  节点 {proxies}，分组 {groups}"));
@@ -87,7 +98,7 @@ pub fn run(cfg: &Config, args: &StatusArgs) -> Result<()> {
     }
 
     log("== Clash 控制面 ==");
-    match clash_summary(cfg) {
+    match controller {
         Ok((mode, tun, global)) => {
             log(format!("  mode={mode}  tun={tun}"));
             if let Some(now) = global {
@@ -117,21 +128,14 @@ pub fn run(cfg: &Config, args: &StatusArgs) -> Result<()> {
     let port = cfg
         .get_i64("phone.port", DEFAULT_PHONE_PORT)
         .clamp(0, i64::from(u16::MAX)) as u16;
-    let listening = port_open(port);
+
     log(format!(
         "  端口 {port}：{}",
         if listening { "监听中" } else { "未监听" }
     ));
 
     log("== 无人值守 ==");
-    let mut health = ops::health(cfg, listening)?;
-    if listening && active.join("shadowrocket-sub.txt").exists() {
-        let ok = phone_http(cfg).unwrap_or(false);
-        log(format!("  HTTP 内容与活动版本一致 {ok}"));
-        if !ok {
-            health.alerts.push("手机订阅 HTTP 内容异常".into())
-        }
-    }
+    log(format!("  HTTP 内容与活动版本一致 {http}"));
     if let Some((name, summary)) = health.latest.as_ref() {
         log(format!(
             "  最近维护 {}：{}，{}",
@@ -166,9 +170,6 @@ pub fn run(cfg: &Config, args: &StatusArgs) -> Result<()> {
         for alert in &health.alerts {
             log(format!("  !! {alert}"));
         }
-    }
-    if args.check && !health.healthy() {
-        bail!("无人值守健康检查失败（{} 项）", health.alerts.len());
     }
     Ok(())
 }
@@ -316,10 +317,26 @@ pub fn phone_http(cfg: &Config) -> Result<bool> {
     Ok(body == expected)
 }
 pub fn report(cfg: &Config, check: bool, json_mode: bool, verbose: bool) -> Result<()> {
-    let report = ops::health(cfg, port_open(cfg.get_i64("phone.port", 59192) as u16))?;
-    let http = phone_http(cfg).unwrap_or(false);
-    let controller = clash_summary(cfg).ok();
-    let ok = report.healthy() && http && controller.is_some() && subscription_summary(cfg).is_ok();
+    let listening = port_open(cfg.get_i64("phone.port", 59192) as u16);
+    let mut report = ops::health(cfg, listening)?;
+    let http = listening && phone_http(cfg).unwrap_or(false);
+    let controller = clash_summary(cfg);
+    let subscription = subscription_summary(cfg);
+    let mut reasons = Vec::new();
+    if !report.healthy() {
+        reasons.push("maintenance_or_port");
+    }
+    for (failed, code, message) in [
+        (!http, "phone_http", "手机订阅缺失或 HTTP 内容异常"),
+        (controller.is_err(), "controller", "控制器不可达或响应异常"),
+        (subscription.is_err(), "subscription", "电脑订阅读取失败"),
+    ] {
+        if failed {
+            report.alerts.push(message.to_owned());
+            reasons.push(code);
+        }
+    }
+    let ok = report.healthy();
     if json_mode {
         let latest = report.latest.map(|(name, s)| {
             let stages = s
@@ -338,12 +355,12 @@ pub fn report(cfg: &Config, check: bool, json_mode: bool, verbose: bool) -> Resu
             })
         });
         let snapshot = serde_json::json!({
-            "healthy":ok,"phone_http":http,"controller":controller.is_some(),
+            "healthy":ok,"phone_http":http,"controller":controller.is_ok(),"reasons":reasons,
             "latest":latest,"alerts":report.alerts.len()
         });
         println!("{snapshot}");
     } else {
-        run(cfg, &StatusArgs { check: false })?;
+        print_status(cfg, &report, listening, http, subscription, controller)?;
         if verbose {
             history(cfg, 5)?;
         }

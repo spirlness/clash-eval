@@ -66,6 +66,11 @@ function Invoke-MenuAction {
             & $cnodesCmd resume --apply | Out-Host
             return $LASTEXITCODE
         }
+        '8' {
+            Write-Host '>> 执行 cnodes resume（不下发电脑）'
+            & $cnodesCmd resume | Out-Host
+            return $LASTEXITCODE
+        }
         '6' {
             Write-Host ''
             Write-Host '>> 执行: cnodes history --last 5 & doctor'
@@ -138,6 +143,7 @@ while ($true) {
     Write-Host '  [5] 续跑上次未完成维护（含下发电脑端）'
     Write-Host '  [6] 查看最近 5 次历史与环境自检'
     Write-Host '  [7] 自动旁路维护并下发（必要时临时关闭 TUN）'
+    Write-Host '  [8] 续跑手机更新或预览（不下发电脑）'
     Write-Host '  [I] 自动探测并初始化本机配置 (cnodes init)'
     if (-not $hasBin) {
         Write-Host '  [B] 编译正式版 Release 二进制'
@@ -145,10 +151,10 @@ while ($true) {
     Write-Host '  [0] 退出'
     Write-Host '============================================================'
 
-    $inputChoice = Read-Host '请输入选项编号并回车（直接回车默认 [1]）'
+    $inputChoice = Read-Host '请输入选项编号并回车（直接回车刷新菜单）'
     if ($null -eq $inputChoice) { break }
     $trimmed = $inputChoice.Trim()
-    if ($trimmed -eq '') { $trimmed = '1' }
+    if ($trimmed -eq '') { continue }
     if ($trimmed -eq '0') { break }
 
     $rc = Invoke-MenuAction -Choice $trimmed

@@ -9,7 +9,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cnodes_core::config;
 use cnodes_core::net;
@@ -212,14 +212,6 @@ impl LocalListener {
 
     fn connection_count(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
-    }
-
-    /// 等待后台接受线程把内核 backlog 里的连接计入统计。
-    fn wait_for_connections(&self, expected: usize) {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while self.connection_count() < expected && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
     }
 }
 
@@ -491,32 +483,14 @@ fn control_probe_does_not_panic_on_closed_port() {
 }
 
 #[test]
-fn tcp_probe_returns_ip_and_min_latency() {
+fn tcp_probe_rejects_non_public_listener() {
     let listener = LocalListener::start();
     let node = json!({"server": "127.0.0.1", "port": listener.address.port()})
         .as_object()
         .expect("node should be an object")
         .clone();
-    let (ip, ms) = net::tcp_probe(&node, Duration::from_secs(1)).expect("probe a live listener");
-    assert_eq!(ip, "127.0.0.1");
-    assert!(ms >= 0);
-    listener.wait_for_connections(2);
-    assert_eq!(
-        listener.connection_count(),
-        2,
-        "tcp_probe should connect twice"
-    );
-
-    // Reserve the port until the assertion completes, without listening on it.
-    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    socket.bind(&addr.into()).unwrap();
-    let closed = socket.local_addr().unwrap().as_socket().unwrap();
-    let node = json!({"server": "127.0.0.1", "port": closed.port()})
-        .as_object()
-        .expect("node should be an object")
-        .clone();
-    assert!(net::tcp_probe(&node, Duration::from_millis(200)).is_none());
+    assert!(net::tcp_probe(&node, Duration::from_secs(1)).is_none());
+    assert_eq!(listener.connection_count(), 0);
 }
 
 #[test]

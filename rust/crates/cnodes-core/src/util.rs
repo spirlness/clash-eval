@@ -2,7 +2,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
@@ -11,42 +11,103 @@ use serde_json::{Map, Value};
 
 use crate::types::Node;
 
-static LOG_FILE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
-
-fn log_file() -> &'static Mutex<Option<PathBuf>> {
-    LOG_FILE.get_or_init(|| Mutex::new(None))
+#[derive(Default, Clone)]
+pub(crate) struct LogTarget(Option<Arc<Mutex<LogWriter>>>);
+struct LogWriter {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    bytes: u64,
+    limit: Option<u64>,
 }
-
-/// 设置日志文件；传 `None` 关闭文件日志。
+impl LogWriter {
+    fn append(&mut self, line: &str) -> std::io::Result<()> {
+        if self
+            .limit
+            .is_some_and(|limit| self.bytes > 0 && self.bytes + line.len() as u64 > limit)
+        {
+            self.file.take();
+            let backup = self.path.with_extension("log.1");
+            match std::fs::remove_file(&backup) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+            std::fs::rename(&self.path, &backup)?;
+            self.bytes = 0;
+        }
+        if self.file.is_none() {
+            self.file = Some(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?,
+            );
+        }
+        self.file.as_mut().unwrap().write_all(line.as_bytes())?;
+        self.bytes += line.len() as u64;
+        Ok(())
+    }
+}
+static LOG_FILE: Mutex<LogTarget> = Mutex::new(LogTarget(None));
+pub(crate) fn log_target() -> LogTarget {
+    LOG_FILE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+pub(crate) fn set_target(target: LogTarget) {
+    *LOG_FILE.lock().unwrap_or_else(|e| e.into_inner()) = target;
+}
 pub fn set_log(path: Option<&Path>) {
-    let chosen = path.map(|p| p.to_path_buf());
-    if let Some(p) = &chosen {
+    let writer = path.map(|p| {
         if let Some(parent) = p.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-    }
-    *log_file().lock().unwrap_or_else(|e| e.into_inner()) = chosen;
+        Arc::new(Mutex::new(LogWriter {
+            path: p.into(),
+            file: None,
+            bytes: p.metadata().map(|m| m.len()).unwrap_or(0),
+            limit: (p.file_name() == Some(std::ffi::OsStr::new("daemon.log")))
+                .then_some(5 * 1024 * 1024),
+        }))
+    });
+    set_target(LogTarget(writer));
 }
-
-/// 打印一行带时间戳的日志，并追加到日志文件。
-pub fn log(msg: impl AsRef<str>) {
-    let line = format!(
-        "[{}] {}",
-        chrono::Local::now().format("%H:%M:%S"),
-        msg.as_ref()
-    );
-    println!("{line}");
-    let _ = std::io::stdout().flush();
-    let guard = log_file().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(path) = guard.as_ref() {
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            let _ = writeln!(file, "{line}");
+impl LogTarget {
+    pub(crate) fn log(&self, msg: impl AsRef<str>) {
+        let line = format!(
+            "[{}] {}\n",
+            chrono::Local::now().format("%H:%M:%S"),
+            msg.as_ref()
+        );
+        print!("{line}");
+        if let Some(writer) = &self.0 {
+            let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+            if writer.append(&line).is_err() {
+                writer.file = None;
+            }
         }
     }
+}
+pub fn log(msg: impl AsRef<str>) {
+    log_target().log(msg)
+}
+
+#[test]
+fn log_rotates_during_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.log");
+    let mut w = LogWriter {
+        path: path.clone(),
+        file: None,
+        bytes: 0,
+        limit: Some(4),
+    };
+    w.append("1234").unwrap();
+    std::fs::write(path.with_extension("log.1"), b"old").unwrap();
+    w.append("5").unwrap();
+    assert_eq!(
+        std::fs::read(path.with_extension("log.1")).unwrap(),
+        b"1234"
+    );
+    assert_eq!(std::fs::read(path).unwrap(), b"5");
 }
 
 pub fn now_tag() -> String {
@@ -176,14 +237,38 @@ pub fn yaml_text(obj: &Value) -> Result<String> {
     let mut quotes: Vec<(String, String)> = Vec::new();
     quote_ambiguous_strings(&mut prepared, &nonce, &mut quotes);
 
-    let mut text = serde_yaml_ng::to_string(&prepared)?;
-    for (token, quoted) in quotes {
-        if text.matches(&token).count() != 1 {
-            bail!("YAML 引号占位符冲突：{token}");
-        }
-        text = text.replace(&token, &quoted);
+    let text = serde_yaml_ng::to_string(&prepared)?;
+    if quotes.is_empty() {
+        return Ok(text);
     }
-    Ok(text)
+    restore_quotes(&text, &nonce, quotes)
+}
+
+fn restore_quotes(text: &str, nonce: &str, mut quotes: Vec<(String, String)>) -> Result<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut tail = text;
+    let mut count = 0;
+    while let Some(pos) = tail.find(nonce) {
+        out.push_str(&tail[..pos]);
+        tail = &tail[pos..];
+        let index = tail
+            .get(nonce.len() + 1..nonce.len() + 17)
+            .and_then(|s| usize::from_str_radix(s, 16).ok())
+            .context("YAML 引号占位符格式错误")?;
+        let (token, quoted) = quotes.get_mut(index).context("YAML 引号占位符越界")?;
+        if quoted.is_empty() || !tail.starts_with(token.as_str()) {
+            bail!("YAML 引号占位符冲突");
+        }
+        out.push_str(quoted);
+        quoted.clear();
+        count += 1;
+        tail = &tail[token.len()..];
+    }
+    if count != quotes.len() {
+        bail!("YAML 引号占位符缺失");
+    }
+    out.push_str(tail);
+    Ok(out)
 }
 
 /// 递归把 YAML 1.1 会解析成非字符串的字符串值/键替换成占位符。
@@ -220,7 +305,7 @@ fn quote_ambiguous_strings(value: &mut Value, nonce: &str, quotes: &mut Vec<(Str
 /// 索引补零到固定宽度：令牌之间互不为前缀，避免回填阶段 `_1` 误匹配
 /// `_10`/`_11` 等造成的"占位符冲突"误报（回填要求每个令牌恰好出现一次）。
 fn push_quote(nonce: &str, quotes: &mut Vec<(String, String)>, text: &str) -> String {
-    let token = format!("{nonce}_{:06}", quotes.len());
+    let token = format!("{nonce}_{:016x}", quotes.len());
     quotes.push((token.clone(), format!("'{}'", text.replace('\'', "''"))));
     token
 }
@@ -535,4 +620,16 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
     }
+}
+
+#[test]
+fn yaml_quotes_are_single_use_and_preserve_types() {
+    let mut q = Vec::new();
+    let t = push_quote("nonce", &mut q, "off");
+    assert!(restore_quotes(&t.repeat(2), "nonce", q.clone()).is_err());
+    assert!(restore_quotes("", "nonce", q).is_err());
+    let value = serde_json::json!({"off":["off","off","yes","001","测试","a'b",false,1]});
+    let text = yaml_text(&value).unwrap();
+    assert_eq!(text.matches("'off'").count(), 3);
+    assert_eq!(serde_yaml_ng::from_str::<Value>(&text).unwrap(), value);
 }

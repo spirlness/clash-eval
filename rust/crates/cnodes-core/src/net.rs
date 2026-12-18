@@ -190,6 +190,20 @@ pub(crate) fn tcp_probe_timed(node: &Node, timeout: Duration, dns: &DnsCache) ->
     }
 }
 
+pub(crate) fn effective_tcp_workers(workers: usize, count: usize) -> usize {
+    let cap = if cfg!(windows) { 256 } else { 1024 };
+    workers.clamp(1, cap).min(count)
+}
+#[test]
+fn tcp_budget_honors_user_limit() {
+    assert_eq!(effective_tcp_workers(1, 400), 1);
+    assert_eq!(effective_tcp_workers(64, 30), 30);
+    assert_eq!(
+        effective_tcp_workers(1024, 1024),
+        if cfg!(windows) { 256 } else { 1024 }
+    );
+}
+
 /// 批量并发 TCP 探活：先并发完成 DNS 解析，再通过非阻塞事件循环批量探测端口连通性。
 pub(crate) fn tcp_probe_batch<'a>(
     todo: &[(&'a str, &Node)],
@@ -324,7 +338,7 @@ fn connect_batch(
         .filter_map(|(idx, target)| target.map(|_| idx))
         .rev()
         .collect();
-    let max_inflight = workers.clamp(64, 256);
+    let max_inflight = effective_tcp_workers(workers, targets.len());
     let mut inflight: Vec<Inflight> = Vec::with_capacity(max_inflight.min(queue.len()));
 
     let finish = |out: &mut [(Option<(String, i64)>, Duration)],
@@ -506,13 +520,19 @@ pub(crate) fn has_fake_dns(nodes: &[&Node], dns: &DnsCache, workers: usize) -> R
         .build()?;
     Ok(pool.install(|| {
         nodes.par_iter().any(|node| {
-            resolve_tcp_target(node, dns)
+            lookup_target(node, dns)
                 .is_some_and(|addr| matches!(addr.ip().octets(), [198, 18 | 19, _, _]))
         })
     }))
 }
 
-fn resolve_tcp_target(node: &Node, dns: &DnsCache) -> Option<SocketAddrV4> {
+pub(crate) fn resolve_tcp_target(node: &Node, dns: &DnsCache) -> Option<SocketAddrV4> {
+    lookup_target(node, dns)
+        .filter(|addr| crate::parsing::public_endpoint((*addr.ip()).into()) && addr.port() != 0)
+}
+
+// Fake-IP 检测需要原始解析结果，发起连接前必须通过上面的公网检查。
+fn lookup_target(node: &Node, dns: &DnsCache) -> Option<SocketAddrV4> {
     let host = node
         .get("server")
         .map(util::value_string)
@@ -536,8 +556,9 @@ fn resolve_tcp_target(node: &Node, dns: &DnsCache) -> Option<SocketAddrV4> {
                 SocketAddr::V6(_) => None,
             })
         });
-    dns.lock().ok()?.insert(host, ip);
-    ip.map(|ip| SocketAddrV4::new(ip, port))
+    // 同一域名的并发查询以首先写入的结果为准。
+    let cached = *dns.lock().ok()?.entry(host).or_insert(ip);
+    cached.map(|ip| SocketAddrV4::new(ip, port))
 }
 
 fn connect_twice(target: SocketAddrV4, timeout: Duration) -> Option<(String, i64)> {
@@ -591,7 +612,26 @@ pub(crate) fn download_limit(cfg: &Config) -> Result<u64> {
     size_limit(cfg, "fetch.max_download_bytes", 8 * 1024 * 1024)
 }
 
-/// 复用同一批次的代理与直连 HTTP 客户端，减少反复初始化 TLS 上下文并限制连接握手超时。
+fn fetch_timeout(cfg: &Config) -> Duration {
+    Duration::try_from_secs_f64(cfg.get_f64("fetch.timeout", 30.0))
+        .unwrap_or(Duration::from_secs(30))
+        .max(Duration::from_nanos(1))
+}
+
+#[test]
+fn fractional_fetch_timeout() {
+    let mut cfg = Config {
+        data: crate::config::defaults(),
+        root: Default::default(),
+        source: None,
+    };
+    for (seconds, ms) in [(0.5, 500), (1.9, 1900), (30.0, 30000)] {
+        cfg.data["fetch"]["timeout"] = serde_json::json!(seconds);
+        crate::config::validate(&cfg).unwrap();
+        assert_eq!(fetch_timeout(&cfg), Duration::from_millis(ms));
+    }
+}
+
 pub(crate) struct FetchClients {
     order: Vec<(&'static str, std::result::Result<Client, String>)>,
 }
@@ -600,10 +640,7 @@ impl FetchClients {
     pub(crate) fn new(cfg: &Config, timeout: Option<Duration>) -> Self {
         let timeout = match timeout {
             Some(value) if !value.is_zero() => value,
-            _ => {
-                // Python: `timeout or int(cfg.get("fetch.timeout", 30))`
-                Duration::from_secs(cfg.get_i64("fetch.timeout", 30).max(0) as u64)
-            }
+            _ => fetch_timeout(cfg),
         };
         let proxy = cfg
             .get("network.proxy")
@@ -791,6 +828,32 @@ mod tests {
     }
 
     #[test]
+    fn public_check_applies_to_both_literals_and_cache_hits() {
+        for host in ["::1", "ff02::1", "::ffff:224.0.0.1", "::ffff:127.0.0.1"] {
+            assert!(!crate::parsing::public_endpoint(host.parse().unwrap()));
+        }
+        let dns = DnsCache::default();
+        let mut node: Node =
+            serde_json::from_value(json!({"server":"a.example","port":443})).unwrap();
+        for (ip, allowed) in [
+            ("127.0.0.1", false),
+            ("10.0.0.1", false),
+            ("169.254.1.2", false),
+            ("198.19.1.2", false),
+            ("224.0.0.1", false),
+            ("8.8.4.4", true),
+        ] {
+            dns.lock()
+                .unwrap()
+                .insert("a.example".into(), Some(ip.parse().unwrap()));
+            for host in [ip, "a.example"] {
+                node.insert("server".into(), json!(host));
+                assert_eq!(resolve_tcp_target(&node, &dns).is_some(), allowed);
+            }
+        }
+    }
+
+    #[test]
     fn tcp_probe_batch_handles_live_and_closed_ports() {
         use std::net::TcpListener;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -808,45 +871,25 @@ mod tests {
             }
         });
 
-        let live_node = json!({"server": "127.0.0.1", "port": live_port})
-            .as_object()
-            .unwrap()
-            .clone();
-
         let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         socket.bind(&addr.into()).unwrap();
         let closed_port = socket.local_addr().unwrap().as_socket().unwrap().port();
-        let dead_node = json!({"server": "127.0.0.1", "port": closed_port})
-            .as_object()
-            .unwrap()
-            .clone();
-        let bad_node = json!({"server": "", "port": 443})
-            .as_object()
-            .unwrap()
-            .clone();
-
-        let dns = DnsCache::default();
-        let done = AtomicUsize::new(0);
-        let todo = vec![
-            ("live", &live_node),
-            ("dead", &dead_node),
-            ("bad", &bad_node),
+        // 只在连接器层注入回环地址，不为生产地址策略设置例外。
+        let endpoints = [
+            Some(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, live_port)),
+            Some(SocketAddrV4::new(
+                std::net::Ipv4Addr::LOCALHOST,
+                closed_port,
+            )),
         ];
-        let results = tcp_probe_batch(&todo, Duration::from_millis(250), &dns, 8, &|| {
+        let done = AtomicUsize::new(0);
+        let results = connect_batch(&endpoints, Duration::from_millis(250), 8, None, &|| {
             done.fetch_add(1, Ordering::SeqCst);
         });
-        assert_eq!(done.load(Ordering::SeqCst), 3);
-        assert_eq!(results.len(), 3);
-        let (ip, ms) = results[0]
-            .1
-            .connected
-            .clone()
-            .expect("live port should succeed");
-        assert_eq!(ip, "127.0.0.1");
-        assert!(ms >= 0);
-        assert!(results[1].1.connected.is_none());
-        assert!(results[2].1.connected.is_none());
+        assert_eq!(done.load(Ordering::SeqCst), 2);
+        assert!(results[0].0.is_some());
+        assert!(results[1].0.is_none());
         accept_thread.join().unwrap();
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }

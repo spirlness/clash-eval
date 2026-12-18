@@ -416,12 +416,20 @@ pub struct TempCore {
     dropped: Vec<String>,
     path: PathBuf,
     log_path: PathBuf,
+    control: CoreClient,
+    pins: std::collections::HashMap<String, String>,
+    log_handle: Option<File>,
+    _private_home: Option<tempfile::TempDir>,
+}
+
+// 请求句柄不持有槽位锁。只有 TempCore 负责结束进程。
+#[derive(Clone)]
+pub(crate) struct CoreClient {
     port: i64,
     secret: String,
     client: reqwest::blocking::Client,
     proc: Option<Arc<Mutex<Child>>>,
-    log_handle: Option<File>,
-    _private_home: Option<tempfile::TempDir>,
+    test_url: String,
 }
 
 impl TempCore {
@@ -450,10 +458,14 @@ impl TempCore {
             dropped: Vec::new(),
             path: workdir.join(format!("core-{tag}.yaml")),
             log_path: log_path.to_path_buf(),
-            port: cfg.get_i64("temp_core.port", 9099),
-            secret,
-            client,
-            proc: None,
+            pins: Default::default(),
+            control: CoreClient {
+                port: cfg.get_i64("temp_core.port", 9099),
+                secret,
+                client,
+                proc: None,
+                test_url: cfg.get_str("clash.test_url", "https://www.gstatic.com/generate_204"),
+            },
             log_handle: None,
             _private_home: None,
         };
@@ -546,6 +558,77 @@ impl TempCore {
         Ok(core)
     }
 
+    // 只修改临时配置，保留节点原始连接身份用于去重、复测和下发。
+    pub(crate) fn restrict_endpoints(
+        &mut self,
+        dns: &crate::net::DnsCache,
+        tun: &crate::tun::TunGuard,
+    ) -> Result<()> {
+        use rayon::prelude::*;
+        let approved: Vec<_> =
+            self.nodes
+                .par_iter()
+                .map(|node| {
+                    tun.ensure_active()?;
+                    let Some(host) = crate::util::nstr(node, "server") else {
+                        return Ok(None);
+                    };
+                    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                        return Ok(crate::parsing::public_endpoint(ip).then_some(ip));
+                    }
+                    Ok(crate::net::resolve_tcp_target(node, dns)
+                        .map(|a| std::net::IpAddr::V4(*a.ip())))
+                })
+                .collect::<Result<_>>()?;
+        let mut resolved = approved.into_iter();
+        self.nodes.retain(|node| {
+            let Some(ip) = resolved.next().expect("一条节点对应一次检查") else {
+                self.dropped
+                    .push(crate::util::nstr_or(node, "name", "").to_owned());
+                return false;
+            };
+            let host = crate::util::nstr_or(node, "server", "");
+            if host.parse::<std::net::IpAddr>().is_err() {
+                self.pins.insert(host.to_owned(), ip.to_string());
+            }
+            true
+        });
+        tun.ensure_active()
+    }
+
+    fn runtime_config(&self) -> Value {
+        let mut config = build_config_with_secret(&self.cfg, &self.nodes, &self.control.secret);
+        if !self.pins.is_empty() {
+            for node in config["proxies"].as_array_mut().expect("proxies 数组") {
+                let Some((host, ip)) = node["server"]
+                    .as_str()
+                    .and_then(|s| self.pins.get_key_value(s))
+                else {
+                    continue;
+                };
+                let key = match node["type"].as_str() {
+                    Some("vmess" | "vless") => "servername",
+                    Some("trojan" | "hysteria2" | "tuic") => "sni",
+                    _ => "",
+                };
+                if !key.is_empty() && node[key].as_str().is_none_or(str::is_empty) {
+                    node[key] = json!(host);
+                }
+                if node["network"] == "ws"
+                    && node["ws-opts"]["headers"]["Host"].is_null()
+                    && node["ws-opts"]["headers"]["host"].is_null()
+                    && (node["ws-opts"].is_null() || node["ws-opts"].is_object())
+                    && (node["ws-opts"]["headers"].is_null()
+                        || node["ws-opts"]["headers"].is_object())
+                {
+                    node["ws-opts"]["headers"]["Host"] = json!(host);
+                }
+                node["server"] = json!(ip);
+            }
+        }
+        config
+    }
+
     /// `-t` 循环剔除内核拒绝的节点。
     pub fn prepare(&mut self) -> Result<()> {
         self.prepare_while(|| Ok(()))
@@ -558,10 +641,7 @@ impl TempCore {
             if self.nodes.is_empty() {
                 bail!("没有可用的候选节点");
             }
-            dump_yaml(
-                &self.path,
-                &build_config_with_secret(&self.cfg, &self.nodes, &self.secret),
-            )?;
+            dump_yaml(&self.path, &self.runtime_config())?;
             let (ok, msg) = config_test(
                 &self.cfg,
                 &self.path,
@@ -589,11 +669,11 @@ impl TempCore {
 
     /// 启动内核并轮询 `/version`。
     pub fn start(&mut self) -> Result<()> {
-        ensure_ports_available(self.port, self.cfg.get_i64("temp_core.mixed_port", 7893))?;
-        dump_yaml(
-            &self.path,
-            &build_config_with_secret(&self.cfg, &self.nodes, &self.secret),
+        ensure_ports_available(
+            self.control.port,
+            self.cfg.get_i64("temp_core.mixed_port", 7893),
         )?;
+        dump_yaml(&self.path, &self.runtime_config())?;
         let handle = File::create(&self.log_path)
             .with_context(|| format!("无法写入内核日志 {}", self.log_path.display()))?;
         let out = handle.try_clone().context("无法复制内核日志句柄")?;
@@ -617,11 +697,11 @@ impl TempCore {
             .spawn()
             .with_context(|| format!("无法启动临时内核 {exe}"))?;
         self.log_handle = Some(handle);
-        self.proc = Some(Arc::new(Mutex::new(child)));
+        self.control.proc = Some(Arc::new(Mutex::new(child)));
 
         for _ in 0..START_POLLS {
             std::thread::sleep(START_POLL_INTERVAL);
-            let exited = match self.proc.as_ref() {
+            let exited = match self.control.proc.as_ref() {
                 Some(proc) => matches!(
                     proc.lock()
                         .unwrap_or_else(|err| err.into_inner())
@@ -649,6 +729,57 @@ impl TempCore {
         bail!("临时内核启动失败：\n{tail}")
     }
 
+    pub(crate) fn control(&self) -> CoreClient {
+        self.control.clone()
+    }
+    pub fn api(
+        &self,
+        path: &str,
+        method: &str,
+        body: Option<&Value>,
+        timeout: Option<Duration>,
+    ) -> Result<String> {
+        self.control.api(path, method, body, timeout)
+    }
+    pub fn delay(&self, name: &str, rounds: usize, timeout_ms: u64) -> (Vec<i64>, i64) {
+        self.control.delay(name, rounds, timeout_ms, || true)
+    }
+
+    /// 停止内核并关闭日志句柄。
+    pub fn close(&mut self) {
+        if let Some(proc) = self.control.proc.take() {
+            let mut child = proc.lock().unwrap_or_else(|err| err.into_inner());
+            let _ = child.kill();
+            let _ = wait_briefly(&mut child, CLOSE_WAIT);
+        }
+        self.log_handle = None;
+    }
+
+    /// 返回本次子进程 PID，供调用方记录和诊断；不用于查找或终止其他进程。
+    pub fn pid(&self) -> Option<u32> {
+        self.control
+            .proc
+            .as_ref()
+            .map(|proc| proc.lock().unwrap_or_else(|err| err.into_inner()).id())
+    }
+
+    /// 剔除后实际可用的节点。
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    /// 被内核剔除的节点名称。
+    pub fn dropped(&self) -> &[String] {
+        &self.dropped
+    }
+
+    /// 当前实例使用的临时控制器密钥。
+    pub fn secret(&self) -> &str {
+        &self.control.secret
+    }
+}
+
+impl CoreClient {
     fn ensure_running(&self) -> Result<u32> {
         let proc = self
             .proc
@@ -702,17 +833,24 @@ impl TempCore {
     }
 
     /// 多轮延迟测试，返回（各轮结果，最小正值或 -1）。
-    pub fn delay(&self, name: &str, rounds: usize, timeout_ms: u64) -> (Vec<i64>, i64) {
+    pub fn delay(
+        &self,
+        name: &str,
+        rounds: usize,
+        timeout_ms: u64,
+        active: impl Fn() -> bool,
+    ) -> (Vec<i64>, i64) {
         let quoted_name = utf8_percent_encode(name, QUOTE_SET).to_string();
-        let test_url = self
-            .cfg
-            .get_str("clash.test_url", "https://www.gstatic.com/generate_204");
-        let quoted_url = utf8_percent_encode(&test_url, QUOTE_SET).to_string();
+        let test_url = self.test_url.as_str();
+        let quoted_url = utf8_percent_encode(test_url, QUOTE_SET).to_string();
         let path = format!("/proxies/{quoted_name}/delay?timeout={timeout_ms}&url={quoted_url}");
         // Python: timeout = timeout_ms / 1000 + 6（秒）。
         let request_timeout = Duration::from_millis(timeout_ms.saturating_add(6000));
         let mut results: Vec<i64> = Vec::with_capacity(rounds);
         for _ in 0..rounds {
+            if !active() {
+                break;
+            }
             let delay = match self.api(&path, "GET", None, Some(request_timeout)) {
                 Ok(text) => serde_json::from_str::<Value>(&text)
                     .ok()
@@ -725,40 +863,7 @@ impl TempCore {
         let best = results.iter().copied().filter(|value| *value > 0).min();
         (results, best.unwrap_or(-1))
     }
-
-    /// 停止内核并关闭日志句柄。
-    pub fn close(&mut self) {
-        if let Some(proc) = self.proc.take() {
-            let mut child = proc.lock().unwrap_or_else(|err| err.into_inner());
-            let _ = child.kill();
-            let _ = wait_briefly(&mut child, CLOSE_WAIT);
-        }
-        self.log_handle = None;
-    }
-
-    /// 返回本次子进程 PID，供调用方记录和诊断；不用于查找或终止其他进程。
-    pub fn pid(&self) -> Option<u32> {
-        self.proc
-            .as_ref()
-            .map(|proc| proc.lock().unwrap_or_else(|err| err.into_inner()).id())
-    }
-
-    /// 剔除后实际可用的节点。
-    pub fn nodes(&self) -> &[Node] {
-        &self.nodes
-    }
-
-    /// 被内核剔除的节点名称。
-    pub fn dropped(&self) -> &[String] {
-        &self.dropped
-    }
-
-    /// 当前实例使用的临时控制器密钥。
-    pub fn secret(&self) -> &str {
-        &self.secret
-    }
 }
-
 impl Drop for TempCore {
     fn drop(&mut self) {
         self.close();
@@ -784,6 +889,53 @@ fn wait_briefly(child: &mut Child, timeout: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_public_answers_without_changing_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            root: dir.path().into(),
+            data: crate::config::defaults(),
+            source: None,
+        };
+        let tun = crate::tun::TunGuard::new_bypass(&cfg).unwrap();
+        let dns = crate::net::DnsCache::default();
+        let mut nodes = vec![];
+        for (host, ip) in [
+            ("allowed.example", "8.8.4.4"),
+            ("denied.example", "10.1.2.3"),
+        ] {
+            dns.lock()
+                .unwrap()
+                .insert(host.into(), Some(ip.parse().unwrap()));
+            nodes.push(
+                serde_json::from_value(
+                    json!({"name":host,"server":host,"port":443,"type":"vless","network":"ws"}),
+                )
+                .unwrap(),
+            );
+        }
+        let mut core = TempCore::new(
+            &cfg,
+            nodes,
+            "pin",
+            dir.path(),
+            &dir.path().join("log"),
+            false,
+        )
+        .unwrap();
+        core.restrict_endpoints(&dns, &tun).unwrap();
+        let config = core.runtime_config();
+        assert_eq!(core.nodes.len(), 1);
+        assert_eq!(core.nodes[0]["server"], "allowed.example");
+        assert_eq!(config["proxies"][0]["server"], "8.8.4.4");
+        assert_eq!(config["proxies"][0]["servername"], "allowed.example");
+        assert_eq!(
+            config["proxies"][0]["ws-opts"]["headers"]["Host"],
+            "allowed.example"
+        );
+        assert_eq!(core.dropped, ["denied.example"]);
+    }
 
     #[test]
     fn proxy_index_parses_zero_based_indices() {

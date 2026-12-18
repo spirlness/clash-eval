@@ -35,5 +35,5 @@
    - 临时 `mihomo` 内核默认密钥 `temp_core.secret` 为空（支持 `"auto"`），每次启动主/辅临时内核时均通过操作系统 CSPRNG（`ring::rand::SystemRandom`）生成独立的 32 位十六进制随机密钥，防止本机恶意进程或网页预测弱口令操控临时控制器；
    - `geo` 阶段默认使用纯本地 `coretest/Country.mmdb` 内存离线查询节点服务器国别（`geo.online_fallback` 默认 `false`），避免向外部明文 HTTP 服务批量泄漏节点 IP 清单。
 4. **局域网 HTTP 订阅服务（`cnodes serve`）安全提示**
-   - 建议始终通过 `cnodes init` 生成随机 `phone.token` 或配置 `phone.token: auto`（自动持久化至 `.cnodes-token`），启用后所有 HTTP 请求必须携带 `/<token>/` 路径前缀并通过恒定时间校验，日志自动对令牌脱敏，响应默认附加 `Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`；
+   - 建议始终通过 `cnodes init` 生成随机 `phone.token` 或配置 `phone.token: auto`（先完整写入同目录临时文件，再以不覆盖方式发布到 `.cnodes-token`，首次并发初始化以先成功写入的值为准），启用后所有 HTTP 请求必须携带 `/<token>/` 路径前缀并通过恒定时间校验，日志自动对令牌脱敏，响应默认附加 `Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`；
    - 若未配置 `phone.token` 且监听非回环地址，`serve` 启动时会打印安全告警；切勿在未启用令牌的情况下暴露于公共 Wi-Fi、校园网或映射至公网，仅本机访问时请使用 `--bind 127.0.0.1`。

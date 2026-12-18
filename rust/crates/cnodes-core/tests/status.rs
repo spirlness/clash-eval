@@ -86,19 +86,19 @@ fn country_distribution_counts_and_keeps_first_seen_order() {
 }
 
 #[test]
-fn dns_cache_is_reused_without_network() {
+fn dns_cache_reuses_success_and_retries_failed_localhost() {
     let dir = tempfile::tempdir().expect("创建临时目录");
     let cache_path = dir.path().join("dns-cache.json");
     util::write_json(
         &cache_path,
-        &json!({"a.example": "1.2.3.4", "b.example": null}),
+        &json!({"a.example": "1.2.3.4", "localhost": null}),
     )
     .expect("写 DNS 缓存");
 
-    let domains = vec!["a.example".to_string(), "b.example".to_string()];
+    let domains = vec!["a.example".to_string(), "localhost".to_string()];
     let cache = geo::resolve_domains(&domains, &cache_path, 4).expect("读 DNS 缓存");
     assert_eq!(cache.get("a.example"), Some(&json!("1.2.3.4")));
-    assert_eq!(cache.get("b.example"), Some(&Value::Null));
+    assert_eq!(cache.get("localhost"), Some(&json!("127.0.0.1")));
 
     let missing = dir.path().join("empty.json");
     let empty = geo::resolve_domains(&[], &missing, 4).expect("空域名列表");

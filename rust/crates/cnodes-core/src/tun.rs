@@ -81,6 +81,7 @@ pub(crate) struct TunGuard {
     cfg: Config,
     path: PathBuf,
     state: Mutex<State>,
+    cancelled: std::sync::atomic::AtomicBool,
 }
 
 impl TunGuard {
@@ -88,6 +89,7 @@ impl TunGuard {
         Ok(Self {
             cfg: cfg.clone(),
             path: journal(cfg)?,
+            cancelled: Default::default(),
             state: Mutex::new(State::Ready),
         })
     }
@@ -97,13 +99,14 @@ impl TunGuard {
         Ok(Self {
             cfg: cfg.clone(),
             path: journal(cfg)?,
+            cancelled: Default::default(),
             state: Mutex::new(State::BypassActive),
         })
     }
 
     pub(crate) fn disable(&self) -> Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        if !matches!(*state, State::Ready | State::BypassActive) {
+        if self.cancelled() || !matches!(*state, State::Ready | State::BypassActive) {
             bail!("TUN 操作已取消");
         }
         if self.path.try_exists()? {
@@ -121,7 +124,17 @@ impl TunGuard {
         set_and_check(&self.cfg, false).context("关闭 TUN 失败")
     }
 
+    pub(crate) fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
     pub(crate) fn ensure_active(&self) -> Result<()> {
+        if self.cancelled() {
+            bail!("直连操作已取消");
+        }
         let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         if !matches!(*state, State::Pending(_) | State::BypassActive) {
             bail!("TUN 操作已取消");

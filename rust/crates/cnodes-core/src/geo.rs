@@ -51,7 +51,7 @@ pub fn resolve_domains(
     let mut cache = read_cache(cache_path)?;
     let todo: Vec<String> = domains
         .iter()
-        .filter(|domain| !cache.contains_key(domain.as_str()))
+        .filter(|domain| !cache.get(domain.as_str()).is_some_and(Value::is_string))
         .cloned()
         .collect();
     log(format!(
@@ -77,7 +77,7 @@ pub fn resolve_domains(
     for (domain, ip) in resolved {
         cache.insert(domain, ip.map_or(Value::Null, Value::String));
     }
-    util::write_json(cache_path, &Value::Object(cache.clone()))?;
+    util::write_json(cache_path, &cache)?;
     Ok(cache)
 }
 
@@ -87,7 +87,15 @@ pub fn lookup_countries_offline(
     cache_path: &Path,
     mmdb_path: &Path,
 ) -> Result<Map<String, Value>> {
-    let mut cache = read_cache(cache_path)?;
+    offline_cached(ips, cache_path, mmdb_path, read_cache(cache_path)?)
+}
+
+fn offline_cached(
+    ips: &[String],
+    cache_path: &Path,
+    mmdb_path: &Path,
+    mut cache: Map<String, Value>,
+) -> Result<Map<String, Value>> {
     let todo: Vec<String> = ips
         .iter()
         .filter(|ip| !cache.contains_key(ip.as_str()))
@@ -109,7 +117,7 @@ pub fn lookup_countries_offline(
             .and_then(|addr| db.lookup_country(addr).ok().flatten());
         cache.insert(ip, cc.map(Value::String).unwrap_or(Value::Null));
     }
-    util::write_json(cache_path, &Value::Object(cache.clone()))?;
+    util::write_json(cache_path, &cache)?;
     Ok(cache)
 }
 
@@ -118,7 +126,14 @@ pub fn lookup_countries_offline(
 /// 每批最多 100 条，批间休眠 4.2s；请求走 `no_proxy` 直连。单批失败只记日志并继续，
 /// 每批结束后都会把缓存落盘（与 Python 行为一致）。
 pub fn batch_country(ips: &[String], cache_path: &Path) -> Result<Map<String, Value>> {
-    let mut cache = read_cache(cache_path)?;
+    online_cached(ips, cache_path, read_cache(cache_path)?)
+}
+
+fn online_cached(
+    ips: &[String],
+    cache_path: &Path,
+    mut cache: Map<String, Value>,
+) -> Result<Map<String, Value>> {
     let todo: Vec<String> = ips
         .iter()
         .filter(|ip| !cache.contains_key(ip.as_str()))
@@ -165,7 +180,7 @@ pub fn batch_country(ips: &[String], cache_path: &Path) -> Result<Map<String, Va
             },
             Err(err) => log(format!("  批次 {} 失败：{err}", index + 1)),
         }
-        util::write_json(cache_path, &Value::Object(cache.clone()))?;
+        util::write_json(cache_path, &cache)?;
         let done = ((index + 1) * BATCH_SIZE).min(todo.len());
         log(format!("  已查 {done}/{}", todo.len()));
         if done < todo.len() {
@@ -246,10 +261,10 @@ pub fn run(cfg: &Config, run: &Run, args: &GeoArgs) -> Result<GeoInfo> {
             .path("paths.coretest", Some("coretest"))?
             .join("Country.mmdb");
         if mmdb_path.is_file() {
-            lookup_countries_offline(&ips, &geo_cache, &mmdb_path)?
+            offline_cached(&ips, &geo_cache, &mmdb_path, cached)?
         } else if cfg.get_bool("geo.online_fallback", false) {
             log("!! 未找到离线 Country.mmdb，按 geo.online_fallback 回退至在线 ip-api 查询");
-            batch_country(&ips, &geo_cache)?
+            online_cached(&ips, &geo_cache, cached)?
         } else {
             bail!(
                 "缺少离线地理库 {}，请先运行 `cnodes init` 准备 Country.mmdb（若确需回退明文 ip-api 在线查询，可在 settings.yaml 中设置 geo.online_fallback: true）",
@@ -274,8 +289,7 @@ pub fn run(cfg: &Config, run: &Run, args: &GeoArgs) -> Result<GeoInfo> {
         node.insert("_srv_cc".to_string(), cc);
     }
 
-    let output: Vec<Value> = pool.iter().cloned().map(Value::Object).collect();
-    util::write_json(&run.file("pool-geo.json"), &Value::Array(output))?;
+    util::write_json(&run.file("pool-geo.json"), &pool)?;
 
     let dist = country_distribution(&pool);
     let summary = dist
