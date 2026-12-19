@@ -347,11 +347,13 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 | `temp_core.port` / `temp_core.mixed_port` / `temp_core.secret` | `9099` / `7893` / 空 | 主临时内核的控制器端口、代理端口和密钥（留空或 `auto` 时每次启动生成 32 位随机一次性密钥） |
 | `geo.online_fallback` | `false` | 缺少离线 `Country.mmdb` 时是否允许回退明文 `ip-api.com` 在线查询 |
 | `network.proxy` / `network.fetch_proxy_first` | `http://127.0.0.1:7897` / `true` | 下载代理与失败回退直连 |
+| `temp_core.routing_mode` | `auto` | 临时内核路由模式：`auto`（默认，优先单核 `IN-USER` 直连路由，不支持时自动回退）/`direct`/`global` |
 | `network.control_target` / `network.control_min_ms` | `1.2.3.4:443` / `1500` | 控制探测目标与阈值 |
 | `network.bypass_mode` / `network.bind_interface` / `network.bind_ip` | `disable_tun` / 空 / 空 | 免关 TUN 旁路测速策略（`disable_tun`/`auto`/`interface`/`process`）与物理网卡名/绑定 IPv4 |
 | `fetch.backoff` | `false` | 连续失败源临时退避 |
-| `verify.workers` | `6` | 验证内核上限，1 到 12（`--throughput` 使用 10） |
-| `verify.retry_transport` | `true` | 必需站点仅出现传输故障时完整复试一次 |
+| `verify.workers` | `6` | `global` 回退模式下的验证内核上限，1 到 12（`--throughput` 使用 10） |
+| `verify.concurrency` | `16` | 直连路由模式下的验证并发节点数，1 到 48（`--throughput` 使用 24） |
+| `verify.retry_transport` | `true` | 必需站点仅出现传输故障时整组复试，单核路由下可额外复核一次单站传输故障 |
 | `pc.recheck_workers` | `4` | 下发复核并发数，1 到 16 |
 | `fetch.workers` / `fetch.timeout` | `6` / `30` | 源下载并发与超时（秒，允许正小数） |
 | `fetch.max_download_bytes` / `fetch.max_decoded_bytes` | `8388608` / `16777216` | 每源 HTTP 响应体和解码后内容的上限，单位为字节，须为正整数 |
@@ -359,7 +361,8 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 | `scan.tcp_workers` / `scan.tcp_timeout` | `200` / `2.2` | TCP 探测并发与超时 |
 | `scan.handshake_workers` / `scan.refine_workers` | `80` / `24` | 握手与复测并发 |
 | `scan.retry_exit` | `true` | 复查未知出口，使用新连接，不覆盖已成功的结果 |
-| `scan.exit_workers` | `6` | 出口探测并行内核上限，1 到 12（`--throughput` 使用 10），辅助内核失败时退回可用内核 |
+| `scan.exit_workers` | `6` | `global` 回退模式下的出口探测并行内核上限，1 到 12（`--throughput` 使用 10），辅助内核失败时退回可用内核 |
+| `scan.exit_concurrency` | `24` | 直连路由模式下的出口探测并发数，1 到 64（`--throughput` 使用 32） |
 | `scan.delay_timeout` / `scan.refine_rounds` | `6000` / `2` | 单轮延迟超时与复测轮数 |
 | `verify.max_ms` / `verify.top_extra` | `4000` / `14` | `max_ms` 是地区样本延迟上限；`top_extra` 额外抽样数（UDP 与最快补充不受 `max_ms` 限制） |
 | `verify.require` | `{gstatic: 204, google: 204, cf: 200}` | 常规请求列表和判定门槛。可加入 github。未知站点和非法状态码直接报错 |
@@ -428,7 +431,7 @@ doctor 只读检查配置路径、端口、控制器、恢复事务及手机订�
 
 ## 高并发维护
 
-`maintain --throughput` 仅在本次维护调整下列七项。默认仍使用本机配置。原运行的检查点会保存此选项，续跑时自动恢复。
+`maintain --throughput` 仅在本次维护调整下列高并发调度项。默认仍使用本机配置。原运行的检查点会保存此选项，续跑时自动恢复。
 
 | 配置 | 高并发模式 |
 | --- | ---: |
@@ -437,7 +440,9 @@ doctor 只读检查配置路径、端口、控制器、恢复事务及手机订�
 | scan.handshake_workers | 96 |
 | scan.refine_workers | 32 |
 | scan.exit_workers | 10 |
+| scan.exit_concurrency | 32 |
 | verify.workers | 10 |
+| verify.concurrency | 24 |
 | pc.recheck_workers | 10 |
 
 使用 `maintain --throughput --preview` 可预览。正常维护会发布手机订阅，另加 `--apply` 才会正式下发电脑。
@@ -449,10 +454,10 @@ Windows 的 TCP 在途上限取配置和 256 中的较小值，低并发配置�
 
 ## 完整维护验收
 
-常规日常模式保留 6144 份扫描预算，scan.exit_workers 和 verify.workers 分别限制出口和验证并行内核数，范围为 1 到 12（默认 6，`--throughput` 使用 10）。
-单节点只启动一个内核。其余按每五份配置一个内核向上取整，至少两个，再受配置上限约束。
+常规日常模式保留 6144 份扫描预算。默认 `temp_core.routing_mode: auto` 下，`scan/exit` 与 `verify` 走单核 `IN-USER` 直连路由（并发数分别由 `scan.exit_concurrency` 默认 24 / `--throughput` 32 与 `verify.concurrency` 默认 16 / `--throughput` 24 控制），`maintain` 中 `verify` 直接复用 `scan` 的主核。需要回退传统多核切 `GLOBAL` 模式时设置 `temp_core.routing_mode: global`，由 `scan.exit_workers` 和 `verify.workers` 分别限制并行内核数，范围为 1 到 12（默认 6，`--throughput` 使用 10）。
+在 `global` 模式下，单节点只启动一个内核。其余按每五份配置一个内核向上取整，至少两个，再受配置上限约束。
 每个内核独立切换 GLOBAL，同一轮的全部站点请求完成后才能切换。重试有 600 ms 退避。多核（`lanes > 1`）且队列中仍有一批新任务时，重试可延后调度，届时重新切换 GLOBAL 并新建代理连接；单核与尾部任务在原实例上等待。
-只有必需站点失败全部属于传输错误时才重试一次，复试覆盖整组结果，非预期 HTTP 状态码不会触发重试。
+只有必需站点的失败全部属于传输错误时才整组重试。单核路由下，若重试后恰好一个必需站点仍有传输错误，且另有至少两个必需站点状态码正确，等待 600 ms 后再做最后一次整组检查。每次都以最后一轮的完整结果为准。非预期 HTTP 状态码不会触发重试。设置 `verify.retry_transport: false` 会关闭两种重试。
 最近 48 小时验证通过的优先配置在首轮握手失败时有一次重试。出口探测首轮结束后，仅对尚未确认出口的连接复核一次，最多四个内核并发。若首次至少 3 个出口缺失且占该批次三分之一或更多，等待 2 秒并降低到最多两个内核，仍失败的连接再等待 2 秒复查一次，随后停止。每项都必须实测，历史结果不会代替验证。
 新增内核会增加内存消耗，内存受限时可把两个上限调回 2。
 

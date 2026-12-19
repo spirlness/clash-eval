@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
@@ -19,6 +20,10 @@ class FixtureCore {
     static bool failSwitch;
     static bool isSecondary;
     static string laneId = "";
+    static bool directMode;
+    static readonly Dictionary<string, string> UserPass = new Dictionary<string, string>();
+    static readonly Dictionary<string, string> UserProxy = new Dictionary<string, string>();
+    static readonly Dictionary<string, int> NodeActive = new Dictionary<string, int>();
 
     // Sample only this run's CLI and the two fixture PIDs. Never inspect live services.
     static int Measure(int pid, string folder) {
@@ -70,13 +75,34 @@ class FixtureCore {
                 Console.WriteLine("secondary unavailable");
                 return 1;
             }
+            string testText = File.ReadAllText(config);
+            if (Regex.IsMatch(testText, @"(?m)^listeners:") && Environment.GetEnvironmentVariable("CNODES_REJECT_IN_USER") == "1") {
+                Console.WriteLine("Parse config error: invalid rule IN-USER");
+                return 1;
+            }
             Console.WriteLine("test is successful");
             return 0;
         }
         failSwitch = secondary && Environment.GetEnvironmentVariable("CNODES_FAIL_SWITCH") == "1";
         string text = File.ReadAllText(config);
+        directMode = Regex.IsMatch(text, @"(?m)^listeners:");
         int controllerPort = int.Parse(Regex.Match(text, @"external-controller:.*:(\d+)").Groups[1].Value);
-        int mixedPort = int.Parse(Regex.Match(text, @"mixed-port:\s*(\d+)").Groups[1].Value);
+        int mixedPort;
+        var mixedMatch = Regex.Match(text, @"(?m)^mixed-port:\s*(\d+)");
+        if (mixedMatch.Success) {
+            mixedPort = int.Parse(mixedMatch.Groups[1].Value);
+        } else {
+            var listenerSection = Regex.Match(text, @"(?s)(?m)^listeners:.*?(?=^[a-zA-Z0-9_-]+:|\z)").Value;
+            mixedPort = int.Parse(Regex.Match(listenerSection, @"\bport:\s*(\d+)").Groups[1].Value);
+        }
+        if (directMode) {
+            foreach (Match m in Regex.Matches(text, @"username:\s*'?([^'\r\n""]+)'?\s*\r?\n\s*password:\s*'?([^'\r\n""]+)'?")) {
+                UserPass[m.Groups[1].Value.Trim()] = m.Groups[2].Value.Trim();
+            }
+            foreach (Match m in Regex.Matches(text, @"(?m)^\s*-\s*['""]?IN-USER,([^,\r\n'""]+),([^,\r\n'""]+)['""]?\s*$")) {
+                UserProxy[m.Groups[1].Value.Trim()] = m.Groups[2].Value.Trim();
+            }
+        }
         requestDelay = int.Parse(Environment.GetEnvironmentVariable("CNODES_FIXTURE_DELAY") ?? "550");
         eventFile = Path.Combine(Environment.GetEnvironmentVariable("CNODES_FIXTURE_DIR"),
                                  (secondary ? "secondary"+(lane=="1"?"":lane) : handshake ? "handshake" : "primary") + ".tsv");
@@ -95,7 +121,7 @@ class FixtureCore {
         return listener;
     }
 
-    static void Accept(TcpListener listener, Action<NetworkStream, string, string> handle) {
+    static void Accept(TcpListener listener, Action<NetworkStream, string, string, string> handle) {
         while (true) {
             var client = listener.AcceptTcpClient();
             ThreadPool.QueueUserWorkItem(_ => {
@@ -107,14 +133,17 @@ class FixtureCore {
                             string line = reader.ReadLine();
                             if (line == null) return;
                             string header;
+                            string proxyAuth = null;
                             int length = 0;
                             while (!string.IsNullOrEmpty(header = reader.ReadLine())) {
                                 if (header.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
                                     length = int.Parse(header.Substring(15));
+                                else if (header.StartsWith("Proxy-Authorization:", StringComparison.OrdinalIgnoreCase))
+                                    proxyAuth = header.Substring(20).Trim();
                             }
                             var body = new char[length];
                             if (length > 0) reader.ReadBlock(body, 0, length);
-                            handle(stream, line, new string(body));
+                            handle(stream, line, new string(body), proxyAuth);
                         }
                     } catch (IOException) {} catch (SocketException) {}
                 }
@@ -122,7 +151,7 @@ class FixtureCore {
         }
     }
 
-    static void Controller(NetworkStream stream, string line, string body) {
+    static void Controller(NetworkStream stream, string line, string body, string proxyAuth) {
         if (line.StartsWith("GET /proxies/GLOBAL ")) {
             lock (Gate) Respond(stream,"200 OK","{\"now\":\""+current+"\"}");
             return;
@@ -165,7 +194,53 @@ class FixtureCore {
         Respond(stream, "200 OK", payload);
     }
 
-    static void Proxy(NetworkStream stream, string line, string body) {
+    static void Proxy(NetworkStream stream, string line, string body, string proxyAuth) {
+        if (directMode) {
+            if (string.IsNullOrEmpty(proxyAuth) || !proxyAuth.StartsWith("Basic ", StringComparison.OrdinalIgnoreCase)) {
+                Respond(stream, "407 Proxy Authentication Required", "");
+                return;
+            }
+            string decoded;
+            try {
+                decoded = Encoding.UTF8.GetString(Convert.FromBase64String(proxyAuth.Substring(6).Trim()));
+            } catch {
+                Respond(stream, "403 Forbidden", "");
+                return;
+            }
+            int sep = decoded.IndexOf(':');
+            if (sep <= 0) {
+                Respond(stream, "403 Forbidden", "");
+                return;
+            }
+            string user = decoded.Substring(0, sep);
+            string pass = decoded.Substring(sep + 1);
+            string expectedPass;
+            string target;
+            if (!UserPass.TryGetValue(user, out expectedPass) || expectedPass != pass || !UserProxy.TryGetValue(user, out target)) {
+                Respond(stream, "403 Forbidden", "");
+                return;
+            }
+            lock (Gate) {
+                int cur;
+                NodeActive.TryGetValue(target, out cur);
+                cur++;
+                NodeActive[target] = cur;
+                Event("begin", target, line.Split(' ')[1], cur.ToString(), user);
+            }
+            if (Environment.GetEnvironmentVariable("CNODES_TIMEOUT_BURST") == "1") {
+                lock (Gate) Event("stall", target);
+                Thread.Sleep(12500);
+                lock (Gate) NodeActive[target]--;
+                return;
+            }
+            Thread.Sleep(requestDelay);
+            lock (Gate) {
+                int left = --NodeActive[target];
+                Event("end", target, target, left.ToString(), user);
+            }
+            Respond(stream, "502 Bad Gateway", "");
+            return;
+        }
         string started;
         lock (Gate) {
             started = current;

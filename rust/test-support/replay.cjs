@@ -204,8 +204,9 @@ async function exercise(label, exe, stage, extra = {}) {
   fs.writeFileSync(cfgFile, JSON.stringify({
     paths:{coretest:work, data:runDir},
     clash:{exe:fixture,controller:'http://127.0.0.1:'+controller.address().port},
-    verify:{retry_transport:!!extra.retry,workers:extra.width??(extra.large?6:2)},scan:{exit_workers:extra.width??(extra.large?6:2),retry_exit:!!extra.large,...(extra.overlap?{handshake_workers:8,refine_workers:3}:{}),...(extra.delayStop?{handshake_workers:1,refine_workers:1}:{})},
-    temp_core:{port,mixed_port,switch_wait_ms:extra.wait??300},
+    verify:{retry_transport:!!extra.retry,workers:extra.width??(extra.large?6:2),...(extra.verifyConcurrency?{concurrency:extra.verifyConcurrency}:{})},
+    scan:{exit_workers:extra.width??(extra.large?6:2),retry_exit:!!(extra.large || extra.retryExit),...(extra.exitConcurrency?{exit_concurrency:extra.exitConcurrency}:{}),...(extra.overlap?{handshake_workers:8,refine_workers:3}:{}),...(extra.delayStop?{handshake_workers:1,refine_workers:1}:{})},
+    temp_core:{port,mixed_port,switch_wait_ms:extra.wait??300,...(extra.routingMode?{routing_mode:extra.routingMode}:{})},
     network:{control_target:'127.0.0.1:1',control_min_ms:0},
   }));
   const env = {...process.env,CNODES_ROOT:runDir,CNODES_FIXTURE_DIR:runDir,CNODES_MEASURE:extra.interrupt?'0':'1',...extra.env};
@@ -246,9 +247,10 @@ async function exercise(label, exe, stage, extra = {}) {
     }
     return;
   }
+  const waitPrimary = extra.delayStop || extra.routingMode === 'direct';
   const exit = extra.interrupt
     ? await run(fixture, ['--interrupt-run', exe,
-      args.map(arg => '"'+arg+'"').join(' '), path.join(runDir,extra.delayStop?'primary.tsv':'secondary.tsv')], env, path.join(runDir,'signal.log'))
+      args.map(arg => '"'+arg+'"').join(' '), path.join(runDir,waitPrimary?'primary.tsv':'secondary.tsv')], env, path.join(runDir,'signal.log'))
     : await run(exe, args, env, path.join(runDir,'console.log'));
   const seconds = (performance.now() - before) / 1000;
   assert.equal(exit, extra.interrupt ? 130 : extra.primaryFault ? 1 : 0, runDir);
@@ -272,12 +274,27 @@ async function exercise(label, exe, stage, extra = {}) {
     return;
   }
   if (extra.interrupt) {
-    assert(first.some(row => row[0] === 'pid') && second.some(row => row[0] === 'begin'));
-    console.log(JSON.stringify({label, seconds, exit, restored:tun, cores:2}));
+    if (extra.routingMode === 'direct') {
+      assert(first.some(row => row[0] === 'pid') && first.some(row => row[0] === 'begin'));
+      assert.equal(second.length, 0);
+      console.log(JSON.stringify({label, seconds, exit, restored:tun, cores:1}));
+    } else {
+      assert(first.some(row => row[0] === 'pid') && second.some(row => row[0] === 'begin'));
+      console.log(JSON.stringify({label, seconds, exit, restored:tun, cores:2}));
+    }
     return;
   }
   const rows = first.concat(second);
-  assert(rows.filter(row => row[0] === 'switch').every(row => row[2] === '0'));
+  const metrics=JSON.parse(fs.readFileSync(path.join(runDir,stage+'-metrics.json')));
+  const isDirect = metrics.routing_mode === 'direct';
+  if (extra.expectRouting) assert.equal(metrics.routing_mode ?? 'global', extra.expectRouting, label);
+  if (isDirect) {
+    assert.equal(second.length, 0, 'direct mode must not start secondary cores');
+    assert.equal(first.filter(row => row[0] === 'switch').length, 0, 'direct mode must not switch GLOBAL');
+    assert.equal(metrics.switches, 0);
+  } else {
+    assert(rows.filter(row => row[0] === 'switch').every(row => row[2] === '0'));
+  }
   assert(rows.filter(row => row[0] === 'end').every(row => row[1] === row[2]));
   const requests = rows.filter(row => row[0] === 'begin');
   assert.equal(rows.filter(row=>row[0]===(extra.burst?'stall':'end')).length,requests.length);
@@ -286,7 +303,7 @@ async function exercise(label, exe, stage, extra = {}) {
   assert.equal(output.length,batch.length);
   assert.deepEqual(output.map(n=>n.port),batch.map(n=>n.port));
   if (stage === 'verify') {
-    if (exe === newExe && !extra.env?.CNODES_FAIL_SECONDARY && !extra.env?.CNODES_FAIL_SWITCH) {
+    if (!isDirect && exe === newExe && !extra.env?.CNODES_FAIL_SECONDARY && !extra.env?.CNODES_FAIL_SWITCH) {
       assert(second.some(row => row[0] === 'begin'));
     }
     const expected = ['gstatic','google','cf'];
@@ -297,10 +314,20 @@ async function exercise(label, exe, stage, extra = {}) {
       assert(Object.values(node._https).every(value=>value[0]===0));
     }
     assert.equal(requests.length, batch.length*expected.length*(extra.retry?2:1));
+    if (isDirect) assert.equal(metrics.cores, 1);
   } else {
     assert(output.every(node=>node._exit===null));
-    assert.equal(requests.length,batch.length*(extra.large?3:1));
-    if (extra.env?.CNODES_FAIL_SWITCH) {
+    assert.equal(requests.length,batch.length*(extra.large || extra.retryExit ? 3 : 1));
+    if (extra.retryExit) {
+      assert.equal(metrics.exit_retries, batch.length);
+      assert.equal(metrics.working_lanes, extra.exitConcurrency);
+      for (const name of new Set(requests.map(row => row[1]))) {
+        assert.equal(requests.filter(row => row[1] === name).length, 3);
+      }
+    }
+    if (isDirect) {
+      assert(first.some(row => row[0] === 'begin'));
+    } else if (extra.env?.CNODES_FAIL_SWITCH) {
       assert(second.some(row=>row[0]==='pid'));
       assert.equal(second.filter(row=>row[0]==='begin').length,0);
     } else if (!extra.env?.CNODES_FAIL_SECONDARY) {
@@ -309,7 +336,6 @@ async function exercise(label, exe, stage, extra = {}) {
       assert.notEqual(first.find(row=>row[0]==='pid')[3],second.find(row=>row[0]==='pid')[3]);
     } else assert.equal(second.length,0);
   }
-  const metrics=JSON.parse(fs.readFileSync(path.join(runDir,stage+'-metrics.json')));
   if (extra.burst) {
     assert.equal(metrics.first_transport_failures,requests.length);
     assert.equal(metrics.final_failed_nodes,batch.length);
@@ -327,9 +353,13 @@ async function exercise(label, exe, stage, extra = {}) {
   if(extra.overlap) {
     assert(metrics.handshake_peak<=8 && metrics.refine_peak<=3);
     assert(metrics.overlapped_refinements>0);
+    if (isDirect) {
+      assert(metrics.overlapped_exits > 0 && metrics.overlapped_exits < batch.length);
+      assert(metrics.working_lanes <= extra.exitConcurrency);
+    }
     assert(output.every(n=>n._rounds.join(',')==='173,173,173'));
   }
-  if (stage==='verify' && extra.large) {
+  if (stage==='verify' && (extra.large || extra.checkDeferred)) {
     assert.equal(metrics.first_failed_nodes,batch.length);
     assert.equal(metrics.retries,batch.length);
     assert(metrics.deferred_retries>0);
@@ -577,7 +607,7 @@ async function nestedJob() {
     paths:{coretest:work, data:runDir},
     clash:{exe:fixture,controller:'http://127.0.0.1:'+controller.address().port},
     verify:{retry_transport:false,workers:2},
-    temp_core:{port,mixed_port},
+    temp_core:{port,mixed_port,routing_mode:'global'},
     network:{control_target:'127.0.0.1:1',control_min_ms:0},
   }));
   const env = {...process.env,CNODES_ROOT:runDir,CNODES_FIXTURE_DIR:runDir,CNODES_MEASURE:'0',CNODES_FIXTURE_DELAY:'100'};
@@ -606,7 +636,7 @@ async function crossStageReuse() {
     clash:{exe:fixture,controller:address,subscription},
     scan:{exit_workers:4,retry_exit:false},
     verify:{workers:4,retry_transport:false},
-    temp_core:{port,mixed_port},
+    temp_core:{port,mixed_port,routing_mode:'global'},
     network:{proxy:'',fetch_proxy_first:false,control_target:'127.0.0.1:1',control_min_ms:0},
   }));
   const env = {...process.env,CNODES_ROOT:base,CNODES_FIXTURE_DIR:base,CNODES_MEASURE:'0',CNODES_FIXTURE_DELAY:'100',CNODES_FAIL_SWITCH_LANES:'1'};
@@ -640,44 +670,128 @@ async function crossStageReuse() {
   console.log(JSON.stringify({label:'cross-stage-reuse',scanWorking:scanMetrics.working_lanes,verifyWorking:verifyMetrics.working_lanes,restartedLane1:pidCount('secondary')}));
 }
 
+async function directMaintainReuse() {
+  const base = path.join(dir, 'direct-maintain-reuse');
+  fs.mkdirSync(base);
+  const cfg = path.join(base, 'settings.json');
+  const source = path.join(base, 'sources.txt');
+  const subscription = path.join(base, 'online.yaml');
+  const address = 'http://127.0.0.1:' + controller.address().port;
+  fs.writeFileSync(source, 'fixture ' + address + '/source-20\n');
+  fs.writeFileSync(subscription, 'proxies: []\n');
+  const [port, mixed_port] = await ports();
+  fs.writeFileSync(cfg, JSON.stringify({
+    paths:{coretest:path.join(base,'core'),data:base,output:path.join(base,'output')},
+    clash:{exe:fixture,controller:address,subscription},
+    scan:{exit_concurrency:8,retry_exit:false},
+    verify:{concurrency:8,retry_transport:false},
+    temp_core:{port,mixed_port},
+    network:{proxy:'',fetch_proxy_first:false,control_target:'127.0.0.1:1',control_min_ms:0},
+  }));
+  const env = {...process.env,CNODES_ROOT:base,CNODES_FIXTURE_DIR:base,CNODES_MEASURE:'0',CNODES_FIXTURE_DELAY:'80'};
+  writes = [];
+  const rc = await run(newExe, ['--config', cfg, 'maintain', '--preview', '--sources', source, '--run', 'case'], env, path.join(base, 'maintain.log'));
+  assert.equal(rc, 1, base);
+  assert.deepEqual(writes, [false, true]);
+  assert.equal(tun, true);
+  checkClosed(events(base, 'primary'));
+  assert.equal(secondaryEvents(base).length, 0);
+  const folder = path.join(base, 'runs', 'case');
+  const scanMetrics = JSON.parse(fs.readFileSync(path.join(folder, 'scan-metrics.json'), 'utf8'));
+  const verifyMetrics = JSON.parse(fs.readFileSync(path.join(folder, 'verify-metrics.json'), 'utf8'));
+  assert.equal(scanMetrics.routing_mode, 'direct');
+  assert.equal(verifyMetrics.routing_mode, 'direct');
+  assert.equal(scanMetrics.switches, 0);
+  assert.equal(verifyMetrics.switches, 0);
+  assert.equal(verifyMetrics.cores, 1);
+  const logText = fs.readFileSync(path.join(folder, 'logs', 'maintain.log'), 'utf8');
+  assert(logText.includes('复用扫描临时内核（直连路由'), 'expected verify to reuse direct primary core');
+  const pidCount = events(base, 'primary').filter(r => r[0] === 'pid').length;
+  assert.equal(pidCount, 1);
+  console.log(JSON.stringify({label:'direct-maintain-reuse',primaryPids:pidCount,scanMode:scanMetrics.routing_mode,verifyMode:verifyMetrics.routing_mode}));
+}
+
+async function directAutoFallback() {
+  // 1) auto 模式下内核拒绝 IN-USER 规则时自动回退 global 并成功完成
+  await exercise('direct-auto-fallback', newExe, 'scan', {
+    routingMode: 'auto',
+    expectRouting: 'global',
+    env: { CNODES_REJECT_IN_USER: '1', CNODES_FIXTURE_DELAY: '100' },
+  });
+  // 2) direct 强制模式下拒绝 IN-USER 规则时直接失败且恢复 TUN
+  const runDir = path.join(dir, 'direct-forced-reject');
+  fs.mkdirSync(runDir);
+  const cfgFile = path.join(runDir, 'settings.json');
+  const work = path.join(runDir, 'coretest');
+  fs.mkdirSync(work);
+  fs.writeFileSync(path.join(runDir, 'pool.json'), JSON.stringify(nodes));
+  const [port, mixed_port] = await ports();
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    paths:{coretest:work, data:runDir},
+    clash:{exe:fixture,controller:'http://127.0.0.1:'+controller.address().port},
+    temp_core:{port,mixed_port,routing_mode:'direct'},
+    network:{control_target:'127.0.0.1:1',control_min_ms:0},
+  }));
+  const env = {...process.env,CNODES_ROOT:runDir,CNODES_FIXTURE_DIR:runDir,CNODES_MEASURE:'0',CNODES_REJECT_IN_USER:'1'};
+  writes = [];
+  const exit = await run(newExe, ['--config', cfgFile, 'scan', '--run', runDir, '--all', '--no-sub'], env, path.join(runDir, 'console.log'));
+  assert.equal(exit, 1, runDir);
+  assert.deepEqual(writes, [false, true]);
+  assert.equal(tun, true);
+  assert(!fs.existsSync(path.join(runDir, 'tun-recovery.json')));
+  console.log(JSON.stringify({label:'direct-forced-reject',exit,restored:tun}));
+}
+
+async function directScenarios() {
+  await directMaintainReuse();
+  await directAutoFallback();
+  await exercise('direct-scan',newExe,'scan',{routingMode:'direct',expectRouting:'direct',count:24,exitConcurrency:12,env:{CNODES_FIXTURE_DELAY:'150'}});
+  await exercise('direct-exit-retry',newExe,'scan',{routingMode:'direct',expectRouting:'direct',count:8,exitConcurrency:4,retryExit:true,env:{CNODES_FIXTURE_DELAY:'100'}});
+  await exercise('direct-verify',newExe,'verify',{routingMode:'direct',expectRouting:'direct',count:24,verifyConcurrency:12,retry:true,checkDeferred:true,env:{CNODES_FIXTURE_DELAY:'150'}});
+  await exercise('direct-ctrlc',newExe,'verify',{routingMode:'direct',interrupt:true,env:{CNODES_FIXTURE_DELAY:'3000'}});
+  await exercise('direct-overlap',newExe,'scan',{routingMode:'direct',expectRouting:'direct',count:80,exitConcurrency:8,overlap:true,env:{CNODES_SLOW_FIRST:'1',CNODES_FIXTURE_DELAY:'75'}});
+}
+
 (async () => {
   let passed=false;
   await listen(controller);
   try {
+    if (process.argv.includes('--direct')) { await directScenarios(); passed=true; return; }
     const smoke=process.argv.includes('--smoke');
     if (smoke || process.argv.includes('--faults')) {
       for (const scenario of ['commit','partial-503','malformed','dead','all-dead','ignored-patch','tun-mismatch','no-prune-mismatch','prune-mismatch','rollback-fail']) await applyFlow(scenario);
-      for(const crash of ['test','serve']) await exercise('crash-'+crash,newExe,'verify',{crash});
+      for(const crash of ['test','serve']) await exercise('crash-'+crash,newExe,'verify',{crash,routingMode:'global'});
       await nestedJob();
       await crossStageReuse();
+      await directScenarios();
       if(!smoke && process.argv.includes('--transactions')) {passed=true;return;}
-      for(const primaryFault of ['switch','delay']) await exercise('primary-'+primaryFault,newExe,'scan',{primaryFault,env:{CNODES_PRIMARY_FAULT:primaryFault}});
-      await exercise('pool-default-wait-fault',newExe,'verify',{width:10,count:46,env:{CNODES_FIXTURE_DELAY:'250',CNODES_FAIL_LANES:'1'}});
+      for(const primaryFault of ['switch','delay']) await exercise('primary-'+primaryFault,newExe,'scan',{primaryFault,routingMode:'global',env:{CNODES_PRIMARY_FAULT:primaryFault}});
+      await exercise('pool-default-wait-fault',newExe,'verify',{width:10,count:46,routingMode:'global',env:{CNODES_FIXTURE_DELAY:'250',CNODES_FAIL_LANES:'1'}});
       for(const [width,fail] of [[10,'1'],[10,'5'],[10,'9'],[10,'1,5,9'],[12,'']]) {
-        await exercise('pool-'+width+'-'+(fail||'healthy'),newExe,'verify',{width,count:width===12?56:46,wait:100,
+        await exercise('pool-'+width+'-'+(fail||'healthy'),newExe,'verify',{width,count:width===12?56:46,wait:100,routingMode:'global',
           env:{CNODES_FIXTURE_DELAY:'250',CNODES_FAIL_LANES:fail}});
       }
-      await exercise('scan-overlap',newExe,'scan',{width:10,count:46,wait:100,overlap:true,env:{CNODES_SLOW_FIRST:'1',CNODES_FIXTURE_DELAY:'100',CNODES_FAIL_LANES:'1'}});
-      await exercise('dual-fallback',newExe,'scan',{width:12,count:400,wait:50,overlap:true,dual:true,env:{CNODES_SLOW_FIRST:'1',CNODES_FIXTURE_DELAY:'30',CNODES_FAIL_HS:'1'}});
-      await exercise('timeout-burst',newExe,'verify',{count:2,burst:true,env:{CNODES_TIMEOUT_BURST:'1'}});
+      await exercise('scan-overlap',newExe,'scan',{width:10,count:46,wait:100,overlap:true,routingMode:'global',env:{CNODES_SLOW_FIRST:'1',CNODES_FIXTURE_DELAY:'100',CNODES_FAIL_LANES:'1'}});
+      await exercise('dual-fallback',newExe,'scan',{width:12,count:400,wait:50,overlap:true,dual:true,routingMode:'global',env:{CNODES_SLOW_FIRST:'1',CNODES_FIXTURE_DELAY:'30',CNODES_FAIL_HS:'1'}});
+      await exercise('timeout-burst',newExe,'verify',{count:2,burst:true,routingMode:'global',env:{CNODES_TIMEOUT_BURST:'1'}});
       if(!smoke) {passed=true;return;}
     }
     if (smoke) {
       await interruptDaemonFetch();
       await recovery();
-      await exercise('six-verify',newExe,'verify',{large:true,retry:true,env:{CNODES_FIXTURE_DELAY:'250'}});
-      await exercise('six-scan',newExe,'scan',{large:true,env:{CNODES_FIXTURE_DELAY:'250'}});
-      await exercise('verify-B',newExe,'verify',{diagnostics:true});
-      await exercise('verify-fail',newExe,'verify',{env:{CNODES_FAIL_SECONDARY:'1'}});
-      await exercise('verify-switch',newExe,'verify',{env:{CNODES_FAIL_SWITCH:'1'}});
-      await exercise('scan-B',newExe,'scan');
-      await exercise('fallback-B',newExe,'scan',{env:{CNODES_FAIL_SECONDARY:'1'}});
-      await exercise('switch-fallback-B',newExe,'scan',{env:{CNODES_FAIL_SWITCH:'1'}});
+      await exercise('six-verify',newExe,'verify',{large:true,retry:true,routingMode:'global',env:{CNODES_FIXTURE_DELAY:'250'}});
+      await exercise('six-scan',newExe,'scan',{large:true,routingMode:'global',env:{CNODES_FIXTURE_DELAY:'250'}});
+      await exercise('verify-B',newExe,'verify',{diagnostics:true,routingMode:'global'});
+      await exercise('verify-fail',newExe,'verify',{routingMode:'global',env:{CNODES_FAIL_SECONDARY:'1'}});
+      await exercise('verify-switch',newExe,'verify',{routingMode:'global',env:{CNODES_FAIL_SWITCH:'1'}});
+      await exercise('scan-B',newExe,'scan',{routingMode:'global'});
+      await exercise('fallback-B',newExe,'scan',{routingMode:'global',env:{CNODES_FAIL_SECONDARY:'1'}});
+      await exercise('switch-fallback-B',newExe,'scan',{routingMode:'global',env:{CNODES_FAIL_SWITCH:'1'}});
       for (const [label,threshold] of [['handshake-ctrlc',1],['refine-ctrlc',samples+1]]) {
-        await exercise(label,newExe,'scan',{interrupt:true,delayStop:threshold,env:{CNODES_INTERRUPT_DELAY:String(threshold)}});
+        await exercise(label,newExe,'scan',{interrupt:true,routingMode:'global',delayStop:threshold,env:{CNODES_INTERRUPT_DELAY:String(threshold)}});
       }
-      await exercise('verify-ctrlc',newExe,'verify',{interrupt:true,env:{CNODES_FIXTURE_DELAY:'3000'}});
-      await exercise('ctrlc-B',newExe,'scan',{interrupt:true,env:{CNODES_FIXTURE_DELAY:'3000'}});
+      await exercise('verify-ctrlc',newExe,'verify',{interrupt:true,routingMode:'global',env:{CNODES_FIXTURE_DELAY:'3000'}});
+      await exercise('ctrlc-B',newExe,'scan',{interrupt:true,routingMode:'global',env:{CNODES_FIXTURE_DELAY:'3000'}});
       passed=true;
       return;
     }

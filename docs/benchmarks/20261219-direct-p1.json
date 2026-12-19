@@ -1,0 +1,716 @@
+{
+  "date": "2026-12-19",
+  "method": "77 sources, 6144 daily budget, isolated throughput apply. Each run uses its own ABBA samples. The historical 21-node input and the previous HTTPS cohort are shared. Live network conditions vary.",
+  "excluded_attempt": {
+    "baseline": "f180d29",
+    "seconds": 306.397,
+    "reason": "q4A mixed UDP bind failure. No quality verdict. All 13 workstation checks restored."
+  },
+  "p0": {
+    "accepted": false,
+    "gates": {
+      "baseline_nonempty": true,
+      "no_count_loss": true,
+      "stable_nodes_retained": true,
+      "stable_regions_retained": true,
+      "stable_exits_retained": false,
+      "under_420_seconds": true
+    },
+    "seconds": 295.189,
+    "stages_ms": {
+      "recover": 0,
+      "prepare": 2,
+      "fetch": 15562,
+      "pool": 2132,
+      "candidates": 855,
+      "scan": 170370,
+      "verify": 76333,
+      "phone": 73,
+      "pc": 24614
+    },
+    "counts": {
+      "fetched_ok": 61,
+      "fetched_fail": 16,
+      "fetched_bytes": 30094370,
+      "pool_new": 23140,
+      "pool_union": 44401,
+      "scanned": 255,
+      "verified": 236,
+      "https_ok": 231,
+      "phone_nodes": 4,
+      "online_nodes": 23
+    },
+    "peak_mib": 264.46,
+    "fixed": 30,
+    "passed": [
+      29,
+      29,
+      30,
+      29
+    ],
+    "stable": 28,
+    "retained": 28,
+    "repeatability": {
+      "input": 30,
+      "baseline_stable": 28,
+      "small_sample": false,
+      "detected": [
+        29,
+        29,
+        30,
+        29
+      ],
+      "candidate_kept": [
+        28,
+        28
+      ],
+      "candidate_rates": [
+        1.0,
+        1.0
+      ],
+      "both_kept": 28,
+      "both_rate": 1.0,
+      "changed_region_between_candidates": 0,
+      "changed_region_from_baseline": [
+        0,
+        0
+      ],
+      "missing_regions": [
+        [],
+        []
+      ]
+    },
+    "exit_replay": {
+      "detected": [
+        0,
+        2,
+        2,
+        2
+      ],
+      "stable": 0,
+      "retained": 0,
+      "fixed_sha256": "926df984d8f140e27da12491979ecdd866306395fbea2c35b59355ba2c84592f",
+      "repeatability": {
+        "input": 21,
+        "baseline_stable": 0,
+        "small_sample": true,
+        "detected": [
+          0,
+          2,
+          2,
+          2
+        ],
+        "candidate_kept": [
+          0,
+          0
+        ],
+        "candidate_rates": [
+          null,
+          null
+        ],
+        "both_kept": 0,
+        "both_rate": null,
+        "changed_region_between_candidates": 0,
+        "changed_region_from_baseline": [
+          0,
+          0
+        ],
+        "missing_regions": [
+          [],
+          []
+        ]
+      },
+      "scanned": [
+        0,
+        2,
+        2,
+        2
+      ],
+      "unknown_rates": [
+        null,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "recent_exits": {
+      "detected": [
+        20,
+        20,
+        18,
+        19
+      ],
+      "stable": 18,
+      "retained": 18,
+      "fixed_sha256": "bffa661594d9296d4431d2099061a73461f42faa3bd88beb678379d6cd3a62aa",
+      "repeatability": {
+        "input": 21,
+        "baseline_stable": 18,
+        "small_sample": false,
+        "detected": [
+          20,
+          20,
+          18,
+          19
+        ],
+        "candidate_kept": [
+          17,
+          16
+        ],
+        "candidate_rates": [
+          0.9444444444444444,
+          0.8888888888888888
+        ],
+        "both_kept": 15,
+        "both_rate": 0.8333333333333334,
+        "changed_region_between_candidates": 0,
+        "changed_region_from_baseline": [
+          0,
+          0
+        ],
+        "missing_regions": [
+          [],
+          []
+        ]
+      },
+      "scanned": [
+        20,
+        21,
+        19,
+        19
+      ],
+      "unknown_rates": [
+        0.0,
+        0.047619047619047616,
+        0.05263157894736842,
+        0.0
+      ]
+    },
+    "binaries": {
+      "A": "ead10ee53400050edf8e0f327bf2b02325c7bdd44c6beadfc2d07424fe29b14f",
+      "B": "a7a0fd078ed5e44f127af73b7843a64f466196a6618c7038f7dcdc3dda1358c4"
+    },
+    "controller_restored": true,
+    "country_db_sha256": "f604d54eb3d5a6fdab9747c0c62f0b489134b6d94df9e9eb20f1c5e2a537dbfa",
+    "mihomo_sha256": "ab30f18dbe4daa7923ce119287e6493c190a63eb18ca12ecbc00ab2549ae7a89",
+    "verify_s": [
+      38.062,
+      22.566,
+      20.252,
+      46.668
+    ],
+    "scan": {
+      "candidates": 6144,
+      "tcp_passed": 1235,
+      "tcp_attempts": 4848,
+      "tcp_ms": 49381,
+      "handshake_ms": 41694,
+      "retried_handshakes": 27,
+      "recovered_handshakes": 10,
+      "handshake_attempts": 1701,
+      "handshake_passed": 255,
+      "refine_ms": 41711,
+      "core_ms": 1931,
+      "exit_ms": 35600,
+      "exit_retries": 9,
+      "unknown_exits": 0
+    },
+    "verify": {
+      "selected": 236,
+      "passed": 231,
+      "retries": 20,
+      "recovered": 15,
+      "https_ms": 76306
+    },
+    "tun_off_ms": 251464,
+    "previous_successes": {
+      "total": 238,
+      "reachable_or_udp": 207,
+      "handshake": 164,
+      "selected": 161,
+      "passed": 158
+    }
+  },
+  "p1_overlap": {
+    "accepted": false,
+    "gates": {
+      "baseline_nonempty": true,
+      "no_count_loss": true,
+      "stable_nodes_retained": false,
+      "stable_regions_retained": true,
+      "stable_exits_retained": true,
+      "under_420_seconds": true
+    },
+    "seconds": 305.469,
+    "stages_ms": {
+      "recover": 0,
+      "prepare": 1,
+      "fetch": 20298,
+      "pool": 2283,
+      "candidates": 818,
+      "scan": 168082,
+      "verify": 83955,
+      "phone": 80,
+      "pc": 24406
+    },
+    "counts": {
+      "fetched_ok": 60,
+      "fetched_fail": 17,
+      "fetched_bytes": 30002048,
+      "pool_new": 23046,
+      "pool_union": 44307,
+      "scanned": 263,
+      "verified": 242,
+      "https_ok": 240,
+      "phone_nodes": 4,
+      "online_nodes": 25
+    },
+    "peak_mib": 287.47,
+    "fixed": 30,
+    "passed": [
+      27,
+      28,
+      29,
+      28
+    ],
+    "stable": 26,
+    "retained": 25,
+    "repeatability": {
+      "input": 30,
+      "baseline_stable": 26,
+      "small_sample": false,
+      "detected": [
+        27,
+        28,
+        29,
+        28
+      ],
+      "candidate_kept": [
+        25,
+        25
+      ],
+      "candidate_rates": [
+        0.9615384615384616,
+        0.9615384615384616
+      ],
+      "both_kept": 25,
+      "both_rate": 0.9615384615384616,
+      "changed_region_between_candidates": 0,
+      "changed_region_from_baseline": [
+        0,
+        0
+      ],
+      "missing_regions": [
+        [],
+        []
+      ]
+    },
+    "exit_replay": {
+      "detected": [
+        2,
+        1,
+        1,
+        1
+      ],
+      "stable": 1,
+      "retained": 1,
+      "fixed_sha256": "926df984d8f140e27da12491979ecdd866306395fbea2c35b59355ba2c84592f",
+      "repeatability": {
+        "input": 21,
+        "baseline_stable": 1,
+        "small_sample": true,
+        "detected": [
+          2,
+          1,
+          1,
+          1
+        ],
+        "candidate_kept": [
+          1,
+          1
+        ],
+        "candidate_rates": [
+          1.0,
+          1.0
+        ],
+        "both_kept": 1,
+        "both_rate": 1.0,
+        "changed_region_between_candidates": 0,
+        "changed_region_from_baseline": [
+          0,
+          0
+        ],
+        "missing_regions": [
+          [],
+          []
+        ]
+      },
+      "scanned": [
+        2,
+        1,
+        1,
+        1
+      ],
+      "unknown_rates": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "recent_exits": {
+      "detected": [
+        21,
+        21,
+        19,
+        15
+      ],
+      "stable": 15,
+      "retained": 15,
+      "fixed_sha256": "097e09daaf1b0862d588836bacfb06ccac14c1bcaa83b217849f165b98d3b946",
+      "repeatability": {
+        "input": 21,
+        "baseline_stable": 15,
+        "small_sample": false,
+        "detected": [
+          21,
+          21,
+          19,
+          15
+        ],
+        "candidate_kept": [
+          15,
+          14
+        ],
+        "candidate_rates": [
+          1.0,
+          0.9333333333333333
+        ],
+        "both_kept": 14,
+        "both_rate": 0.9333333333333333,
+        "changed_region_between_candidates": 0,
+        "changed_region_from_baseline": [
+          0,
+          0
+        ],
+        "missing_regions": [
+          [],
+          []
+        ]
+      },
+      "scanned": [
+        21,
+        21,
+        19,
+        16
+      ],
+      "unknown_rates": [
+        0.0,
+        0.0,
+        0.0,
+        0.0625
+      ]
+    },
+    "binaries": {
+      "A": "ead10ee53400050edf8e0f327bf2b02325c7bdd44c6beadfc2d07424fe29b14f",
+      "B": "9d50728a3fc8171ea006935e983d1891abccdd512088a059351a92ec24212de5"
+    },
+    "controller_restored": true,
+    "country_db_sha256": "f604d54eb3d5a6fdab9747c0c62f0b489134b6d94df9e9eb20f1c5e2a537dbfa",
+    "mihomo_sha256": "ab30f18dbe4daa7923ce119287e6493c190a63eb18ca12ecbc00ab2549ae7a89",
+    "verify_s": [
+      54.157,
+      26.296,
+      26.566,
+      55.739
+    ],
+    "scan": {
+      "candidates": 6144,
+      "tcp_passed": 1272,
+      "tcp_attempts": 4848,
+      "tcp_retries": 11,
+      "tcp_recovered": 3,
+      "tcp_ms": 51872,
+      "handshake_ms": 44129,
+      "retried_handshakes": 39,
+      "recovered_handshakes": 20,
+      "handshake_attempts": 1752,
+      "handshake_passed": 263,
+      "refine_ms": 45112,
+      "core_ms": 2293,
+      "exit_ms": 24621,
+      "exit_drain_ms": 5713,
+      "overlapped_exits": 242,
+      "exit_retries": 15,
+      "unknown_exits": 2
+    },
+    "verify": {
+      "selected": 242,
+      "passed": 240,
+      "retries": 22,
+      "recovered": 20,
+      "https_ms": 83928
+    },
+    "tun_off_ms": 256961,
+    "previous_successes": {
+      "total": 238,
+      "reachable_or_udp": 214,
+      "handshake": 171,
+      "selected": 165,
+      "passed": 164
+    }
+  },
+  "p1": {
+    "accepted": false,
+    "gates": {
+      "baseline_nonempty": true,
+      "no_count_loss": true,
+      "stable_nodes_retained": true,
+      "stable_regions_retained": true,
+      "stable_exits_retained": false,
+      "under_420_seconds": true
+    },
+    "seconds": 288.585,
+    "stages_ms": {
+      "recover": 1,
+      "prepare": 1,
+      "fetch": 9747,
+      "pool": 2192,
+      "candidates": 839,
+      "scan": 151735,
+      "verify": 89901,
+      "phone": 161,
+      "pc": 28679
+    },
+    "counts": {
+      "fetched_ok": 60,
+      "fetched_fail": 17,
+      "fetched_bytes": 29996624,
+      "pool_new": 23099,
+      "pool_union": 44360,
+      "scanned": 269,
+      "verified": 244,
+      "https_ok": 242,
+      "phone_nodes": 5,
+      "online_nodes": 23
+    },
+    "peak_mib": 285.51,
+    "fixed": 30,
+    "passed": [
+      28,
+      28,
+      28,
+      27
+    ],
+    "stable": 26,
+    "retained": 26,
+    "repeatability": {
+      "input": 30,
+      "baseline_stable": 26,
+      "small_sample": false,
+      "detected": [
+        28,
+        28,
+        28,
+        27
+      ],
+      "candidate_kept": [
+        26,
+        26
+      ],
+      "candidate_rates": [
+        1.0,
+        1.0
+      ],
+      "both_kept": 26,
+      "both_rate": 1.0,
+      "changed_region_between_candidates": 0,
+      "changed_region_from_baseline": [
+        0,
+        0
+      ],
+      "missing_regions": [
+        [],
+        []
+      ]
+    },
+    "exit_replay": {
+      "detected": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "stable": 0,
+      "retained": 0,
+      "fixed_sha256": "926df984d8f140e27da12491979ecdd866306395fbea2c35b59355ba2c84592f",
+      "repeatability": {
+        "input": 21,
+        "baseline_stable": 0,
+        "small_sample": true,
+        "detected": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "candidate_kept": [
+          0,
+          0
+        ],
+        "candidate_rates": [
+          null,
+          null
+        ],
+        "both_kept": 0,
+        "both_rate": null,
+        "changed_region_between_candidates": 0,
+        "changed_region_from_baseline": [
+          0,
+          0
+        ],
+        "missing_regions": [
+          [],
+          []
+        ]
+      },
+      "scanned": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "unknown_rates": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "recent_exits": {
+      "detected": [
+        17,
+        21,
+        20,
+        21
+      ],
+      "stable": 17,
+      "retained": 17,
+      "fixed_sha256": "71eeb3e6a6e6d63458cbb62e728c834c0c689e15aa5561f948c19feeca513b24",
+      "repeatability": {
+        "input": 21,
+        "baseline_stable": 17,
+        "small_sample": false,
+        "detected": [
+          17,
+          21,
+          20,
+          21
+        ],
+        "candidate_kept": [
+          17,
+          16
+        ],
+        "candidate_rates": [
+          1.0,
+          0.9411764705882353
+        ],
+        "both_kept": 16,
+        "both_rate": 0.9411764705882353,
+        "changed_region_between_candidates": 0,
+        "changed_region_from_baseline": [
+          0,
+          0
+        ],
+        "missing_regions": [
+          [],
+          []
+        ]
+      },
+      "scanned": [
+        17,
+        21,
+        20,
+        21
+      ],
+      "unknown_rates": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "binaries": {
+      "A": "ead10ee53400050edf8e0f327bf2b02325c7bdd44c6beadfc2d07424fe29b14f",
+      "B": "ec8c303eb1079ee469e4359479fddee6f3c4c77947d5ac9fcf78017d7f904091"
+    },
+    "controller_restored": true,
+    "country_db_sha256": "f604d54eb3d5a6fdab9747c0c62f0b489134b6d94df9e9eb20f1c5e2a537dbfa",
+    "mihomo_sha256": "ab30f18dbe4daa7923ce119287e6493c190a63eb18ca12ecbc00ab2549ae7a89",
+    "verify_s": [
+      53.742,
+      26.83,
+      30.376,
+      49.741
+    ],
+    "scan": {
+      "candidates": 6144,
+      "tcp_passed": 1280,
+      "tcp_attempts": 4848,
+      "tcp_retries": 21,
+      "tcp_recovered": 12,
+      "tcp_ms": 38970,
+      "handshake_ms": 44068,
+      "retried_handshakes": 33,
+      "recovered_handshakes": 12,
+      "handshake_attempts": 1755,
+      "handshake_passed": 269,
+      "refine_ms": 41167,
+      "core_ms": 2172,
+      "exit_ms": 25302,
+      "exit_drain_ms": 8752,
+      "overlapped_exits": 251,
+      "exit_retries": 8,
+      "unknown_exits": 2
+    },
+    "verify": {
+      "selected": 244,
+      "passed": 242,
+      "retries": 25,
+      "recovered": 23,
+      "isolated_rechecks": 4,
+      "isolated_recovered": 3,
+      "https_ms": 89872
+    },
+    "tun_off_ms": 246412,
+    "previous_successes": {
+      "total": 238,
+      "reachable_or_udp": 210,
+      "handshake": 167,
+      "selected": 160,
+      "passed": 159
+    }
+  },
+  "previous_passed": {
+    "p0": 158,
+    "p1": 159,
+    "both": 146,
+    "p0_only": 12,
+    "p1_only": 13
+  },
+  "common_selected": {
+    "total": 213,
+    "p0": 212,
+    "p1": 212,
+    "both": 211,
+    "p0_only": 1,
+    "p1_only": 1
+  },
+  "all_successes": {
+    "p0": 231,
+    "p1": 242,
+    "both": 211,
+    "p0_only": 20,
+    "p1_only": 31
+  }
+}

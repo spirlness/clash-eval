@@ -9,6 +9,7 @@
 //! - [`TempCore`] 启动独立内核，`prepare` 阶段同样用 `-t` 剔除非法节点，
 //!   请求控制器 API 时**直连**（绕过系统代理和 TUN）。
 
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
@@ -184,9 +185,42 @@ impl PortReservations {
     }
 }
 
+/// 临时内核的代理流量路由模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoutingMode {
+    Auto,
+    Direct,
+    Global,
+}
+
+impl RoutingMode {
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "direct" => Ok(Self::Direct),
+            "global" => Ok(Self::Global),
+            _ => bail!("temp_core.routing_mode 仅支持 auto、direct、global"),
+        }
+    }
+}
+
+/// 判断节点名称是否满足 `IN-USER,<user>,<name>` 规则格式要求：非空、唯一且无逗号/换行/空字符。
+fn can_direct_route(nodes: &[Node]) -> bool {
+    let mut seen = HashSet::with_capacity(nodes.len());
+    for node in nodes {
+        let Some(name) = node.get("name").and_then(Value::as_str) else {
+            return false;
+        };
+        if name.is_empty() || name.contains([',', '\r', '\n', '\0']) || !seen.insert(name) {
+            return false;
+        }
+    }
+    true
+}
+
 /// 连接失败只能说明端口现在不可连接；成功绑定仍可能与其他监听器竞争。
 /// 启动前后都必须结合子进程状态确认，绝不清理不属于本实例的进程。
-fn ensure_ports_available(port: i64, mixed_port: i64) -> Result<()> {
+fn ensure_ports_available(port: i64, mixed_port: i64, need_udp: bool) -> Result<()> {
     let mut tcp_reservations = Vec::with_capacity(2);
     let mut udp_reservation = None;
     for (label, port) in [("控制器", port), ("mixed", mixed_port)] {
@@ -197,7 +231,7 @@ fn ensure_ports_available(port: i64, mixed_port: i64) -> Result<()> {
         if TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
             bail!("临时内核{label}端口 {port} 已被占用，请关闭对应程序后重试");
         }
-        if label == "mixed" {
+        if label == "mixed" && need_udp {
             udp_reservation = Some(UdpSocket::bind(address).with_context(|| {
                 format!("临时内核{label}端口 {port} 的 UDP 不可用，请检查占用或修改 temp_core 配置")
             })?);
@@ -337,6 +371,57 @@ fn build_config_with_secret(cfg: &Config, nodes: &[Node], secret: &str) -> Value
     Value::Object(root)
 }
 
+/// 组装基于 `listeners` + `IN-USER` 的单核直连路由配置，末尾以 `MATCH,REJECT` 兜底防止泄露本机 IP。
+fn build_direct_config_with_secret(cfg: &Config, nodes: &[Node], secret: &str) -> Value {
+    let names: Vec<Value> = nodes
+        .iter()
+        .map(|node| node.get("name").cloned().unwrap_or(Value::Null))
+        .collect();
+    let proxies: Vec<Value> = nodes.iter().cloned().map(Value::Object).collect();
+    let mut users: Vec<Value> = Vec::with_capacity(nodes.len());
+    let mut rules: Vec<Value> = Vec::with_capacity(nodes.len() + 1);
+    for (idx, node) in nodes.iter().enumerate() {
+        let user = format!("u{idx:04}");
+        let name = node.get("name").and_then(Value::as_str).unwrap_or_default();
+        users.push(json!({"username": user, "password": secret}));
+        rules.push(Value::String(format!("IN-USER,{user},{name}")));
+    }
+    rules.push(Value::String("MATCH,REJECT".to_string()));
+    let mixed_port = cfg.get_i64("temp_core.mixed_port", 7893);
+    let mut root = Map::new();
+    root.insert("allow-lan".to_string(), Value::Bool(false));
+    root.insert("mode".to_string(), Value::String("rule".to_string()));
+    root.insert(
+        "log-level".to_string(),
+        Value::String("warning".to_string()),
+    );
+    root.insert(
+        "external-controller".to_string(),
+        Value::String(format!("127.0.0.1:{}", cfg.get_i64("temp_core.port", 9099))),
+    );
+    root.insert("secret".to_string(), Value::String(secret.to_string()));
+    if let Some(iface) = crate::bypass::active_interface_name() {
+        root.insert("interface-name".to_string(), Value::String(iface));
+    }
+    root.insert(
+        "listeners".to_string(),
+        json!([{
+            "name": "probe-http",
+            "type": "http",
+            "port": mixed_port,
+            "listen": "127.0.0.1",
+            "users": users,
+        }]),
+    );
+    root.insert("proxies".to_string(), Value::Array(proxies));
+    root.insert(
+        "proxy-groups".to_string(),
+        json!([{"name": "GLOBAL", "type": "select", "proxies": names}]),
+    );
+    root.insert("rules".to_string(), Value::Array(rules));
+    Value::Object(root)
+}
+
 /// 用内核 `-t` 逐条剔除订阅里内核拒绝的节点；返回被剔除的名称。
 ///
 /// 每轮把配置写到 `<workdir>/check-<tag>.yaml` 再跑 `-t`，按 `proxy N:`
@@ -470,7 +555,10 @@ pub struct TempCore {
     path: PathBuf,
     log_path: PathBuf,
     control: CoreClient,
-    pins: std::collections::HashMap<String, String>,
+    routing_mode: RoutingMode,
+    direct_routing: bool,
+    route_users: Arc<HashMap<String, String>>,
+    pins: HashMap<String, String>,
     log_handle: Option<File>,
     _private_home: Option<tempfile::TempDir>,
     port_reservations: Option<PortReservations>,
@@ -495,6 +583,39 @@ impl TempCore {
         log_path: &Path,
         prepare: bool,
     ) -> Result<Self> {
+        Self::new_with_routing(
+            cfg,
+            nodes,
+            tag,
+            workdir,
+            log_path,
+            prepare,
+            RoutingMode::Global,
+        )
+    }
+
+    /// 供 `scan` / `verify` 主临时内核使用：读取 `temp_core.routing_mode`（默认 `auto`）启用单核直连路由并在不支持时自动回退。
+    pub fn for_probe(
+        cfg: &Config,
+        nodes: Vec<Node>,
+        tag: &str,
+        workdir: &Path,
+        log_path: &Path,
+        prepare: bool,
+    ) -> Result<Self> {
+        let routing_mode = RoutingMode::parse(&cfg.get_str("temp_core.routing_mode", "auto"))?;
+        Self::new_with_routing(cfg, nodes, tag, workdir, log_path, prepare, routing_mode)
+    }
+
+    fn new_with_routing(
+        cfg: &Config,
+        nodes: Vec<Node>,
+        tag: &str,
+        workdir: &Path,
+        log_path: &Path,
+        prepare: bool,
+        routing_mode: RoutingMode,
+    ) -> Result<Self> {
         std::fs::create_dir_all(workdir)
             .with_context(|| format!("无法创建目录 {}", workdir.display()))?;
         if let Some(parent) = log_path.parent() {
@@ -512,6 +633,9 @@ impl TempCore {
             dropped: Vec::new(),
             path: workdir.join(format!("core-{tag}.yaml")),
             log_path: log_path.to_path_buf(),
+            routing_mode,
+            direct_routing: routing_mode != RoutingMode::Global,
+            route_users: Arc::new(HashMap::new()),
             pins: Default::default(),
             control: CoreClient {
                 port: cfg.get_i64("temp_core.port", 9099),
@@ -653,8 +777,43 @@ impl TempCore {
         tun.ensure_active()
     }
 
+    fn rebuild_route_users(&mut self) {
+        if !self.direct_routing {
+            self.route_users = Arc::new(HashMap::new());
+            return;
+        }
+        let mut map = HashMap::with_capacity(self.nodes.len());
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if let Some(name) = node.get("name").and_then(Value::as_str) {
+                map.insert(name.to_string(), format!("u{idx:04}"));
+            }
+        }
+        self.route_users = Arc::new(map);
+    }
+
+    pub fn direct_routing(&self) -> bool {
+        self.direct_routing
+    }
+
+    pub fn route_auth(&self, name: &str) -> Option<(String, String)> {
+        if !self.direct_routing {
+            return None;
+        }
+        self.route_users
+            .get(name)
+            .map(|user| (user.clone(), self.control.secret.clone()))
+    }
+
+    pub(crate) fn route_users(&self) -> Arc<HashMap<String, String>> {
+        Arc::clone(&self.route_users)
+    }
+
     fn runtime_config(&self) -> Value {
-        let mut config = build_config_with_secret(&self.cfg, &self.nodes, &self.control.secret);
+        let mut config = if self.direct_routing {
+            build_direct_config_with_secret(&self.cfg, &self.nodes, &self.control.secret)
+        } else {
+            build_config_with_secret(&self.cfg, &self.nodes, &self.control.secret)
+        };
         if !self.pins.is_empty() {
             for node in config["proxies"].as_array_mut().expect("proxies 数组") {
                 let Some((host, ip)) = node["server"]
@@ -693,6 +852,19 @@ impl TempCore {
 
     pub(crate) fn prepare_while(&mut self, ensure_active: impl Fn() -> Result<()>) -> Result<()> {
         let data_dir = self.cfg.path("paths.coretest", Some("coretest")).ok();
+        if self.direct_routing && !can_direct_route(&self.nodes) {
+            match self.routing_mode {
+                RoutingMode::Direct => {
+                    bail!("直连路由要求节点名称非空、唯一且不含逗号或换行");
+                }
+                RoutingMode::Auto => {
+                    log("节点名称不满足直连路由要求，自动回退 GLOBAL 模式");
+                    self.direct_routing = false;
+                    self.route_users = Arc::new(HashMap::new());
+                }
+                RoutingMode::Global => {}
+            }
+        }
         for _ in 0..PREPARE_LIMIT {
             ensure_active()?;
             if self.nodes.is_empty() {
@@ -706,9 +878,19 @@ impl TempCore {
                 CONFIG_TEST_TIMEOUT,
             )?;
             if ok {
+                self.rebuild_route_users();
                 return Ok(());
             }
             let Some(idx) = proxy_index(&msg) else {
+                if self.direct_routing && self.routing_mode == RoutingMode::Auto {
+                    log(format!(
+                        "临时内核不支持直连规则路由，自动回退 GLOBAL 模式：{}",
+                        tail_chars(&msg, 200)
+                    ));
+                    self.direct_routing = false;
+                    self.route_users = Arc::new(HashMap::new());
+                    continue;
+                }
                 bail!("临时内核配置无效：\n{}", tail_chars(&msg, 1500));
             };
             if idx >= self.nodes.len() {
@@ -733,7 +915,10 @@ impl TempCore {
                 bail!("临时内核端口预留与配置不一致");
             }
         } else {
-            ensure_ports_available(self.control.port, mixed_port)?;
+            ensure_ports_available(self.control.port, mixed_port, !self.direct_routing)?;
+        }
+        if self.direct_routing && self.route_users.is_empty() && !self.nodes.is_empty() {
+            self.rebuild_route_users();
         }
         let mixed_addr = loopback(mixed_port)?;
         dump_yaml(&self.path, &self.runtime_config())?;
@@ -771,9 +956,12 @@ impl TempCore {
                 let log = std::fs::read(&self.log_path)
                     .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                     .unwrap_or_default();
-                if log.contains("Start Mixed(http+socks) server error") {
+                if log.contains("Start Mixed(http+socks) server error")
+                    || ((log.contains("Start HTTP") || log.contains("Start listener"))
+                        && log.contains("error"))
+                {
                     self.close();
-                    bail!("临时内核混合端口启动失败：\n{}", tail_chars(&log, 800));
+                    bail!("临时内核代理监听启动失败：\n{}", tail_chars(&log, 800));
                 }
                 if TcpStream::connect_timeout(&mixed_addr, Duration::from_millis(250)).is_ok() {
                     return Ok(());
@@ -807,13 +995,19 @@ impl TempCore {
 
     /// 停止内核并关闭日志句柄。
     pub fn close(&mut self) {
+        self.close_confirmed();
+    }
+
+    pub(crate) fn close_confirmed(&mut self) -> bool {
+        let mut exited = true;
         if let Some(proc) = self.control.proc.take() {
             let mut child = proc.lock().unwrap_or_else(|err| err.into_inner());
             let _ = child.kill();
-            let _ = wait_briefly(&mut child, CLOSE_WAIT);
+            exited = wait_briefly(&mut child, CLOSE_WAIT);
         }
         self.log_handle = None;
         self.port_reservations = None;
+        exited
     }
 
     /// 返回本次子进程 PID，供调用方记录和诊断；不用于查找或终止其他进程。
@@ -1132,9 +1326,120 @@ mod tests {
                 *port != mixed_port && TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok()
             })
             .expect("找到空闲控制器端口");
-        let err = ensure_ports_available(controller_port.into(), mixed_port.into()).unwrap_err();
+        let err =
+            ensure_ports_available(controller_port.into(), mixed_port.into(), true).unwrap_err();
         assert!(err.to_string().contains("UDP"), "{err}");
+        assert!(ensure_ports_available(controller_port.into(), mixed_port.into(), false).is_ok());
         drop(udp);
+    }
+
+    #[test]
+    fn direct_config_uses_in_user_listener_reject_fallback_and_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            root: dir.path().into(),
+            data: crate::config::defaults(),
+            source: None,
+        };
+        cfg.data["temp_core"]["port"] = json!(9311);
+        cfg.data["temp_core"]["mixed_port"] = json!(9312);
+        cfg.data["temp_core"]["secret"] = json!("s3cr3t");
+        cfg.data["temp_core"]["routing_mode"] = json!("direct");
+        let dns = crate::net::DnsCache::default();
+        dns.lock()
+            .unwrap()
+            .insert("edge.example".into(), Some("8.8.4.4".parse().unwrap()));
+        let tun =
+            crate::tun::TunGuard::new_bypass(&cfg, crate::tun::DirectPath::AlreadyOff).unwrap();
+        let nodes = vec![serde_json::from_value(
+            json!({"name":"m0000","server":"edge.example","port":443,"type":"vless","network":"ws"}),
+        )
+        .unwrap()];
+        let mut core = TempCore::for_probe(
+            &cfg,
+            nodes,
+            "direct",
+            dir.path(),
+            &dir.path().join("direct.log"),
+            false,
+        )
+        .unwrap();
+        core.restrict_endpoints(&dns, &tun).unwrap();
+        core.rebuild_route_users();
+        assert!(core.direct_routing());
+        assert_eq!(
+            core.route_auth("m0000"),
+            Some(("u0000".to_string(), "s3cr3t".to_string()))
+        );
+        let config = core.runtime_config();
+        assert!(config.get("mixed-port").is_none());
+        assert_eq!(config["mode"], "rule");
+        assert_eq!(config["listeners"][0]["type"], "http");
+        assert_eq!(config["listeners"][0]["port"], 9312);
+        assert_eq!(config["listeners"][0]["listen"], "127.0.0.1");
+        assert_eq!(
+            config["listeners"][0]["users"],
+            json!([{"username":"u0000","password":"s3cr3t"}])
+        );
+        assert_eq!(
+            config["rules"],
+            json!(["IN-USER,u0000,m0000", "MATCH,REJECT"])
+        );
+        assert_eq!(config["proxies"][0]["server"], "8.8.4.4");
+        assert_eq!(config["proxies"][0]["servername"], "edge.example");
+        assert_eq!(
+            config["proxies"][0]["ws-opts"]["headers"]["Host"],
+            "edge.example"
+        );
+    }
+
+    #[test]
+    fn unsafe_node_name_falls_back_in_auto_and_errors_in_direct() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_node = |name: &str| {
+            serde_json::from_value(
+                json!({"name": name, "server": "127.0.0.1", "port": 1080, "type": "socks5"}),
+            )
+            .unwrap()
+        };
+        assert!(!can_direct_route(&[make_node("a,b")]));
+        assert!(!can_direct_route(&[make_node("a\nb")]));
+        assert!(!can_direct_route(&[make_node("dup"), make_node("dup")]));
+        assert!(!can_direct_route(&[make_node("")]));
+        assert!(can_direct_route(&[make_node("m0000"), make_node("m0001")]));
+
+        let mut cfg = Config {
+            root: dir.path().into(),
+            data: crate::config::defaults(),
+            source: None,
+        };
+        cfg.data["clash"]["exe"] = json!(dir.path().join("missing-mihomo.exe"));
+        cfg.data["temp_core"]["routing_mode"] = json!("direct");
+        let mut direct_core = TempCore::for_probe(
+            &cfg,
+            vec![make_node("bad,name")],
+            "bad-direct",
+            dir.path(),
+            &dir.path().join("bad-direct.log"),
+            false,
+        )
+        .unwrap();
+        let err = direct_core.prepare().unwrap_err();
+        assert!(err.to_string().contains("直连路由"), "{err}");
+
+        cfg.data["temp_core"]["routing_mode"] = json!("auto");
+        let mut auto_core = TempCore::for_probe(
+            &cfg,
+            vec![make_node("bad,name")],
+            "bad-auto",
+            dir.path(),
+            &dir.path().join("bad-auto.log"),
+            false,
+        )
+        .unwrap();
+        let err = auto_core.prepare().unwrap_err();
+        assert!(!auto_core.direct_routing());
+        assert!(err.to_string().contains("无法启动内核"), "{err}");
     }
 
     #[test]

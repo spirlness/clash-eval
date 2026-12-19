@@ -38,7 +38,8 @@ const DEFAULTS_JSON: &str = r#"{
     "port": 9099,
     "secret": "",
     "switch_wait_ms": 300,
-    "mixed_port": 7893
+    "mixed_port": 7893,
+    "routing_mode": "auto"
   },
   "geo": {
     "online_fallback": false
@@ -67,12 +68,14 @@ const DEFAULTS_JSON: &str = r#"{
     "handshake_workers": 80,
     "refine_workers": 24,
     "exit_workers": 6,
+    "exit_concurrency": 24,
     "retry_exit": true,
     "delay_timeout": 6000,
     "refine_rounds": 2
   },
   "verify": {
     "workers": 6,
+    "concurrency": 16,
     "retry_transport": true,
     "max_ms": 4000,
     "top_extra": 14,
@@ -344,6 +347,7 @@ pub(crate) struct Concurrency {
 #[derive(serde::Deserialize)]
 pub(crate) struct VerifySettings {
     pub workers: u8,
+    pub concurrency: usize,
 }
 #[derive(serde::Deserialize)]
 pub(crate) struct PcSettings {
@@ -355,6 +359,7 @@ pub(crate) struct ScanSettings {
     pub handshake_workers: usize,
     pub refine_workers: usize,
     pub exit_workers: i64,
+    pub exit_concurrency: usize,
     pub retry_exit: bool,
 }
 #[derive(serde::Deserialize)]
@@ -372,6 +377,13 @@ pub fn validate_bypass_mode(mode: &str) -> Result<()> {
     match mode.trim().to_ascii_lowercase().as_str() {
         "disable_tun" | "off" | "auto" | "interface" | "process" | "process_rule" => Ok(()),
         _ => bail!("network.bypass_mode 仅支持 disable_tun、auto、interface、process"),
+    }
+}
+
+pub fn validate_routing_mode(mode: &str) -> Result<()> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "auto" | "direct" | "global" => Ok(()),
+        _ => bail!("temp_core.routing_mode 仅支持 auto、direct、global"),
     }
 }
 
@@ -425,7 +437,9 @@ pub fn validate(cfg: &Config) -> Result<()> {
         ("temp_core.switch_wait_ms", 300),
         ("pc.recheck_workers", 16),
         ("verify.workers", 12),
+        ("verify.concurrency", 48),
         ("scan.exit_workers", 12),
+        ("scan.exit_concurrency", 64),
         ("scan.tcp_workers", 1024),
         ("scan.handshake_workers", 512),
         ("scan.refine_workers", 512),
@@ -463,6 +477,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
         crate::phone_output::validate_phone_token(&phone_token)?;
     }
     validate_bypass_mode(&cfg.get_str("network.bypass_mode", "disable_tun"))?;
+    validate_routing_mode(&cfg.get_str("temp_core.routing_mode", "auto"))?;
     let bind_ip = cfg.get_str("network.bind_ip", "");
     let bind_ip = bind_ip.trim();
     if !bind_ip.is_empty() {
@@ -499,4 +514,33 @@ fn legacy_config_without_switch_wait_ms_loads_and_validates() {
     let cfg = load(Some(&cfg_path)).unwrap();
     validate(&cfg).unwrap();
     assert_eq!(cfg.get_i64("temp_core.switch_wait_ms", 0), 300);
+    assert_eq!(cfg.get_str("temp_core.routing_mode", ""), "auto");
+    assert_eq!(cfg.get_i64("scan.exit_concurrency", 0), 24);
+    assert_eq!(cfg.get_i64("verify.concurrency", 0), 16);
+}
+
+#[test]
+fn invalid_routing_mode_and_direct_concurrency_are_rejected() {
+    let base = || Config {
+        data: defaults(),
+        source: None,
+        root: ".".into(),
+    };
+    let mut cfg = base();
+    cfg.data["temp_core"]["routing_mode"] = serde_json::json!("bogus");
+    assert!(validate(&cfg)
+        .unwrap_err()
+        .to_string()
+        .contains("routing_mode"));
+
+    for (section, key, bad) in [
+        ("scan", "exit_concurrency", 0),
+        ("scan", "exit_concurrency", 65),
+        ("verify", "concurrency", 0),
+        ("verify", "concurrency", 49),
+    ] {
+        let mut cfg = base();
+        cfg.data[section][key] = serde_json::json!(bad);
+        assert!(validate(&cfg).is_err(), "{section}.{key}={bad} 应被拒绝");
+    }
 }

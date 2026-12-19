@@ -79,6 +79,7 @@ pub(super) fn measure(
     core_guard: &CorePool,
     tun: &TunGuard,
     recent: &HashSet<String>,
+    exits: Option<&std::sync::mpsc::SyncSender<String>>,
 ) -> Result<Report> {
     let delay_timeout = cfg.get_i64("scan.delay_timeout", 6000).max(0) as u64;
     let started = Instant::now();
@@ -223,6 +224,10 @@ pub(super) fn measure(
             sample.rounds.extend(later);
             if best > 0 {
                 sample.best = sample.best.min(best);
+            }
+            if let Some(tx) = exits {
+                // Never block a refinement worker behind slow exit probes.
+                let _ = tx.try_send(node_name(&sample.node));
             }
             finished.lock().unwrap().push((index, sample));
         }

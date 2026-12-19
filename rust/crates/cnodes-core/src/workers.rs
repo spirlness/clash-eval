@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{bail, Result};
 use pool::close_shared_cores;
-pub(crate) use pool::{drain, ClientRequest, CorePool, Lane};
+pub(crate) use pool::{drain, ClientRequest, CorePool, DirectRoute, DirectWorkerClient, Lane};
 use std::{
     sync::Arc,
     time::{Duration, Instant},

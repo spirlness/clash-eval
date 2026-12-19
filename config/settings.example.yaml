@@ -22,6 +22,8 @@ temp_core:
   secret: ''
   switch_wait_ms: 300
   mixed_port: 7893
+  # 临时内核路由模式：auto（默认，优先单核 IN-USER 直连路由，不支持时自动回退）| direct（强制单核直连）| global（传统多核切 GLOBAL）
+  routing_mode: auto
 geo:
   online_fallback: false
 network:
@@ -48,11 +50,15 @@ scan:
   refine_workers: 24
   # 出口探测最多使用的临时内核数。设为 1 可减少内存占用。
   exit_workers: 6
+  # 直连路由模式下的出口探测并发数，1 到 64；global 回退模式沿用 exit_workers。
+  exit_concurrency: 24
   retry_exit: true
   delay_timeout: 6000
   refine_rounds: 2
 verify:
   workers: 6
+  # 直连路由模式下的验证并发节点数，1 到 48；global 回退模式沿用 workers。
+  concurrency: 16
   retry_transport: true
   max_ms: 4000
   top_extra: 14

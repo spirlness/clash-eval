@@ -62,12 +62,18 @@ fn stage(run: &Run, name: &str) -> Result<Value> {
          planned_lanes working_lanes returned_jobs refine_peak overlapped_refinements \
          deferred_retries first_failed_nodes first_transport_failures final_failed_nodes retry_backoff_ms \
          candidates raw_candidates handshake_attempts handshake_passed rejected_by_core \
-         passed selected tcp_attempts tcp_passed cache_hits \
-         tcp_workers handshake_workers refine_workers exit_workers exit_retries \
+         passed selected tcp_attempts tcp_passed tcp_retries tcp_recovered cache_hits \
+         tcp_workers handshake_workers refine_workers exit_workers exit_concurrency exit_retries \
          unknown_exits retried_handshakes recovered_handshakes tcp_ms handshake_ms \
-         refine_ms core_ms exit_ms https_ms lanes \
-         retries recovered transport_failures http_failures core_rejected \
+         refine_ms core_ms exit_ms exit_drain_ms overlapped_exits https_ms lanes cores \
+         retries recovered isolated_rechecks isolated_recovered transport_failures http_failures core_rejected \
          switch_failures init_failures");
+    if let Some(mode) = v["routing_mode"]
+        .as_str()
+        .filter(|m| matches!(*m, "direct" | "global"))
+    {
+        result["routing_mode"] = json!(mode);
+    }
     for k in ["latency_ms", "handshake_latency_ms"] {
         if v[k].is_object() {
             result[k] = numeric(&v[k], "count p50 p90 p95 p99");
@@ -262,5 +268,28 @@ mod tests {
         assert_eq!(row["not_retested"], 1);
         assert_eq!(row["lost_on_common"], 1);
         assert!(!row.to_string().contains("secret"));
+    }
+    #[test]
+    fn routing_mode_allowlist_drops_unknown_strings() {
+        let temp = tempfile::tempdir().unwrap();
+        let run = Run {
+            path: temp.path().into(),
+        };
+        util::write_json(
+            &run.file("scan-metrics.json"),
+            &json!({"routing_mode":"direct","exit_concurrency":24}),
+        )
+        .unwrap();
+        util::write_json(
+            &run.file("verify-metrics.json"),
+            &json!({"routing_mode":"LEAK-SECRET","cores":1}),
+        )
+        .unwrap();
+        let out = snapshot(&run).unwrap();
+        assert_eq!(out["scan"]["routing_mode"], "direct");
+        assert_eq!(out["scan"]["exit_concurrency"], 24);
+        assert!(out["verify"].get("routing_mode").is_none());
+        assert_eq!(out["verify"]["cores"], 1);
+        assert!(!out.to_string().contains("LEAK-SECRET"));
     }
 }

@@ -214,7 +214,7 @@ fn tcp_budget_honors_user_limit() {
     );
 }
 
-/// 批量并发 TCP 探活：先并发完成 DNS 解析，再通过非阻塞事件循环批量探测端口连通性。
+/// 批量并发 TCP 探活：Windows 上边解析边发起非阻塞连接，按原始下标回填结果。
 pub(crate) fn tcp_probe_batch<'a>(
     todo: &[(&'a str, &Node)],
     timeout: Duration,
@@ -226,51 +226,47 @@ pub(crate) fn tcp_probe_batch<'a>(
         return Vec::new();
     }
     let resolve_threads = workers.clamp(1, 128).min(todo.len());
-    let resolved: Vec<(Option<SocketAddrV4>, Duration)> = rayon::ThreadPoolBuilder::new()
-        .num_threads(resolve_threads)
-        .build()
-        .map(|pool| {
-            pool.install(|| {
-                todo.par_iter()
-                    .map(|(_, node)| {
-                        let started = Instant::now();
-                        let target = resolve_tcp_target(node, dns);
-                        let elapsed = started.elapsed();
-                        if target.is_none() {
-                            on_done();
-                        }
-                        (target, elapsed)
-                    })
-                    .collect()
-            })
-        })
-        .unwrap_or_else(|_| {
-            todo.iter()
-                .map(|(_, node)| {
-                    let started = Instant::now();
-                    let target = resolve_tcp_target(node, dns);
-                    let elapsed = started.elapsed();
-                    if target.is_none() {
-                        on_done();
-                    }
-                    (target, elapsed)
-                })
-                .collect()
-        });
-
-    let targets: Vec<Option<SocketAddrV4>> = resolved.iter().map(|(t, _)| *t).collect();
     let outbound = crate::bypass::active_outbound();
-    let connected = connect_batch(
-        &targets,
-        non_zero(timeout),
-        workers,
-        outbound.as_ref(),
-        on_done,
-    );
+    let (resolved, connected) = std::thread::scope(|scope| {
+        // A slow DNS lookup must not hold up endpoints already cleared by the
+        // public-address filter. Only the poll loop owns the connection budget.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let resolver = scope.spawn(move || {
+            let resolve = |(idx, (_, node)): (usize, &(&str, &Node))| {
+                let started = Instant::now();
+                let target = resolve_tcp_target(node, dns);
+                let elapsed = started.elapsed();
+                if let Some(target) = target {
+                    let _ = tx.send((idx, target));
+                } else {
+                    on_done();
+                }
+                elapsed
+            };
+            match rayon::ThreadPoolBuilder::new()
+                .num_threads(resolve_threads)
+                .build()
+            {
+                Ok(pool) => {
+                    pool.install(|| todo.par_iter().enumerate().map(resolve).collect::<Vec<_>>())
+                }
+                Err(_) => todo.iter().enumerate().map(resolve).collect(),
+            }
+        });
+        let connections = connect_batch(
+            todo.len(),
+            rx,
+            non_zero(timeout),
+            workers,
+            outbound.as_ref(),
+            on_done,
+        );
+        (resolver.join().expect("TCP 解析线程异常"), connections)
+    });
     todo.iter()
         .zip(resolved)
         .zip(connected)
-        .map(|(((key, _), (_, resolve_time)), (conn, connect_time))| {
+        .map(|(((key, _), resolve_time), (conn, connect_time))| {
             (
                 *key,
                 TcpProbe {
@@ -285,7 +281,8 @@ pub(crate) fn tcp_probe_batch<'a>(
 
 #[cfg(windows)]
 fn connect_batch(
-    targets: &[Option<SocketAddrV4>],
+    count: usize,
+    ready_targets: std::sync::mpsc::Receiver<(usize, SocketAddrV4)>,
     timeout: Duration,
     workers: usize,
     outbound: Option<&crate::bypass::OutboundBind>,
@@ -340,16 +337,10 @@ fn connect_batch(
     // 确保 Winsock 已初始化。
     let _ = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP));
 
-    let mut out: Vec<(Option<(String, i64)>, Duration)> =
-        vec![(None, Duration::ZERO); targets.len()];
-    let mut queue: Vec<usize> = targets
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, target)| target.map(|_| idx))
-        .rev()
-        .collect();
-    let max_inflight = effective_tcp_workers(workers, targets.len());
-    let mut inflight: Vec<Inflight> = Vec::with_capacity(max_inflight.min(queue.len()));
+    let mut out: Vec<(Option<(String, i64)>, Duration)> = vec![(None, Duration::ZERO); count];
+    let max_inflight = effective_tcp_workers(workers, count);
+    let mut inflight: Vec<Inflight> = Vec::with_capacity(max_inflight);
+    let mut fds = Vec::with_capacity(max_inflight);
 
     let finish = |out: &mut [(Option<(String, i64)>, Duration)],
                   idx: usize,
@@ -363,12 +354,15 @@ fn connect_batch(
         on_done();
     };
 
-    let refill = |queue: &mut Vec<usize>,
-                  inflight: &mut Vec<Inflight>,
-                  out: &mut [(Option<(String, i64)>, Duration)]| {
+    loop {
         while inflight.len() < max_inflight {
-            let Some(idx) = queue.pop() else { break };
-            let target = targets[idx].expect("队列只包含合法目标");
+            // Never wait for DNS while a socket has a live timeout.
+            let next = if inflight.is_empty() {
+                ready_targets.recv().ok()
+            } else {
+                ready_targets.try_recv().ok()
+            };
+            let Some((idx, target)) = next else { break };
             let total_started = Instant::now();
             match start_nonblocking(target, outbound) {
                 StartOutcome::Pending(socket) => inflight.push(Inflight {
@@ -393,28 +387,25 @@ fn connect_batch(
                             total_started,
                         }),
                         StartOutcome::Immediate(ms2) => {
-                            finish(out, idx, target, Some(ms.min(ms2)), total_started);
+                            finish(&mut out, idx, target, Some(ms.min(ms2)), total_started);
                         }
                         StartOutcome::Failed => {
-                            finish(out, idx, target, Some(ms), total_started);
+                            finish(&mut out, idx, target, Some(ms), total_started);
                         }
                     }
                 }
-                StartOutcome::Failed => finish(out, idx, target, None, total_started),
+                StartOutcome::Failed => finish(&mut out, idx, target, None, total_started),
             }
         }
-    };
-
-    refill(&mut queue, &mut inflight, &mut out);
-    while !inflight.is_empty() {
-        let mut fds: Vec<WSAPOLLFD> = inflight
-            .iter()
-            .map(|slot| WSAPOLLFD {
-                fd: slot.socket.as_raw_socket() as usize,
-                events: POLLOUT,
-                revents: 0,
-            })
-            .collect();
+        if inflight.is_empty() {
+            break;
+        }
+        fds.clear();
+        fds.extend(inflight.iter().map(|slot| WSAPOLLFD {
+            fd: slot.socket.as_raw_socket() as usize,
+            events: POLLOUT,
+            revents: 0,
+        }));
         let ready = unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, 25) };
         if ready < 0 {
             std::thread::sleep(Duration::from_millis(5));
@@ -485,7 +476,6 @@ fn connect_batch(
                 finish(&mut out, done.idx, done.target, result, done.total_started);
             }
         }
-        refill(&mut queue, &mut inflight, &mut out);
     }
 
     out
@@ -493,12 +483,17 @@ fn connect_batch(
 
 #[cfg(not(windows))]
 fn connect_batch(
-    targets: &[Option<SocketAddrV4>],
+    count: usize,
+    ready_targets: std::sync::mpsc::Receiver<(usize, SocketAddrV4)>,
     timeout: Duration,
     workers: usize,
     outbound: Option<&crate::bypass::OutboundBind>,
     on_done: &(impl Fn() + Sync),
 ) -> Vec<(Option<(String, i64)>, Duration)> {
+    let mut targets = vec![None; count];
+    for (idx, addr) in ready_targets {
+        targets[idx] = Some(addr);
+    }
     let run = || {
         targets
             .par_iter()
@@ -863,6 +858,29 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn tcp_poll_completes_before_slow_dns_finishes() {
+        use std::sync::mpsc::channel;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = channel();
+        let (done, progress) = channel();
+        let resolver = std::thread::spawn(move || {
+            let address = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
+            tx.send((1, address)).unwrap();
+            // Deliberately leave the resolver open until the first job is done.
+            progress.recv_timeout(Duration::from_secs(3)).unwrap();
+            tx.send((0, address)).unwrap();
+            progress.recv_timeout(Duration::from_secs(3)).unwrap();
+        });
+        let results = connect_batch(2, rx, Duration::from_millis(500), 2, None, &|| {
+            done.send(()).unwrap();
+        });
+        resolver.join().unwrap();
+        assert!(results.iter().all(|(result, _)| result.is_some()));
+    }
+
     #[test]
     fn tcp_probe_batch_handles_live_and_closed_ports() {
         use std::net::TcpListener;
@@ -894,12 +912,18 @@ mod tests {
             )),
         ];
         let done = AtomicUsize::new(0);
-        let results = connect_batch(&endpoints, Duration::from_millis(250), 8, None, &|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Resolve in reverse order and leave a gap for an unresolvable host.
+        tx.send((2, endpoints[1].unwrap())).unwrap();
+        tx.send((0, endpoints[0].unwrap())).unwrap();
+        drop(tx);
+        let results = connect_batch(3, rx, Duration::from_millis(250), 8, None, &|| {
             done.fetch_add(1, Ordering::SeqCst);
         });
         assert_eq!(done.load(Ordering::SeqCst), 2);
         assert!(results[0].0.is_some());
-        assert!(results[1].0.is_none());
+        assert_eq!(results[1], (None, Duration::ZERO));
+        assert!(results[2].0.is_none());
         accept_thread.join().unwrap();
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }

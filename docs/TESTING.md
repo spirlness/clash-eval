@@ -24,12 +24,12 @@ cargo test --locked --manifest-path rust\Cargo.toml -p cnodes-core checkpoint_in
 | Fast | 格式、Clippy 全目标零警告、Python 规则单测及全部可移植 Rust 单元与集成测试 |
 | Offline | Fast、独立 release 构建、模拟控制器（含 `build-phone` + `build-pc --apply` 提交闭环）、故障注入及中断恢复，全程使用本机依赖缓存 |
 | CI | Fast、独立 release 构建、模拟故障回放。Windows GitHub Actions 在 push、PR 或手动触发时运行 |
-| Full | 包含 CI 全部检查，另执行标记 `#[ignore]` 且依赖本机 mihomo 的两个内核测试和一个电脑端预览测试 |
+| Full | 包含 CI 全部检查，另执行标记 `#[ignore]` 且依赖本机 mihomo 的三个内核测试和一个电脑端预览测试 |
 | Bench | Fast、独立 release 构建和指定基线的三轮交替对照 |
 | Live | 包含 Full、隔离沙箱路由单测（`test_live.py`）以及真实网络与基线对照验收（`live.py` + `live_gate.py`，需本机 `mihomo`、`Country.mmdb`、`psutil`、`PyYAML` 及隔离基线副本） |
 
 Fast、Offline、Bench 强制 Cargo 离线，依赖必须事先缓存。CI 允许下载构建依赖，测试仅使用回环服务。Full 与 Live 使用默认安装位置的 mihomo 和 coretest/Country.mmdb，后者可以用 CNODES_TEST_COUNTRY_MMDB 指定。
-3 个依赖本机内核的集成测试与真实联网用例 ip_api_live_lookup 均已标 `#[ignore]`，直接执行 `cargo test --locked --workspace --manifest-path rust\Cargo.toml` 即可跑通全部可移植测试；仅 `Full` / `Live` 会通过 `--ignored` 显式运行那 3 个本机内核测试。脚本每步检查退出码。只有全部通过时才可把构建标为已验证。
+4 个依赖本机内核的集成测试与真实联网用例 ip_api_live_lookup 均已标 `#[ignore]`，直接执行 `cargo test --locked --workspace --manifest-path rust\Cargo.toml` 即可跑通全部可移植测试；仅 `Full` / `Live` 会通过 `--ignored` 显式运行那 4 个本机内核测试。脚本每步检查退出码。只有全部通过时才可把构建标为已验证。
 
 ## 故障回归与计时
 
@@ -46,6 +46,7 @@ Remove-Item Env:CNODES_PROFILE
 - 下发测试覆盖部分 503、畸形证据、明确单节点失败、全空、模式或 TUN 未生效、跳过复核、剔除后二次下发状态不符和回滚失败。核对原文件字节、控制器快照和事务状态。
 - 强制退出覆盖 `-t` 和代理运行期，检查模拟子进程消失、无关旁观进程存活、端口释放和下次持锁恢复。另覆盖外层作业下的嵌套作业启动兼容与 Ctrl-C 路径。
 - 内核池覆盖 1、5、9 号槽分别失败、同时失败、12 核正常、跨阶段复用并补齐退役槽位、主核请求异常、集中超时及复测提前执行。400 份样本覆盖双核分片和握手辅助核中途失效。默认 300 ms 与缩短等待的场景独立报告。
+- 直连路由（`IN-USER`）专项回放覆盖 `direct-scan`、`direct-exit-retry`（集中失败时复核两轮并核对工作槽位数）、`direct-verify`（含延后重派与 `switches=0`）、`direct-maintain-reuse`（跨阶段复用单个主内核）、`direct-auto-fallback`（老内核拒绝规则时 `auto` 自动回退 `global`、`direct` 强制失败并恢复 TUN）以及 `direct-ctrlc` 中断清理。
 - `metrics.json` 的 `attempt_ms` 是本次工作时长，`work_ms` 累加各次工作，`duration_ms` 包括续跑前的空闲。中断或旧版摘要只能从已记录阶段估算。按次查看 `attempt_stages_ms`，`stages_ms` 是各阶段累计值。
 - `direct_session.off_ms` 是最近一次直连会话中确认关闭到确认恢复的时间。原本关闭或未切换记为 0，关闭后未确认恢复记为 null。旧 `tun_ms` 只表示操作窗口。`*_thread_ms` 在多实例间累计，不能加到总墙钟耗时。
 - `first_failed_nodes`、`final_failed_nodes` 按实际请求的节点计，`first_transport_failures`、`transport_failures` 按站点计，`retry_backoff_ms` 记录实际阻塞退避毫秒数（延后冷却与尾部原地等待均计入 `wait_thread_ms`）。内核拒绝的配置单独报告。
@@ -117,6 +118,12 @@ scan 的差异很小。这批节点走 UDP 协议，不能据此评估 TCP、DNS
 重构版程序 SHA-256 为 `E8E51A370156D21B038024A6ADD33D4EE6FA2529D6320636E4ED47506D9C61F7`。
 此后调整了 history 和 sources 的文本显示。后续重建的二进制哈希会变化。
 
+### 直连路由专项检查
+
+使用已编译的模拟内核和候选程序，设置 `$env:CNODES_PROFILE='candidate/release'` 后运行 `node rust/test-support/replay.cjs --direct`。其中 `direct-overlap` 模拟慢握手，检查已完成复测的节点能提前探测出口，并确保每个节点只发出一次首轮请求且输出顺序不变。
+
+`retries` 统计进入重试的节点数，`recovered` 统计最终恢复的节点数。单站传输故障额外整组复核的次数和恢复数另记为 `isolated_rechecks` 和 `isolated_recovered`，不应重复加到节点总数中。
+
 ## 实网验收
 
 `rust/test-support/live_gate.py` 是只读验收工具，使用 Python 3 标准库。常规 CI 只运行规则的反例测试，不执行真实维护。每次候选推广前，在本地对隔离测试证据运行检查。退出码非零时不推广。缺失证据、性能未达标和质量下降都阻止验收。
@@ -179,6 +186,25 @@ Fast、Offline、Bench 的可移植测试各通过 181 项，排除三项依赖�
 
 - **主要架构与稳定性改进**：Windows `WSAPoll` 非阻塞 TCP 探测（`max_inflight` 限制为 `256` 以兼顾高并发与完整召回率）、首轮握手双核交错均衡切分、扫描/验证共享 TUN 窗口与 6 核临时内核池零耗时复用（`0.00 s`），以及 `verify` 阶段 600 ms 传输重试退避与按 `server` 分波错峰排程。
 - **实测结果**：墙钟总耗时降至 **252.94 s**（峰值内存 **465.90 MiB**，较 Phase 2 的 304.94 s 再降 **52.01 s / 17.1%**，较改造前 347.1 ~ 381.1 s 累计下降 **94.2 ~ 128.1 s**）。其中 TCP 开放 **1,358 / 4,835**（`tcp_ms = 45.67 s`），扫描耗时 **157.88 s**（通过 **73** 条、`handshake_ms = 36.24 s`、`exit_ms = 55.50 s`），验证耗时 **48.71 s**（HTTPS 通过 **52 / 57** 条，覆盖 **8** 个地区，传输重试 8 次恢复 3 次）。30 固定样本 ABBA 复测通过数 `A=[27, 27]` vs `B=[28, 29]`（耗时 `A=57.32/56.41 s` vs `B=39.86/32.70 s`），稳定节点保留 **26 / 26**；21 节点历史出口稳定保留 **11 / 11**，6 项实网门禁全部通过。
+
+## 单内核路由 P1 实网验收 · 2026-12-19
+
+[脱敏复测数据](benchmarks/20261219-direct-p1.json)保留各阶段耗时、程序哈希、复测分母及判定。P0 为优化前的单内核工作区版本。首次尝试中的旧基线 `f180d29` 在第四轮出现 UDP 绑定错误，该组排除。以下三轮以同一份正式版 1.1.0 副本作为各自 ABBA 的 A 端。每轮完整维护只运行 B 端，使用 77 源、6,144 配置预算、隔离发布及电脑复核。
+
+| 指标 | P0 | P1 第一版 | P1 最终候选 |
+| --- | ---: | ---: | ---: |
+| 完整维护（秒） | 295.189 | 305.469 | 288.585 |
+| 扫描（秒） | 170.370 | 168.082 | 151.735 |
+| 验证（秒） | 76.333 | 83.955 | 89.901 |
+| HTTPS 成功 / 入选 | 231/236 | 240/242 | 242/244 |
+| 上次成功节点再次通过 | 158/238 | 164/238 | 159/238 |
+| 各轮 ABBA 稳定节点保留 | 28/28 | 25/26 | 26/26 |
+| 近期稳定出口两次均保留 | 15/18 | 14/15 | 16/17 |
+| 未通过项 | 历史稳定出口分母为零 | 稳定节点少 1 个 | 历史稳定出口分母为零 |
+
+源清单、初始基础池和历史验证文件一致，实时下载结果与网络状况不同。P0 与最终候选共同选中的 213 份配置各有 212 份通过，其中 211 份两版都通过。每版完整维护仅测一次，耗时差不能作为稳定加速承诺。每组 ABBA 只在组内冻结 30 个样本。
+
+最终候选通过 5/6 项。固定历史 21 节点中，A 两轮各识别出一个不同的节点，无共同稳定样本。保留原门槛，近期出口组仅用于诊断。所有控制器状态检查已恢复，未推广候选。
 
 ## v1.1.0 实网验收 · 2026-12-19
 

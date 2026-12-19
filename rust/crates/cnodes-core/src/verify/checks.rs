@@ -25,6 +25,35 @@ pub(super) fn retryable(results: &Map<String, Value>, require: &Value) -> bool {
     transport
 }
 
+/// An isolated transport error is eligible for one final full check only
+/// when at least two other required sites supplied the expected status.
+pub(super) fn isolated_transport(results: &Map<String, Value>, require: &Value) -> bool {
+    require.as_object().is_some_and(|sites| {
+        sites.len() >= 3
+            && retryable(results, require)
+            && sites
+                .keys()
+                .filter(|key| is_transport(&results[*key]))
+                .count()
+                == 1
+    })
+}
+
+#[test]
+fn isolated_transport_requires_two_confirmed_sites() {
+    let required = json!({"a":204,"b":204,"c":200});
+    let check = |v: Value| isolated_transport(v.as_object().unwrap(), &required);
+    assert!(check(json!({"a":[204,1],"b":[0,"URLError"],"c":[200,1]})));
+    assert!(!check(json!({"a":[204,1],"b":[0,"URLError"],"c":[503,1]})));
+    assert!(!check(
+        json!({"a":[0,"TimeoutError"],"b":[0,"URLError"],"c":[200,1]})
+    ));
+    assert!(!check(json!({"a":[204,1],"b":[0,"URLError"]})));
+    assert!(!check(
+        json!({"a":[204,1],"b":[204,1],"c":[200,1],"optional":[0,"URLError"]})
+    ));
+}
+
 /// 并发请求已选站点，按检查计划顺序返回 `_https` 结构。
 pub(super) fn run_checks(
     sites: &[Check],

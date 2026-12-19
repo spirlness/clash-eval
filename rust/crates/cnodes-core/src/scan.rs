@@ -405,6 +405,31 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
     })
 }
 
+// Retry only a failed, uncached endpoint with a previously verified identity.
+// Several credentials may share that endpoint; schedule at most one new probe.
+fn recent_failures<'a>(
+    tcp: &[Node],
+    todo: &'a [(String, &Node)],
+    recent: &HashSet<String>,
+    fresh: &HashMap<String, (String, i64)>,
+) -> Vec<(&'a str, &'a Node)> {
+    if recent.is_empty() {
+        return Vec::new();
+    }
+    let eligible: HashSet<_> = tcp
+        .iter()
+        .filter(|node| {
+            !fresh.contains_key(&cache_key(node)) && recent.contains(&identity_key(node))
+        })
+        .map(cache_key)
+        .collect();
+    todo.iter()
+        .filter(|(key, _)| eligible.contains(key))
+        .take(64)
+        .map(|(key, node)| (key.as_str(), *node))
+        .collect()
+}
+
 fn scan_with_tun(
     cfg: &Config,
     run_dir: &Run,
@@ -454,10 +479,25 @@ fn scan_with_tun(
     );
     let resolve_time: Duration = probes.iter().map(|(_, probe)| probe.resolve_time).sum();
     let connect_time: Duration = probes.iter().map(|(_, probe)| probe.connect_time).sum();
-    let fresh: HashMap<_, _> = probes
+    let mut fresh: HashMap<_, _> = probes
         .into_iter()
         .filter_map(|(key, probe)| probe.connected.map(|result| (key.to_owned(), result)))
         .collect();
+    let retry = recent_failures(tcp_c, &todo, recent, &fresh);
+    let tcp_retries = retry.len();
+    let initial_open = fresh.len();
+    if !retry.is_empty() {
+        tun.ensure_active()?;
+        for (key, probe) in
+            net::tcp_probe_batch(&retry, tcp_timeout, dns, tcp_workers.min(32), &|| {})
+        {
+            if let Some(result) = probe.connected {
+                fresh.insert(key.to_owned(), result);
+            }
+        }
+        tun.ensure_active()?;
+    }
+    let tcp_recovered = fresh.len() - initial_open;
     let tcp_ms = started.elapsed().as_millis();
     log(format!(
         "TCP 开放 {}/{}，用时 {:.0}s",
@@ -492,7 +532,7 @@ fn scan_with_tun(
     if nodes.is_empty() {
         log("没有可达候选，本次扫描为空");
         let empty = json!({"candidates":tcp_c.len()+udp_c.len(),"raw_candidates":raw_candidates,
-            "tcp_ms":tcp_ms,"tcp_attempts":todo.len(),"tcp_passed":fresh.len(),"passed":0,
+            "tcp_retries":tcp_retries,"tcp_recovered":tcp_recovered,"tcp_ms":tcp_ms,"tcp_attempts":todo.len(),"tcp_passed":fresh.len(),"passed":0,
             "tcp_workers_configured":tcp_workers,"tcp_workers":net::effective_tcp_workers(tcp_workers,todo.len()),"latency_ms":latency,"unknown_exits":0,
             "init_failures":0});
         write_json(&run_dir.file("scan-metrics.json"), &empty)?;
@@ -503,7 +543,7 @@ fn scan_with_tun(
     // --- 临时内核握手 -------------------------------------------------------
     let launch_started = Instant::now();
     core_guard.start(0, tun, || {
-        TempCore::new(
+        TempCore::for_probe(
             cfg,
             nodes,
             "scan",
@@ -512,7 +552,7 @@ fn scan_with_tun(
             false,
         )
     })?;
-    let core_nodes = {
+    let (core_nodes, is_direct_routing) = {
         let slot = core_guard.get(0)?;
         let core = slot.as_ref().expect("已检查内核");
         if !core.dropped().is_empty() {
@@ -523,16 +563,24 @@ fn scan_with_tun(
                 shown.join(", ")
             ));
         }
+        let route_label = if core.direct_routing() {
+            "（直连路由）"
+        } else {
+            ""
+        };
         if let Some(pid) = core.pid() {
             log(format!(
-                "临时内核 PID {pid}，校验及启动用时 {:.2}s",
+                "临时内核 PID {pid}{route_label}，校验及启动用时 {:.2}s",
                 launch_started.elapsed().as_secs_f64()
             ));
         }
-        core.nodes().to_vec()
+        (core.nodes().to_vec(), core.direct_routing())
     };
 
     let launch_ms = launch_started.elapsed().as_millis();
+    let (report, early) = exit::overlap(cfg, core_guard, tun, core_nodes.len(), |tx| {
+        handshake::measure(cfg, run_dir, &core_nodes, core_guard, tun, recent, tx)
+    })?;
     let handshake::Report {
         res,
         handshake_ms,
@@ -544,7 +592,7 @@ fn scan_with_tun(
         refine_peak,
         overlap,
         fallback,
-    } = handshake::measure(cfg, run_dir, &core_nodes, core_guard, tun, recent)?;
+    } = report;
     let handshake_passed = res.len();
     let handshake_latency = crate::metrics::distribution(
         res.iter()
@@ -596,7 +644,18 @@ fn scan_with_tun(
     // --- 逐节点切 GLOBAL 并探测真实出口 -------------------------------------
     let exit_started = Instant::now();
     // handshake::measure already restores (best, original index) order.
-    let exit_retries = probe_exits(cfg, run_dir, core_guard, tun, &mut ok)?;
+    let overlapped_exits = early.completed;
+    let exit_drain_ms = early.drain_ms;
+    let exit_retries = probe_exits(cfg, run_dir, core_guard, tun, &mut ok, early)?;
+    let exit_concurrency = if is_direct_routing {
+        cfg.concurrency()?
+            .scan
+            .exit_concurrency
+            .min(ok.len())
+            .max(1)
+    } else {
+        core_guard.started()
+    };
     tun.ensure_active()?;
     for node in &mut ok {
         if unknown_exit(node) {
@@ -611,11 +670,11 @@ fn scan_with_tun(
         "raw_candidates":raw_candidates,"tcp_workers_configured":tcp_workers,"tcp_workers":net::effective_tcp_workers(tcp_workers,todo.len()),"latency_ms":latency,
         "cache_hits":tcp_c.iter().map(cache_key).filter(|k|cache.contains_key(k)).collect::<HashSet<_>>().len(),
         "handshake_workers_configured":cfg.concurrency()?.scan.handshake_workers,"handshake_workers":effective_workers,"handshake_peak":peak_workers,"refine_workers":cfg.concurrency()?.scan.refine_workers.min(handshake_passed).min(effective_workers),
-        "exit_workers":core_guard.started(),"switch_failures":core_guard.failures(),"init_failures":core_guard.init_failures(),
-        "tcp_ms":tcp_ms,"tcp_attempts":todo.len(),"tcp_passed":fresh.len(),
+        "exit_workers":core_guard.started(),"exit_concurrency":exit_concurrency,"switch_failures":core_guard.failures(),"init_failures":core_guard.init_failures(),
+        "tcp_retries":tcp_retries,"tcp_recovered":tcp_recovered,"tcp_ms":tcp_ms,"tcp_attempts":todo.len(),"tcp_passed":fresh.len(),
         "resolve_thread_ms":resolve_time.as_millis(),"connect_thread_ms":connect_time.as_millis(),
         "core_ms":launch_ms,"handshake_ms":handshake_ms,"refine_ms":refine_ms,
-        "exit_ms":exit_started.elapsed().as_millis(),"candidates":tcp_c.len()+udp_c.len(),"passed":ok.len()
+        "overlapped_exits":overlapped_exits,"exit_drain_ms":exit_drain_ms,"exit_ms":exit_started.elapsed().as_millis()+exit_drain_ms,"candidates":tcp_c.len()+udp_c.len(),"passed":ok.len()
     });
     core_guard.stats.record(&mut metrics);
     write_json(&run_dir.file("scan-metrics.json"), &metrics)?;
@@ -809,6 +868,30 @@ mod tests {
         let node: Node = serde_json::from_value(json!({"server": "ExAmPle.COM", "port": "443"}))
             .expect("节点是对象");
         assert_eq!(cache_key(&node), "example.com:443");
+    }
+
+    #[test]
+    fn recent_tcp_retry_respects_endpoint_history_and_budget() {
+        let mut nodes: Vec<Node> = (1..=70)
+            .map(|port| {
+                serde_json::from_value(
+                    json!({"type":"trojan","server":"a.example","port":port,"password":"old"}),
+                )
+                .unwrap()
+            })
+            .collect();
+        let mut rotated = nodes[0].clone();
+        rotated.insert("password".into(), json!("new"));
+        nodes.push(rotated);
+        let todo: Vec<_> = nodes[..70].iter().map(|n| (cache_key(n), n)).collect();
+        let fresh = HashMap::from([(cache_key(&nodes[1]), ("192.0.2.1".into(), 20))]);
+        let recent = HashSet::from([identity_key(&nodes[70]), identity_key(&nodes[1])]);
+        let jobs = recent_failures(&nodes, &todo, &recent, &fresh);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].0, "a.example:1");
+        assert!(recent_failures(&nodes, &todo[1..], &recent, &fresh).is_empty());
+        let all = nodes.iter().map(identity_key).collect();
+        assert_eq!(recent_failures(&nodes, &todo, &all, &fresh).len(), 64);
     }
 
     #[test]

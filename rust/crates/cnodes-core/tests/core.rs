@@ -374,3 +374,201 @@ fn temp_core_prepares_starts_serves_api_and_closes() {
     let log_len = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
     assert!(log_len > 0, "内核日志应写入 {log_path:?}");
 }
+
+fn spawn_fake_upstream_proxy(
+    tag: &'static str,
+) -> (
+    u16,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("绑定模拟上游代理");
+    listener.set_nonblocking(true).expect("设置非阻塞");
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !flag.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            std::thread::spawn(move || {
+                // Accepted sockets inherit nonblocking mode on Windows.
+                stream.set_nonblocking(false).unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                    return;
+                }
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                if req_line.starts_with("CONNECT ") {
+                    let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                    let _ = stream.flush();
+                    // Mihomo tunnels plain HTTP through CONNECT as well. Respond to
+                    // the inner GET, while keeping TLS delay probes local.
+                    let mut method = [0u8; 4];
+                    if std::io::Read::read_exact(&mut reader, &mut method).is_err()
+                        || &method != b"GET "
+                    {
+                        return;
+                    }
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                            break;
+                        }
+                    }
+                }
+                let body = tag.as_bytes();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            });
+        }
+    });
+    (port, stop, handle)
+}
+
+/// E2E：真实 mihomo 在 `mode: rule` + `listeners` + `IN-USER` 下并发隔离路由（含剔除非法节点后映射重建、407/403 拒绝与 delay 兼容）。
+#[test]
+#[ignore = "需要本机 mihomo 与 Country.mmdb"]
+fn temp_core_direct_in_user_routes_concurrently_without_crosstalk() {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().expect("临时目录");
+    prepare_coretest_dir(&tmp.path().join("coretest"));
+    let ports = free_ports(2);
+    let (port, mixed_port) = (ports[0], ports[1]);
+    let mut cfg = test_config(tmp.path(), port, mixed_port);
+    cfg.data["temp_core"]["routing_mode"] = json!("direct");
+
+    let (up_a, stop_a, th_a) = spawn_fake_upstream_proxy("upstream-A");
+    let (up_b, stop_b, th_b) = spawn_fake_upstream_proxy("upstream-B");
+
+    let http_node = |name: &str, p: u16| -> Node {
+        json!({"name": name, "type": "http", "server": "127.0.0.1", "port": p})
+            .as_object()
+            .cloned()
+            .unwrap()
+    };
+    let mut bad = socks_node("bad", up_a);
+    bad.insert("type".to_string(), json!("nope"));
+    // 故意把 bad 放在中间，验证剔除后 route_users 索引重建无偏移。
+    let nodes = vec![
+        http_node("a0", up_a),
+        bad,
+        http_node("b0", up_b),
+        http_node("a1", up_a),
+        http_node("b1", up_b),
+    ];
+
+    let log_path = tmp.path().join("logs").join("temp-core-direct.log");
+    let mut core = TempCore::for_probe(&cfg, nodes, "direct-e2e", tmp.path(), &log_path, true)
+        .expect("直连路由临时内核应能准备成功");
+    assert!(core.direct_routing());
+    assert_eq!(core.dropped(), &["bad".to_string()]);
+    core.start().expect("直连路由临时内核应能启动");
+
+    let expected = Arc::new(vec![
+        ("a0", "upstream-A", core.route_auth("a0").unwrap()),
+        ("b0", "upstream-B", core.route_auth("b0").unwrap()),
+        ("a1", "upstream-A", core.route_auth("a1").unwrap()),
+        ("b1", "upstream-B", core.route_auth("b1").unwrap()),
+    ]);
+
+    // 8 线程并发交替访问 4 个节点，共 320 次请求，零跨节点串用。
+    let mut handles = Vec::new();
+    for worker in 0..8usize {
+        let targets = Arc::clone(&expected);
+        handles.push(std::thread::spawn(move || {
+            for step in 0..40usize {
+                let (name, want, (user, pass)) = &targets[(worker + step) % targets.len()];
+                let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{mixed_port}"))
+                    .unwrap()
+                    .basic_auth(user, pass);
+                let client = reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .proxy(proxy)
+                    .timeout(Duration::from_secs(5))
+                    .pool_max_idle_per_host(0)
+                    .build()
+                    .unwrap();
+                let resp = client
+                    .get(format!("http://example.invalid/{name}/{worker}-{step}"))
+                    .send()
+                    .expect("直连路由请求应成功");
+                assert_eq!(resp.status().as_u16(), 200);
+                let body = resp.text().unwrap();
+                assert_eq!(body, *want, "节点 {name} 发生跨节点串用");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // 无认证应返回 407，未知用户名应返回 403。
+    let no_auth = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{mixed_port}")).unwrap())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    assert_eq!(
+        no_auth
+            .get("http://example.invalid/noauth")
+            .send()
+            .unwrap()
+            .status()
+            .as_u16(),
+        407
+    );
+    let bad_auth = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .proxy(
+            reqwest::Proxy::all(format!("http://127.0.0.1:{mixed_port}"))
+                .unwrap()
+                .basic_auth("u9999", core.secret()),
+        )
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    assert_eq!(
+        bad_auth
+            .get("http://example.invalid/badauth")
+            .send()
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+
+    // mode: rule 下控制器 /proxies/<name>/delay 应正常可用。
+    let (delays, _best) = core.delay("a0", 1, 1000).expect("delay 请求不应失败");
+    assert_eq!(delays.len(), 1);
+
+    core.close();
+    stop_a.store(true, Ordering::Relaxed);
+    stop_b.store(true, Ordering::Relaxed);
+    let _ = th_a.join();
+    let _ = th_b.join();
+    assert!(wait_port_closed(port, Duration::from_secs(5)));
+    assert!(wait_port_closed(mixed_port, Duration::from_secs(5)));
+}

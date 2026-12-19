@@ -23,7 +23,7 @@ use serde_json::{json, Map, Value};
 use crate::core::TempCore;
 use crate::types::{Config, Node, Run, VerifyArgs};
 use crate::util;
-use crate::workers::{with_direct, write_window, ClientRequest, CorePool};
+use crate::workers::{with_direct, write_window, ClientRequest, CorePool, DirectRoute};
 
 mod selection;
 pub use selection::select;
@@ -214,6 +214,16 @@ fn scan_nodes(value: Value) -> Result<Vec<Node>> {
     Ok(nodes)
 }
 
+enum VerifyBackend {
+    Direct {
+        direct: DirectRoute,
+        workers: usize,
+    },
+    Global {
+        clients: Vec<crate::workers::Lane<reqwest::blocking::Client>>,
+    },
+}
+
 /// 关闭 TUN 之后的实际验证流程；任何错误都由 [`run`] 统一清理。
 fn verify_selected(
     cfg: &Config,
@@ -224,24 +234,45 @@ fn verify_selected(
     plan: &CheckPlan<'_>,
 ) -> Result<()> {
     let launch_started = Instant::now();
-    let verify_limit = i64::from(cfg.concurrency()?.verify.workers);
-    let (names, alive, clients) = if let Some(reused_names) = cores.reusable_primary_names(sel) {
-        let profiles: Vec<Node> = sel.iter().map(util::strip_meta).collect();
-        let clients = cores.reuse_or_start_clients(&ClientRequest {
-            cfg,
-            run,
-            tun,
-            profiles: &profiles,
-            limit: verify_limit,
-            make: build_proxy_client,
-        })?;
+    let concurrency = cfg.concurrency()?;
+    let verify_limit = i64::from(concurrency.verify.workers);
+    let direct_limit = concurrency.verify.concurrency.min(sel.len()).max(1);
+    let (names, alive, backend) = if let Some(reused_names) = cores.reusable_primary_names(sel) {
         let alive: HashSet<String> = reused_names.iter().cloned().collect();
-        util::log(format!(
-            "复用扫描临时内核池（{} 个，用时 {:.2}s）",
-            clients.len(),
-            launch_started.elapsed().as_secs_f64()
-        ));
-        (reused_names, alive, clients)
+        if let Some(direct) = cores
+            .primary_direct_route()?
+            .filter(|d| reused_names.iter().all(|n| d.users.contains_key(n)))
+        {
+            cores.begin_direct(direct_limit);
+            util::log(format!(
+                "复用扫描临时内核（直连路由，并发 {direct_limit}，用时 {:.2}s）",
+                launch_started.elapsed().as_secs_f64()
+            ));
+            (
+                reused_names,
+                alive,
+                VerifyBackend::Direct {
+                    direct,
+                    workers: direct_limit,
+                },
+            )
+        } else {
+            let profiles: Vec<Node> = sel.iter().map(util::strip_meta).collect();
+            let clients = cores.reuse_or_start_clients(&ClientRequest {
+                cfg,
+                run,
+                tun,
+                profiles: &profiles,
+                limit: verify_limit,
+                make: build_proxy_client,
+            })?;
+            util::log(format!(
+                "复用扫描临时内核池（{} 个，用时 {:.2}s）",
+                clients.len(),
+                launch_started.elapsed().as_secs_f64()
+            ));
+            (reused_names, alive, VerifyBackend::Global { clients })
+        }
     } else {
         if cores.started() > 0 {
             cores.close_all();
@@ -258,7 +289,7 @@ fn verify_selected(
         }
 
         cores.start(0, tun, || {
-            TempCore::new(
+            TempCore::for_probe(
                 cfg,
                 work,
                 "verify",
@@ -272,23 +303,48 @@ fn verify_selected(
             .iter()
             .map(|node| util::nstr_or(node, "name", "").to_string())
             .collect();
-        let clients = cores.clients(&ClientRequest {
-            cfg,
-            run,
-            tun,
-            profiles: &profiles,
-            limit: verify_limit,
-            make: build_proxy_client,
-        })?;
-        util::log(format!(
-            "临时内核校验及启动用时 {:.2}s",
-            launch_started.elapsed().as_secs_f64()
-        ));
-        (names, alive, clients)
+        if let Some(direct) = cores.primary_direct_route()? {
+            cores.begin_direct(direct_limit);
+            util::log(format!(
+                "临时内核校验及启动用时 {:.2}s（直连路由，并发 {direct_limit}）",
+                launch_started.elapsed().as_secs_f64()
+            ));
+            (
+                names,
+                alive,
+                VerifyBackend::Direct {
+                    direct,
+                    workers: direct_limit,
+                },
+            )
+        } else {
+            let clients = cores.clients(&ClientRequest {
+                cfg,
+                run,
+                tun,
+                profiles: &profiles,
+                limit: verify_limit,
+                make: build_proxy_client,
+            })?;
+            util::log(format!(
+                "临时内核校验及启动用时 {:.2}s",
+                launch_started.elapsed().as_secs_f64()
+            ));
+            (names, alive, VerifyBackend::Global { clients })
+        }
     };
 
-    let lanes = clients.len();
-    util::log(format!("验证内核数 {lanes}"));
+    let (lanes, direct_clients, direct_route, global_clients) = match &backend {
+        VerifyBackend::Direct { direct, workers } => {
+            let built = direct.clients(*workers, Some("cnodes-rust/1.0"))?;
+            util::log(format!("验证并发 {workers}（单核直连路由）"));
+            (*workers, Some(built), Some(direct), None)
+        }
+        VerifyBackend::Global { clients } => {
+            util::log(format!("验证内核数 {}", clients.len()));
+            (clients.len(), None, None, Some(clients.as_slice()))
+        }
+    };
     let check_workers = rayon::ThreadPoolBuilder::new()
         .num_threads(plan.sites.len() * lanes)
         .build()
@@ -298,6 +354,8 @@ fn verify_selected(
     let recovered = std::sync::atomic::AtomicUsize::new(0);
     let retry = cfg.get_bool("verify.retry_transport", true);
     let retries = std::sync::atomic::AtomicUsize::new(0);
+    let final_checks = std::sync::atomic::AtomicUsize::new(0);
+    let final_recovered = std::sync::atomic::AtomicUsize::new(0);
     // LPT（最长延迟优先）排程：把高延迟或未测速节点放在栈顶优先派出，同时用 idx 倒序保持同速节点的原始次序。
     let pending = ProbeScheduler::new(lpt_queue(sel));
     let first_failed = std::sync::atomic::AtomicUsize::new(0);
@@ -306,7 +364,7 @@ fn verify_selected(
     let retry_backoff_us = std::sync::atomic::AtomicUsize::new(0);
     let progress = crate::progress::Progress::new("HTTPS", names.len());
     let work = |index: usize| -> Result<()> {
-        let lane = clients[index].slot;
+        let mut direct_active = false;
         loop {
             tun.ensure_active()?;
             let Some(job) = pending.next() else {
@@ -324,7 +382,6 @@ fn verify_selected(
             let retried = job.retry_at.is_some();
             let (idx, node) = job.item;
             let name = &names[idx];
-            let client = &clients[index].client;
             if !alive.contains(name) {
                 node.insert("_https_ok".to_string(), Value::Bool(false));
                 let mut rejected = Map::new();
@@ -337,12 +394,23 @@ fn verify_selected(
                 continue;
             }
 
-            if !cores.switch(lane, name)? {
-                pending.requeue((idx, node), job.retry_at);
-                return Ok(());
-            }
+            let client =
+                if let (Some(direct), Some(built)) = (direct_route, direct_clients.as_deref()) {
+                    cores.ensure_primary_running(&direct.control)?;
+                    let user = direct.username(name)?;
+                    built[index].select(user)?;
+                    built[index].client()
+                } else {
+                    let clients = global_clients.expect("global backend");
+                    let lane = clients[index].slot;
+                    if !cores.switch(lane, name)? {
+                        pending.requeue((idx, node), job.retry_at);
+                        return Ok(());
+                    }
+                    &clients[index].client
+                };
             tun.ensure_active()?;
-            // 等本节点的所有请求返回后才允许下一次 GLOBAL 切换。
+            // 等本节点的所有请求返回后才允许下一次路由切换或 GLOBAL 切换。
             let check = || {
                 check_workers.install(|| {
                     run_checks(&plan.sites, |url| {
@@ -357,9 +425,18 @@ fn verify_selected(
                 })
             };
             let first = cores.stats.request(check);
-            if !cores.completed(lane)? {
-                pending.requeue((idx, node), job.retry_at);
-                return Ok(());
+            if let Some(direct) = direct_route {
+                cores.ensure_primary_running(&direct.control)?;
+                if !direct_active {
+                    cores.stats.mark_direct_worker(index);
+                    direct_active = true;
+                }
+            } else {
+                let lane = global_clients.expect("global backend")[index].slot;
+                if !cores.completed(lane)? {
+                    pending.requeue((idx, node), job.retry_at);
+                    return Ok(());
+                }
             }
             if !retried {
                 first_failed.fetch_add(
@@ -372,7 +449,7 @@ fn verify_selected(
                 );
             }
             let mut node = node;
-            let (res, retried) = if !retried && retry && retryable(&first, plan.require) {
+            let (mut res, retried) = if !retried && retry && retryable(&first, plan.require) {
                 tun.ensure_active()?;
                 match pending.defer((idx, node), RETRY_BACKOFF, lanes) {
                     Ok(()) => {
@@ -402,9 +479,34 @@ fn verify_selected(
                 (first, retried)
             };
             if retried {
-                if !cores.completed(lane)? {
-                    pending.requeue((idx, node), Some(Instant::now()));
-                    return Ok(());
+                if let Some(direct) = direct_route {
+                    cores.ensure_primary_running(&direct.control)?;
+                    if retry && isolated_transport(&res, plan.require) {
+                        tun.ensure_active()?;
+                        let at = Instant::now();
+                        cores.stats.wait(RETRY_BACKOFF);
+                        retry_backoff_us.fetch_add(
+                            at.elapsed().as_micros() as usize,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        tun.ensure_active()?;
+                        cores.ensure_primary_running(&direct.control)?;
+                        // Keep this worker's credentials fixed. Never merge successes
+                        // from different attempts into a synthetic passing result.
+                        res = cores.stats.request(check);
+                        cores.ensure_primary_running(&direct.control)?;
+                        final_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        final_recovered.fetch_add(
+                            usize::from(https_ok(&res, plan.require)),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
+                } else {
+                    let lane = global_clients.expect("global backend")[index].slot;
+                    if !cores.completed(lane)? {
+                        pending.requeue((idx, node), Some(Instant::now()));
+                        return Ok(());
+                    }
                 }
                 retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if https_ok(&res, plan.require) {
@@ -466,7 +568,8 @@ fn verify_selected(
         "first_failed_nodes":first_failed.into_inner(),"first_transport_failures":first_transport.into_inner(),
         "final_failed_nodes":sel.len()-ok-rejected,"deferred_retries":deferred.into_inner(),
         "retry_backoff_ms":retry_backoff_us.into_inner()/1000,
-        "core_rejected":rejected,"http_failures":http,"transport_failures":failures.values().sum::<usize>(),"recovered":recovered.into_inner(),"retries":retries.into_inner(),"lanes":lanes,"https_ms":checks_started.elapsed().as_millis(),
+        "isolated_rechecks":final_checks.into_inner(),"isolated_recovered":final_recovered.into_inner(),
+        "core_rejected":rejected,"http_failures":http,"transport_failures":failures.values().sum::<usize>(),"recovered":recovered.into_inner(),"retries":retries.into_inner(),"lanes":lanes,"cores":cores.started(),"https_ms":checks_started.elapsed().as_millis(),
         "selected":sel.len(),"passed":ok,"transport_errors":failures});
     cores.stats.record(&mut metrics);
     util::write_json(&run.file("verify-metrics.json"), &metrics)?;

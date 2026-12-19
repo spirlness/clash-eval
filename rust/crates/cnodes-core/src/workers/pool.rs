@@ -8,12 +8,106 @@ use crate::{
 };
 use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 const MAX_LANES: usize = 12;
+
+/// 单核 `IN-USER` 直连路由上下文；多个工作线程共享只读路由表与控制器句柄。
+#[derive(Clone)]
+pub(crate) struct DirectRoute {
+    pub(crate) mixed_port: i64,
+    pub(crate) secret: String,
+    pub(crate) users: Arc<HashMap<String, String>>,
+    pub(crate) control: crate::core::CoreClient,
+}
+
+impl DirectRoute {
+    // Build independent clients in parallel. Never share an authentication slot between workers.
+    pub(crate) fn clients(
+        &self,
+        width: usize,
+        user_agent: Option<&str>,
+    ) -> Result<Vec<DirectWorkerClient>> {
+        use rayon::prelude::*;
+        (0..width)
+            .into_par_iter()
+            .map(|_| {
+                DirectWorkerClient::new(
+                    self.mixed_port,
+                    &self.secret,
+                    Duration::from_secs(12),
+                    user_agent,
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn username(&self, name: &str) -> Result<&str> {
+        self.users
+            .get(name)
+            .map(String::as_str)
+            .ok_or_else(|| anyhow::anyhow!("直连路由缺少节点映射：{name}"))
+    }
+}
+
+/// 每个并发工作线程独占的复用型代理客户端。
+///
+/// 通过 `reqwest::Proxy::custom` 在每次建连前读取当前节点的代理凭据，
+/// 避免逐节点重建 tokio runtime 与 rustls 根证书池；
+/// 未调用 `select` 时默认返回无凭据的本地代理地址（fail-closed，触发 407，绝不直连外网）。
+pub(crate) struct DirectWorkerClient {
+    base: reqwest::Url,
+    secret: String,
+    current: Arc<RwLock<reqwest::Url>>,
+    client: reqwest::blocking::Client,
+}
+
+impl DirectWorkerClient {
+    pub(crate) fn new(
+        mixed_port: i64,
+        secret: &str,
+        timeout: Duration,
+        user_agent: Option<&str>,
+    ) -> Result<Self> {
+        let base = reqwest::Url::parse(&format!("http://127.0.0.1:{mixed_port}"))?;
+        let current = Arc::new(RwLock::new(base.clone()));
+        let slot = Arc::clone(&current);
+        let proxy = reqwest::Proxy::custom(move |_| {
+            Some(slot.read().unwrap_or_else(|e| e.into_inner()).clone())
+        });
+        let mut builder = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .proxy(proxy)
+            .timeout(timeout)
+            .pool_max_idle_per_host(0);
+        if let Some(ua) = user_agent {
+            builder = builder.user_agent(ua);
+        }
+        Ok(Self {
+            base,
+            secret: secret.to_string(),
+            current,
+            client: builder.build()?,
+        })
+    }
+
+    pub(crate) fn select(&self, username: &str) -> Result<()> {
+        let mut url = self.base.clone();
+        url.set_username(username)
+            .map_err(|()| anyhow::anyhow!("无法设置直连路由用户名"))?;
+        url.set_password(Some(&self.secret))
+            .map_err(|()| anyhow::anyhow!("无法设置直连路由密码"))?;
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = url;
+        Ok(())
+    }
+
+    pub(crate) fn client(&self) -> &reqwest::blocking::Client {
+        &self.client
+    }
+}
 
 pub(crate) struct ClientRequest<'a> {
     pub(crate) cfg: &'a Config,
@@ -52,6 +146,8 @@ pub(crate) struct ProbeStats {
     switch_wait_ms: AtomicUsize,
     planned: AtomicUsize,
     working: AtomicUsize,
+    direct_mode: AtomicBool,
+    direct_working: std::sync::atomic::AtomicU64,
     returned: AtomicUsize,
     switch_us: AtomicUsize,
     wait_us: AtomicUsize,
@@ -59,7 +155,7 @@ pub(crate) struct ProbeStats {
     switches: AtomicUsize,
 }
 impl ProbeStats {
-    fn reset(&self, planned: usize) {
+    fn clear_counters(&self, planned: usize) {
         for c in [
             &self.working,
             &self.returned,
@@ -70,7 +166,20 @@ impl ProbeStats {
         ] {
             c.store(0, Ordering::Relaxed);
         }
+        self.direct_working.store(0, Ordering::Relaxed);
         self.planned.store(planned, Ordering::Relaxed);
+    }
+    fn reset(&self, planned: usize) {
+        self.clear_counters(planned);
+        self.direct_mode.store(false, Ordering::Relaxed);
+    }
+    fn reset_direct(&self, planned: usize) {
+        self.clear_counters(planned);
+        self.direct_mode.store(true, Ordering::Relaxed);
+    }
+    pub(crate) fn mark_direct_worker(&self, index: usize) {
+        self.direct_working
+            .fetch_or(1u64 << index, Ordering::Relaxed);
     }
     pub(crate) fn wait(&self, duration: Duration) {
         let at = Instant::now();
@@ -100,7 +209,14 @@ impl ProbeStats {
         ] {
             metrics[key] = (counter.load(Ordering::Relaxed) / 1000).into();
         }
-        metrics["working_lanes"] = self.working.load(Ordering::Relaxed).count_ones().into();
+        let is_direct = self.direct_mode.load(Ordering::Relaxed);
+        metrics["routing_mode"] = if is_direct { "direct" } else { "global" }.into();
+        metrics["working_lanes"] = if is_direct {
+            self.direct_working.load(Ordering::Relaxed).count_ones() as usize
+        } else {
+            self.working.load(Ordering::Relaxed).count_ones() as usize
+        }
+        .into();
     }
 }
 
@@ -115,6 +231,43 @@ pub(crate) struct CorePool {
 }
 
 impl CorePool {
+    pub(crate) fn primary_direct_route(&self) -> Result<Option<DirectRoute>> {
+        let slot = self.get(0)?;
+        let core = slot.as_ref().expect("active");
+        if !core.direct_routing() {
+            return Ok(None);
+        }
+        Ok(Some(DirectRoute {
+            mixed_port: core.mixed_port(),
+            secret: core.secret().to_string(),
+            users: core.route_users(),
+            control: core.control(),
+        }))
+    }
+
+    pub(crate) fn begin_direct(&self, workers: usize) {
+        for lane in 1..MAX_LANES {
+            if self.has_lane(lane) {
+                self.close_lane(lane);
+            }
+            self.retired[lane].store(false, Ordering::Relaxed);
+        }
+        self.init_failures.store(0, Ordering::Relaxed);
+        self.aborted.store(false, Ordering::Release);
+        self.stats.reset_direct(workers);
+    }
+
+    pub(crate) fn ensure_primary_running(&self, control: &crate::core::CoreClient) -> Result<()> {
+        if self.aborted.load(Ordering::Acquire) {
+            bail!("主内核失效，停止调度")
+        }
+        if let Err(err) = control.ensure_running() {
+            self.aborted.store(true, Ordering::Release);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub(crate) fn switch(&self, lane: usize, name: &str) -> Result<bool> {
         if self.aborted.load(Ordering::Acquire) {
             bail!("主内核失效，停止调度")
@@ -474,18 +627,26 @@ pub(crate) fn drain(n: usize, work: impl Fn(usize) -> Result<()> + Sync) -> Resu
 
 impl Drop for CorePool {
     fn drop(&mut self) {
-        close_shared_cores(self.cores.as_ref());
-        std::thread::sleep(Duration::from_millis(400));
+        // Only retain the grace period when a child could not be reaped.
+        if !close_and_confirm(self.cores.as_ref()) {
+            std::thread::sleep(Duration::from_millis(400));
+        }
     }
 }
 
 pub(super) fn close_shared_cores(cores: &[Mutex<Option<TempCore>>]) {
+    close_and_confirm(cores);
+}
+
+fn close_and_confirm(cores: &[Mutex<Option<TempCore>>]) -> bool {
+    let mut exited = true;
     for slot in cores {
         let mut slot = slot.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(mut core) = slot.take() {
-            core.close();
+            exited &= core.close_confirmed();
         }
     }
+    exited
 }
 
 #[cfg(test)]
@@ -676,5 +837,90 @@ mod tests {
         })
         .unwrap();
         assert_eq!(primary.load(SeqCst), 2);
+    }
+
+    #[test]
+    fn direct_worker_client_switches_proxy_auth_and_fails_closed() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let seen = Arc::clone(&captured);
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut auth = None;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("proxy-authorization") {
+                            auth = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                seen.lock()
+                    .unwrap()
+                    .push((req_line.trim().to_string(), auth));
+                let _ = stream.write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let worker =
+            DirectWorkerClient::new(i64::from(port), "pw", Duration::from_secs(3), None).unwrap();
+        // 1) 未调用 select 时仍命中本地代理且不携带凭据（fail-closed）
+        let r0 = worker
+            .client()
+            .get("http://example.invalid/0")
+            .send()
+            .unwrap();
+        assert_eq!(r0.status().as_u16(), 407);
+        // 2) HTTP 请求动态携带 u0001:pw
+        worker.select("u0001").unwrap();
+        let r1 = worker
+            .client()
+            .get("http://example.invalid/1")
+            .send()
+            .unwrap();
+        assert_eq!(r1.status().as_u16(), 407);
+        // 3) HTTPS CONNECT 隧道阶段同样携带 u0002:pw
+        worker.select("u0002").unwrap();
+        let _ = worker.client().get("https://example.invalid/2").send();
+
+        server.join().unwrap();
+        let logs = captured.lock().unwrap();
+        assert_eq!(logs.len(), 3);
+        assert!(logs[0].0.starts_with("GET http://example.invalid/0"));
+        assert_eq!(logs[0].1, None);
+        assert!(logs[1].0.starts_with("GET http://example.invalid/1"));
+        assert_eq!(logs[1].1.as_deref(), Some("Basic dTAwMDE6cHc="));
+        assert!(logs[2].0.starts_with("CONNECT example.invalid:443"));
+        assert_eq!(logs[2].1.as_deref(), Some("Basic dTAwMDI6cHc="));
+    }
+
+    #[test]
+    fn probe_stats_direct_mode_handles_64_workers_without_shift_overflow() {
+        let stats = ProbeStats::default();
+        stats.reset_direct(64);
+        for i in 0..64 {
+            stats.mark_direct_worker(i);
+            stats.mark_direct_worker(i);
+        }
+        let mut metrics = serde_json::json!({});
+        stats.record(&mut metrics);
+        assert_eq!(metrics["routing_mode"], "direct");
+        assert_eq!(metrics["planned_lanes"], 64);
+        assert_eq!(metrics["working_lanes"], 64);
+        assert_eq!(metrics["switches"], 0);
     }
 }

@@ -79,15 +79,142 @@ fn exit_client(mixed_port: i64) -> Result<reqwest::blocking::Client> {
         .build()?)
 }
 
+type ExitClients = Vec<crate::workers::DirectWorkerClient>;
+
+#[derive(Default)]
+pub(super) struct EarlyExits {
+    clients: ExitClients,
+    results: HashMap<String, Result<ExitInfo>>,
+    pub(super) drain_ms: u128,
+    pub(super) completed: usize,
+}
+
+/// Start a bounded first pass while the last handshake rounds are running.
+/// A full queue leaves the sample for normal dispatch. Even failed probes are
+/// recorded so that the existing retry policy sees exactly one first attempt.
+pub(super) fn overlap(
+    cfg: &Config,
+    cores: &CorePool,
+    tun: &crate::tun::TunGuard,
+    count: usize,
+    measure: impl FnOnce(Option<&std::sync::mpsc::SyncSender<String>>) -> Result<handshake::Report>,
+) -> Result<(handshake::Report, EarlyExits)> {
+    let concurrency = cfg.concurrency()?.scan;
+    let width = (concurrency.exit_concurrency / 2).min(concurrency.handshake_workers / 2);
+    if count < 64 || width == 0 || cfg.get_i64("scan.refine_rounds", 2) == 0 {
+        return Ok((measure(None)?, EarlyExits::default()));
+    }
+    let Some(route) = cores.primary_direct_route()? else {
+        return Ok((measure(None)?, EarlyExits::default()));
+    };
+    // Reset before the handshake starts its auxiliary core, never during its lease.
+    cores.begin_direct(concurrency.exit_concurrency);
+    let clients = route.clients(concurrency.exit_concurrency, None)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(width);
+    let rx = Mutex::new(rx);
+    let results = Mutex::new(HashMap::new());
+    let consume = |index: usize| -> Result<()> {
+        loop {
+            let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            let Ok(name) = job else { return Ok(()) };
+            tun.ensure_active()?;
+            let result = direct_probe(cores, &route, &clients[index], index, &name)?;
+            results.lock().unwrap().insert(name, result);
+        }
+    };
+    let results_ref = &results;
+    let (report, end, completed) = std::thread::scope(move |scope| -> Result<_> {
+        let handles: Vec<_> = (0..width)
+            .map(|i| scope.spawn(move || consume(i)))
+            .collect();
+        let report = measure(Some(&tx));
+        drop(tx);
+        let end = Instant::now();
+        let completed = results_ref.lock().unwrap().len();
+        for h in handles {
+            h.join().map_err(|_| anyhow!("出口探测线程异常"))??;
+        }
+        Ok((report?, end, completed))
+    })?;
+    Ok((
+        report,
+        EarlyExits {
+            clients,
+            results: results.into_inner().unwrap(),
+            drain_ms: end.elapsed().as_millis(),
+            completed,
+        },
+    ))
+}
+
+fn direct_probe(
+    cores: &CorePool,
+    direct: &crate::workers::DirectRoute,
+    worker: &crate::workers::DirectWorkerClient,
+    index: usize,
+    name: &str,
+) -> Result<Result<ExitInfo>> {
+    cores.ensure_primary_running(&direct.control)?;
+    worker.select(direct.username(name)?)?;
+    let result = cores.stats.request(|| probe_exit(worker.client()));
+    cores.ensure_primary_running(&direct.control)?;
+    cores.stats.mark_direct_worker(index);
+    Ok(result)
+}
+
 pub(super) fn probe_exits(
     cfg: &Config,
     run: &Run,
     cores: &CorePool,
     tun: &crate::tun::TunGuard,
     nodes: &mut [Node],
+    mut early: EarlyExits,
 ) -> Result<usize> {
     if nodes.is_empty() {
         return Ok(0);
+    }
+    if let Some(direct) = cores.primary_direct_route()? {
+        let workers = cfg
+            .concurrency()?
+            .scan
+            .exit_concurrency
+            .min(nodes.len())
+            .max(1);
+        let clients = if early.clients.is_empty() {
+            cores.begin_direct(workers);
+            direct.clients(workers, None)?
+        } else {
+            early.clients
+        };
+        let mut pending = Vec::new();
+        for node in nodes.iter_mut() {
+            if let Some(result) = early.results.remove(&node_name(node)) {
+                probe_node_exit(node, result);
+            } else {
+                pending.push(node);
+            }
+        }
+        anyhow::ensure!(early.results.is_empty(), "出口探测结果未匹配节点");
+        log(format!(
+            "出口探测剩余 {} 条，直连路由并发 {workers}",
+            pending.len()
+        ));
+        exit_pass_direct(cores, tun, &direct, &clients[..workers], pending, "出口")?;
+        if !cfg.concurrency()?.scan.retry_exit {
+            return Ok(0);
+        }
+        return retry_unknown(
+            nodes,
+            workers,
+            || {
+                tun.ensure_active()?;
+                std::thread::sleep(Duration::from_secs(2));
+                tun.ensure_active()
+            },
+            |width, items, label| {
+                exit_pass_direct(cores, tun, &direct, &clients[..width], items, label)
+            },
+        );
     }
     let profiles: Vec<_> = nodes.iter().map(util::strip_meta).collect();
     let clients = cores.clients(&crate::workers::ClientRequest {
@@ -221,6 +348,34 @@ fn exit_pass(
         }
     };
     crate::workers::drain(clients.len(), work)
+}
+
+fn exit_pass_direct(
+    cores: &CorePool,
+    tun: &crate::tun::TunGuard,
+    direct: &crate::workers::DirectRoute,
+    workers: &[crate::workers::DirectWorkerClient],
+    nodes: Vec<&mut Node>,
+    label: &'static str,
+) -> Result<()> {
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    let width = workers.len().min(nodes.len());
+    let progress = crate::progress::Progress::new(label, nodes.len());
+    let pending = Mutex::new(nodes);
+    let work = |index: usize| -> Result<()> {
+        let worker = &workers[index];
+        loop {
+            tun.ensure_active()?;
+            let next = pending.lock().unwrap_or_else(|err| err.into_inner()).pop();
+            let Some(node) = next else { return Ok(()) };
+            let result = direct_probe(cores, direct, worker, index, &node_name(node))?;
+            probe_node_exit(node, result);
+            progress.tick();
+        }
+    };
+    crate::workers::drain(width, work)
 }
 
 fn probe_node_exit(node: &mut Node, result: Result<ExitInfo>) {
