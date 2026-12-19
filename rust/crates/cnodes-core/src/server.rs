@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use anyhow::Result;
+use subtle::ConstantTimeEq;
 use tiny_http::{Header, Request, Response, Server, StatusCode};
 
 use crate::build_phone::{clash_sub_url_with_token, lan_ip, sub_url_with_token};
@@ -226,17 +227,6 @@ fn redact_url(url: &str, token: Option<&str>) -> String {
     }
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    std::hint::black_box(diff) == 0
-}
-
 /// 恒定时间验证 `/<token>/...` 前缀并返回（剥离令牌后的内部路径，重定向前缀）。
 fn authorize_and_strip<'a>(
     raw_path: &'a str,
@@ -250,7 +240,9 @@ fn authorize_and_strip<'a>(
         Some(idx) => (&after_slash[..idx], Some(&after_slash[idx..])),
         None => (after_slash, None),
     };
-    if !ct_eq(head.as_bytes(), expected.as_bytes()) {
+    // `subtle` 对不等长切片直接返回不相等，等长时与内容无关地比较。
+    let authorized: bool = head.as_bytes().ct_eq(expected.as_bytes()).into();
+    if !authorized {
         return Err(None);
     }
     match tail {
@@ -400,6 +392,42 @@ mod tests {
         assert_eq!(
             redact_url("/old/clash.yaml", Some("current")),
             "/<redacted>"
+        );
+    }
+
+    #[test]
+    fn authorize_requires_exact_token_segment() {
+        use super::authorize_and_strip;
+        assert_eq!(
+            authorize_and_strip("/secret/clash.yaml", Some("secret")),
+            Ok(("/clash.yaml", "/secret".to_string()))
+        );
+        // 等长但内容不同、前缀相同但更长、更短都拒绝。
+        assert_eq!(
+            authorize_and_strip("/secrex/clash.yaml", Some("secret")),
+            Err(None)
+        );
+        assert_eq!(
+            authorize_and_strip("/secrets/clash.yaml", Some("secret")),
+            Err(None)
+        );
+        assert_eq!(
+            authorize_and_strip("/secre/clash.yaml", Some("secret")),
+            Err(None)
+        );
+        assert_eq!(
+            authorize_and_strip("/clash.yaml", Some("secret")),
+            Err(None)
+        );
+        // 令牌正确但缺少尾斜杠时给出重定向。
+        assert_eq!(
+            authorize_and_strip("/secret", Some("secret")),
+            Err(Some("/secret/".to_string()))
+        );
+        // 未启用令牌时原样放行。
+        assert_eq!(
+            authorize_and_strip("/clash.yaml", None),
+            Ok(("/clash.yaml", String::new()))
         );
     }
 }

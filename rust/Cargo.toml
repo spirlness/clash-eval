@@ -22,6 +22,7 @@ ctrlc = "3"
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 ipnet = "2"
+maxminddb = { version = "0.34", default-features = false }
 percent-encoding = "2"
 qrcode = "0.15"
 rayon = "1"
@@ -30,6 +31,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml_ng = "0.10"
+subtle = "2.6"
 tempfile = "3"
 tiny_http = "0.12"
 url = "2"

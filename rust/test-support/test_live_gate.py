@@ -1,9 +1,32 @@
 import unittest
 
-from live_gate import identity, exit_retention, quality, repeatability, results, within_deadline
+from freeze_exits import select_historical
+from live_gate import (EXIT_DIGEST, LEGACY_EXIT_DIGEST, identity, exit_retention,
+                       pinned_exit_digest, quality, repeatability, results, within_deadline)
 
 
 class GateTests(unittest.TestCase):
+    def test_rotation_uses_only_historical_failures_at_the_anchor(self):
+        nodes = [dict(server="example.org", port=i, _exit="US", _best=77)
+                 for i in range(1, 25)]
+        history = [[dict(n, _exit=None) for n in nodes[1:]]]
+        anchor = nodes[:-1]
+        sample = select_historical(anchor, history)
+        self.assertEqual(sample, select_historical(anchor[::-1], history))
+        self.assertEqual(len(sample), 21)
+        self.assertTrue(all(1 < n["port"] < 24 and set(n) == {"server", "port"}
+                            for n in sample))
+        with self.assertRaises(ValueError):
+            select_historical(nodes[1:21] * 2, history)
+
+    def test_exit_pin_is_versioned_and_never_self_approved(self):
+        self.assertEqual(pinned_exit_digest({}), LEGACY_EXIT_DIGEST)
+        self.assertNotEqual(EXIT_DIGEST, LEGACY_EXIT_DIGEST)
+        self.assertEqual(pinned_exit_digest({"exit_fixture_sha256": EXIT_DIGEST}), EXIT_DIGEST)
+        for invalid in [None, "", "0" * 64]:
+            with self.assertRaises(ValueError):
+                pinned_exit_digest({"exit_fixture_sha256": invalid})
+
     def test_extra_success_does_not_offset_lost_node(self):
         a = {1: "DE", 2: "US"}
         b = {1: "DE", 3: "US", 4: "JP"}

@@ -428,7 +428,7 @@ def main():
     parser.add_argument("--baseline", type=Path, default=HISTORY / "previous.exe")
     parser.add_argument("--baseline-hash", default=None)
     parser.add_argument(
-        "--exit-fixture", type=Path, default=HISTORY / "missing-fixture.json"
+        "--exit-fixture", type=Path, default=ROOT / "data/compare/exit-fixtures/20261219/pool.json"
     )
     parser.add_argument("--candidate-hash", required=True)
     parser.add_argument("--sources", type=Path, default=ROOT / "config/sources.txt")
@@ -508,7 +508,8 @@ def main():
     trial.mkdir()
     print("Private evidence:", trial.relative_to(ROOT), flush=True)
     programs = {"A": (baseline, sha(baseline)), "B": (candidate, sha(candidate))}
-    save(root / "baseline.json", {"programs": {k: v[1] for k, v in programs.items()}})
+    save(root / "baseline.json", {"programs": {k: v[1] for k, v in programs.items()},
+                                  "exit_fixture_sha256": EXIT_DIGEST})
     for name in ["pools", "runs/seed", "coretest"]:
         (trial / name).mkdir(parents=True)
     shutil.copyfile(base, trial / "pools/base.json")

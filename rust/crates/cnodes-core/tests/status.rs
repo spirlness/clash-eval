@@ -274,9 +274,20 @@ fn geo_run_queries_offline_mmdb_without_network() {
     data.extend_from_slice(&encode_str("iso_code"));
     data.extend_from_slice(&encode_str("HK"));
     let mut meta = Vec::new();
-    meta.extend_from_slice(&encode_ctrl(7, 4));
+    // 元数据字段与数值类型必须齐全且精确（uint16 / uint32 / uint64），否则 maxminddb 判非法。
+    meta.extend_from_slice(&encode_ctrl(7, 8));
     meta.extend_from_slice(&encode_str("binary_format_major_version"));
     meta.extend_from_slice(&encode_uint(5, 2));
+    meta.extend_from_slice(&encode_str("binary_format_minor_version"));
+    meta.extend_from_slice(&encode_uint(5, 0));
+    meta.extend_from_slice(&encode_str("build_epoch"));
+    meta.extend_from_slice(&encode_uint(9, 1));
+    meta.extend_from_slice(&encode_str("database_type"));
+    meta.extend_from_slice(&encode_str("GeoLite2-Country"));
+    meta.extend_from_slice(&encode_str("description"));
+    meta.extend_from_slice(&encode_ctrl(7, 1));
+    meta.extend_from_slice(&encode_str("en"));
+    meta.extend_from_slice(&encode_str("synthetic test database"));
     meta.extend_from_slice(&encode_str("node_count"));
     meta.extend_from_slice(&encode_uint(6, node_count as u64));
     meta.extend_from_slice(&encode_str("record_size"));

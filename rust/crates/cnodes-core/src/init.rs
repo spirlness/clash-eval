@@ -679,24 +679,7 @@ mod tests {
     use super::*;
 
     fn write_synthetic_mmdb(path: &Path) {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&[0u8; 6]); // 1 node (node_count=1)
-        bytes.extend_from_slice(&[0u8; 16]);
-        bytes.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
-        // Map(4): binary_format_major_version=2, node_count=1, record_size=24, ip_version=4
-        bytes.push((7 << 5) | 4);
-        for (k, t, v) in [
-            ("binary_format_major_version", 5usize, 2u8),
-            ("node_count", 6usize, 1u8),
-            ("record_size", 5usize, 24u8),
-            ("ip_version", 5usize, 4u8),
-        ] {
-            bytes.push((2 << 5) | (k.len() as u8));
-            bytes.extend_from_slice(k.as_bytes());
-            bytes.push((t << 5) as u8 | 1);
-            bytes.push(v);
-        }
-        std::fs::write(path, bytes).unwrap();
+        std::fs::write(path, crate::mmdb::testing::minimal_database()).unwrap();
     }
 
     #[test]

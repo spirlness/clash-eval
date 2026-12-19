@@ -10,7 +10,8 @@ import re
 import sys
 from pathlib import Path
 
-EXIT_DIGEST = "926df984d8f140e27da12491979ecdd866306395fbea2c35b59355ba2c84592f"
+LEGACY_EXIT_DIGEST = "926df984d8f140e27da12491979ecdd866306395fbea2c35b59355ba2c84592f"
+EXIT_DIGEST = "649632d92a91a75715688b98cc6f7f135f1e441d4422cb0ce2f44b200310668e"
 SITES = {"gstatic": 204, "google": 204, "cf": 200}
 ORDER = ("q1A", "q2B", "q3B", "q4A")
 
@@ -102,6 +103,13 @@ def repeatability(samples, count):
     }
 
 
+def pinned_exit_digest(manifest):
+    # Only the original trials predate the explicit pin in baseline.json.
+    digest = manifest.get("exit_fixture_sha256", LEGACY_EXIT_DIGEST)
+    require(digest in (LEGACY_EXIT_DIGEST, EXIT_DIGEST), "unregistered exit fixture")
+    return digest
+
+
 def exit_check(folder, rows, prefix="missing", expected_digest=EXIT_DIGEST):
     """Replay the same 21 historically unresolved connections in both orders."""
     trials = []
@@ -188,7 +196,9 @@ def evaluate(folder):
         samples.append(passed)
     wall = paired[0]["seconds"]
     gates = quality(samples)
-    exits = exit_check(folder, rows[begin + 5:begin + 9])
+    manifest_data = read(root / "baseline.json")
+    exits = exit_check(folder, rows[begin + 5:begin + 9],
+                       expected_digest=pinned_exit_digest(manifest_data))
     recent = None
     manifest = folder / "recent-exits.json"
     if manifest.exists():
@@ -206,7 +216,7 @@ def evaluate(folder):
                              & (samples[1].keys() | samples[2].keys())),
                 fixed_regions=[sorted(set(sample.values()) - {"?"}) for sample in samples],
                 verify_s=[r["seconds"] for r in paired[1:]],
-                binaries=read(root / "baseline.json")["programs"])
+                binaries=manifest_data["programs"])
 
 
 if __name__ == "__main__":
