@@ -69,6 +69,35 @@ pub fn recover_pending(cfg: &Config) -> Result<()> {
         .with_context(|| format!("恢复上次 TUN 状态失败，保留记录 {}", path.display()))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DirectPath {
+    #[default]
+    Unconfirmed,
+    AlreadyOff,
+    DisableTun,
+    Interface,
+    Process,
+}
+
+impl DirectPath {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Unconfirmed => "unconfirmed",
+            Self::AlreadyOff => "already_off",
+            Self::DisableTun => "disable_tun",
+            Self::Interface => "interface",
+            Self::Process => "process",
+        }
+    }
+}
+
+#[derive(Default)]
+struct DirectTiming {
+    path: DirectPath,
+    disabled: Option<std::time::Instant>,
+    restored: Option<std::time::Instant>,
+    originally_on: Option<bool>,
+}
 enum State {
     Ready,
     Pending(bool),
@@ -81,6 +110,7 @@ pub(crate) struct TunGuard {
     cfg: Config,
     path: PathBuf,
     state: Mutex<State>,
+    timing: Mutex<DirectTiming>,
     cancelled: std::sync::atomic::AtomicBool,
 }
 
@@ -90,16 +120,21 @@ impl TunGuard {
             cfg: cfg.clone(),
             path: journal(cfg)?,
             cancelled: Default::default(),
+            timing: Default::default(),
             state: Mutex::new(State::Ready),
         })
     }
 
     /// 旁路模式（不触碰线上 Clash TUN）：不写 `tun-recovery.json`，退出时不发 PATCH。
-    pub(crate) fn new_bypass(cfg: &Config) -> Result<Self> {
+    pub(crate) fn new_bypass(cfg: &Config, path: DirectPath) -> Result<Self> {
         Ok(Self {
             cfg: cfg.clone(),
             path: journal(cfg)?,
             cancelled: Default::default(),
+            timing: Mutex::new(DirectTiming {
+                path,
+                ..DirectTiming::default()
+            }),
             state: Mutex::new(State::BypassActive),
         })
     }
@@ -112,6 +147,12 @@ impl TunGuard {
         if self.path.try_exists()? {
             bail!("已有未完成的 TUN 恢复记录：{}", self.path.display());
         }
+        // auto 回退调用 disable() 时先清除旧旁路路径，避免读取原状态失败时误报旧路径。
+        {
+            let mut timing = self.timing.lock().unwrap_or_else(|err| err.into_inner());
+            timing.path = DirectPath::Unconfirmed;
+            timing.originally_on = None;
+        }
         // auto 可能在 DNS 预检后才回退，此时才读取并保存原始状态。
         let original = enabled(&self.cfg).context("无法确认 Clash 控制器的原始 TUN 状态")?;
         let bytes = serde_json::to_vec(&Recovery {
@@ -121,7 +162,21 @@ impl TunGuard {
         util::write_synced(&self.path, bytes.as_slice())?;
         // A failed PATCH may still have changed the controller.
         *state = State::Pending(original);
-        set_and_check(&self.cfg, false).context("关闭 TUN 失败")
+        {
+            let mut timing = self.timing.lock().unwrap_or_else(|err| err.into_inner());
+            timing.originally_on = Some(original);
+            timing.path = if original {
+                DirectPath::DisableTun
+            } else {
+                DirectPath::AlreadyOff
+            };
+        }
+        set_and_check(&self.cfg, false).context("关闭 TUN 失败")?;
+        self.timing
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .disabled = Some(std::time::Instant::now());
+        Ok(())
     }
 
     pub(crate) fn cancel(&self) {
@@ -148,11 +203,32 @@ impl TunGuard {
             *state = State::Restoring(original);
             restore(&self.cfg, &self.path, original)
                 .with_context(|| format!("TUN 恢复失败，保留记录 {}", self.path.display()))?;
+            self.timing
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .restored = Some(std::time::Instant::now());
         }
         *state = State::Finished;
         Ok(())
     }
 
+    pub(crate) fn timing(&self) -> Value {
+        let timing = self.timing.lock().unwrap_or_else(|err| err.into_inner());
+        let off_ms = match timing.path {
+            DirectPath::DisableTun => timing
+                .disabled
+                .zip(timing.restored)
+                .map(|(a, b)| b.duration_since(a).as_millis()),
+            DirectPath::Unconfirmed => None,
+            DirectPath::AlreadyOff | DirectPath::Interface | DirectPath::Process => Some(0),
+        };
+        serde_json::json!({
+            "path": timing.path.as_str(),
+            "disabled_confirmed": timing.disabled.is_some(),
+            "restore_confirmed": timing.restored.is_some(),
+            "off_ms": off_ms,
+        })
+    }
     pub(crate) fn finish<T>(&self, result: Result<T>) -> Result<T> {
         match (result, self.restore()) {
             (result, Ok(())) => result,
@@ -210,5 +286,42 @@ mod tests {
             "错误消息应指出控制器不匹配：{err}"
         );
         assert!(journal_path.exists(), "拒绝后必须保留原恢复记录");
+    }
+
+    #[test]
+    fn auto_fallback_failure_before_reading_tun_reports_unconfirmed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                req.respond(tiny_http::Response::from_string("").with_status_code(503))
+                    .unwrap();
+            }
+        });
+        let mut data = config::defaults();
+        data["clash"]["controller"] = json!(format!("http://{addr}"));
+        data["network"]["bypass_mode"] = json!("auto");
+        let cfg = Config {
+            data,
+            source: None,
+            root: tmp.path().to_path_buf(),
+        };
+        let direct = TunGuard::new(&cfg).unwrap();
+        assert!(direct.disable().is_err());
+        let timing = direct.timing();
+        assert_eq!(timing["path"], "unconfirmed");
+        assert!(timing["off_ms"].is_null());
+
+        let fallback = TunGuard::new_bypass(&cfg, DirectPath::Interface).unwrap();
+        assert!(fallback.disable().is_err());
+        let timing = fallback.timing();
+        assert_eq!(timing["path"], "unconfirmed");
+        assert!(timing["off_ms"].is_null());
+        handle.join().unwrap();
     }
 }

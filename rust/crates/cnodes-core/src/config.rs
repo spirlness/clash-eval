@@ -37,6 +37,7 @@ const DEFAULTS_JSON: &str = r#"{
   "temp_core": {
     "port": 9099,
     "secret": "",
+    "switch_wait_ms": 300,
     "mixed_port": 7893
   },
   "geo": {
@@ -421,6 +422,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
         ("phone.port", 65535),
         ("temp_core.port", 65535),
         ("temp_core.mixed_port", 65535),
+        ("temp_core.switch_wait_ms", 300),
         ("pc.recheck_workers", 16),
         ("verify.workers", 12),
         ("scan.exit_workers", 12),
@@ -483,4 +485,18 @@ fn template_matches_builtin_defaults() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config/settings.example.yaml");
     let template = load_yaml(&path).unwrap();
     assert_eq!(template, defaults());
+}
+
+#[test]
+fn legacy_config_without_switch_wait_ms_loads_and_validates() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("settings.yaml");
+    std::fs::write(
+        &cfg_path,
+        "temp_core:\n  port: 9099\n  mixed_port: 7893\n  secret: ''\n",
+    )
+    .unwrap();
+    let cfg = load(Some(&cfg_path)).unwrap();
+    validate(&cfg).unwrap();
+    assert_eq!(cfg.get_i64("temp_core.switch_wait_ms", 0), 300);
 }

@@ -1,6 +1,6 @@
 import unittest
 
-from live_gate import identity, exit_retention, quality, results, within_deadline
+from live_gate import identity, exit_retention, quality, repeatability, results, within_deadline
 
 
 class GateTests(unittest.TestCase):
@@ -26,6 +26,32 @@ class GateTests(unittest.TestCase):
         result = exit_retention([a, {1, 3}, {1, 4}, a], "sample")
         self.assertEqual(result["stable"], 2)
         self.assertEqual(result["retained"], 1)
+
+    def test_union_hides_instability(self):
+        stable = {i: "US" for i in range(20)}
+        all_nodes = {i: "US" for i in range(30)}
+        samples = [stable, {i: "US" for i in range(10)}, all_nodes, stable]
+        self.assertTrue(all(quality(samples).values()))
+        self.assertEqual(repeatability(samples, 30)["candidate_rates"], [0.5, 1.0])
+        a = {1: "US", 2: "DE"}
+        samples = [a, {1: "US"}, {2: "DE"}, a]
+        self.assertEqual(exit_retention(list(map(set, samples)), "fixture")["retained"], 2)
+        info = repeatability(samples, 2)
+        self.assertEqual(info["both_rate"], 0)
+        self.assertTrue(info["small_sample"])
+        self.assertEqual(info["missing_regions"], [["DE"], ["US"]])
+        self.assertIsNone(repeatability([{}] * 4, 0)["both_rate"])
+
+    def test_region_changes_cover_candidate_only_and_baseline(self):
+        a1 = {1: "US", 2: "DE"}
+        a2 = {1: "US", 2: "DE"}
+        # 节点 3 不在基线稳定集内，但在候选两轮均出现且地区跳变；
+        # 节点 1 在 B1 相对基线发生变化，节点 2 在 B2 相对基线发生变化。
+        b1 = {1: "JP", 2: "DE", 3: "SG"}
+        b2 = {1: "US", 2: "FR", 3: "HK"}
+        info = repeatability([a1, b1, b2, a2], 3)
+        self.assertEqual(info["changed_region_between_candidates"], 3)
+        self.assertEqual(info["changed_region_from_baseline"], [1, 1])
 
     def test_strict_deadline(self):
         self.assertTrue(within_deadline(419.999, 419900))

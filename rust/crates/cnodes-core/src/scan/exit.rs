@@ -82,7 +82,7 @@ fn exit_client(mixed_port: i64) -> Result<reqwest::blocking::Client> {
 pub(super) fn probe_exits(
     cfg: &Config,
     run: &Run,
-    cores: &CoreGuard,
+    cores: &CorePool,
     tun: &crate::tun::TunGuard,
     nodes: &mut [Node],
 ) -> Result<usize> {
@@ -90,21 +90,28 @@ pub(super) fn probe_exits(
         return Ok(0);
     }
     let profiles: Vec<_> = nodes.iter().map(util::strip_meta).collect();
-    let clients = cores.clients(
+    let clients = cores.clients(&crate::workers::ClientRequest {
         cfg,
         run,
         tun,
-        &profiles,
-        cfg.concurrency()?.scan.exit_workers,
-        exit_client,
-    )?;
+        profiles: &profiles,
+        limit: cfg.concurrency()?.scan.exit_workers,
+        make: exit_client,
+    })?;
     log(format!(
         "出口探测开始：{} 条，{} 个临时内核",
         nodes.len(),
         clients.len()
     ));
     // 传入 nodes 已按 `_best` 升序排列；不反转装栈，使 `pop()` 从尾部先派出最慢节点（LPT）。
-    exit_pass(cores, tun, &clients, nodes.iter_mut().collect(), "出口")?;
+    exit_pass(
+        cores,
+        tun,
+        &clients,
+        clients.len(),
+        nodes.iter_mut().collect(),
+        "出口",
+    )?;
     if !cfg.concurrency()?.scan.retry_exit {
         return Ok(0);
     }
@@ -116,7 +123,7 @@ pub(super) fn probe_exits(
             std::thread::sleep(Duration::from_secs(2));
             tun.ensure_active()
         },
-        |width, items, label| exit_pass(cores, tun, &clients[..width], items, label),
+        |width, items, label| exit_pass(cores, tun, &clients, width, items, label),
     )
 }
 
@@ -171,59 +178,56 @@ pub(super) fn unknown_exit(node: &Node) -> bool {
         .is_none_or(|cc| cc.len() != 2 || !cc.bytes().all(|b| b.is_ascii_uppercase()))
 }
 fn exit_pass(
-    cores: &CoreGuard,
+    cores: &CorePool,
     tun: &crate::tun::TunGuard,
-    clients: &[reqwest::blocking::Client],
+    clients: &[crate::workers::Lane<reqwest::blocking::Client>],
+    width: usize,
     nodes: Vec<&mut Node>,
     label: &'static str,
 ) -> Result<()> {
     let progress = crate::progress::Progress::new(label, nodes.len());
+    let clients: Vec<_> = clients
+        .iter()
+        .filter(|l| !cores.disabled(l.slot))
+        .take(width)
+        .collect();
     let pending = Mutex::new(nodes);
-    let work = |lane: usize| -> Result<()> {
+    let work = |index: usize| -> Result<()> {
+        let lane = clients[index].slot;
         if cores.disabled(lane) {
             return Ok(());
         }
-        let client = &clients[lane];
+        let client = &clients[index].client;
         loop {
             tun.ensure_active()?;
             let next = pending.lock().unwrap_or_else(|err| err.into_inner()).pop();
             let Some(node) = next else { return Ok(()) };
-            let switched = cores.get(lane)?.as_ref().expect("已检查内核").api(
-                "/proxies/GLOBAL",
-                "PUT",
-                Some(&json!({ "name": node_name(node) })),
-                None,
-            );
-            match (lane, switched) {
-                (i, Err(err)) if i > 0 => {
-                    cores.disable(i);
-                    log(format!("出口并发内核切换失败，剩余节点交由主内核：{err:#}"));
-                    pending
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .push(node);
-
-                    return Ok(());
-                }
-                (_, switched) => {
-                    probe_node_exit(client, node, switched);
-                    progress.tick();
-                }
+            if !cores.switch(lane, &node_name(node))? {
+                pending
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(node);
+                return Ok(());
             }
+            tun.ensure_active()?;
+            let result = cores.stats.request(|| probe_exit(client));
+            if !cores.completed(lane)? {
+                pending.lock().unwrap_or_else(|e| e.into_inner()).push(node);
+                return Ok(());
+            }
+            probe_node_exit(node, result);
+            progress.tick();
+            cores.stats.wait(Duration::from_millis(150));
         }
     };
     crate::workers::drain(clients.len(), work)
 }
 
-fn probe_node_exit(client: &reqwest::blocking::Client, node: &mut Node, switched: Result<String>) {
+fn probe_node_exit(node: &mut Node, result: Result<ExitInfo>) {
     let kind = nstr(node, "type").unwrap_or_default().to_string();
     let server = server_string(node);
     let port = util::ni64_or(node, "port", 0);
     let best = util::ni64_or(node, "_best", 0);
-    let result = switched.and_then(|_| {
-        std::thread::sleep(Duration::from_millis(300));
-        probe_exit(client)
-    });
     match result {
         Ok(exit) => {
             node.insert("_exit".to_string(), exit.exit);
@@ -245,7 +249,6 @@ fn probe_node_exit(client: &reqwest::blocking::Client, node: &mut Node, switched
             ));
         }
     }
-    std::thread::sleep(Duration::from_millis(150));
 }
 
 #[cfg(test)]

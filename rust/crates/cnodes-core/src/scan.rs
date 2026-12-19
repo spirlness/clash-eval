@@ -34,7 +34,7 @@ use crate::types::{Config, Node, Run, ScanArgs};
 use crate::util::{
     self, endpoint_key, identity_key, log, nbool, nstr, read_json, value_string, write_json,
 };
-use crate::workers::{with_direct, write_window, CoreGuard};
+use crate::workers::{with_direct, write_window, CorePool};
 
 /// 走 UDP 的协议：不做 TCP 握手，直接塞进临时内核。
 const UDP_TYPES: [&str; 2] = ["hysteria2", "tuic"];
@@ -279,7 +279,7 @@ struct DelaySample {
     best: i64,
 }
 
-struct PreparedCandidates {
+pub(crate) struct PreparedCandidates {
     tcp_c: Vec<Node>,
     udp_c: Vec<Node>,
     recent: HashSet<String>,
@@ -287,7 +287,11 @@ struct PreparedCandidates {
 }
 
 /// 准备扫描候选（读取订阅、清洗、预算分配、拆分 TCP/UDP），不触碰 TUN。
-fn prepare_candidates(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<PreparedCandidates> {
+pub(crate) fn prepare_candidates(
+    cfg: &Config,
+    run_dir: &Run,
+    args: &ScanArgs,
+) -> Result<PreparedCandidates> {
     let subscription = load_subscription(cfg, args.no_sub)?;
     let cands = collect_candidates(run_dir, args, &subscription)?;
     log(format!("候选 {} 条", cands.len()));
@@ -357,12 +361,11 @@ fn prepare_candidates(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Pr
 pub(crate) fn run_in_window(
     cfg: &Config,
     run_dir: &Run,
-    args: &ScanArgs,
-    cores: &CoreGuard,
+    prepared: PreparedCandidates,
+    cores: &CorePool,
     tun: &crate::tun::TunGuard,
 ) -> Result<Vec<Node>> {
     let started = Instant::now();
-    let prepared = prepare_candidates(cfg, run_dir, args)?;
     let result = scan_with_tun(
         cfg,
         run_dir,
@@ -407,7 +410,7 @@ fn scan_with_tun(
     run_dir: &Run,
     tcp_c: &[Node],
     udp_c: &[Node],
-    core_guard: &CoreGuard,
+    core_guard: &CorePool,
     tun: &crate::tun::TunGuard,
     budget: (&HashSet<String>, usize),
 ) -> Result<Vec<Node>> {
@@ -538,6 +541,9 @@ fn scan_with_tun(
         refine_ms,
         retried,
         rescued,
+        refine_peak,
+        overlap,
+        fallback,
     } = handshake::measure(cfg, run_dir, &core_nodes, core_guard, tun, recent)?;
     let handshake_passed = res.len();
     let handshake_latency = crate::metrics::distribution(
@@ -589,7 +595,7 @@ fn scan_with_tun(
 
     // --- 逐节点切 GLOBAL 并探测真实出口 -------------------------------------
     let exit_started = Instant::now();
-    ok.sort_by_key(|node| util::ni64_or(node, "_best", i64::MAX));
+    // handshake::measure already restores (best, original index) order.
     let exit_retries = probe_exits(cfg, run_dir, core_guard, tun, &mut ok)?;
     tun.ensure_active()?;
     for node in &mut ok {
@@ -597,20 +603,21 @@ fn scan_with_tun(
             node.insert("_exit".into(), Value::Null);
         }
     }
-    let metrics = json!({
-        "retried_handshakes":retried,"recovered_handshakes":rescued,
+    let mut metrics = json!({
+        "handshake_fallbacks":usize::from(fallback),"refine_peak":refine_peak,"overlapped_refinements":overlap,"retried_handshakes":retried,"recovered_handshakes":rescued,
         "exit_retries":exit_retries,"unknown_exits":ok.iter().filter(|n|unknown_exit(n)).count(),
         "handshake_latency_ms":handshake_latency,"handshake_attempts":core_nodes.len(),
         "handshake_passed":handshake_passed,"rejected_by_core":submitted.saturating_sub(core_nodes.len()),
         "raw_candidates":raw_candidates,"tcp_workers_configured":tcp_workers,"tcp_workers":net::effective_tcp_workers(tcp_workers,todo.len()),"latency_ms":latency,
         "cache_hits":tcp_c.iter().map(cache_key).filter(|k|cache.contains_key(k)).collect::<HashSet<_>>().len(),
-        "handshake_workers_configured":cfg.concurrency()?.scan.handshake_workers,"handshake_workers":effective_workers,"handshake_peak":peak_workers,"refine_workers":cfg.concurrency()?.scan.refine_workers.min(handshake_passed),
+        "handshake_workers_configured":cfg.concurrency()?.scan.handshake_workers,"handshake_workers":effective_workers,"handshake_peak":peak_workers,"refine_workers":cfg.concurrency()?.scan.refine_workers.min(handshake_passed).min(effective_workers),
         "exit_workers":core_guard.started(),"switch_failures":core_guard.failures(),"init_failures":core_guard.init_failures(),
         "tcp_ms":tcp_ms,"tcp_attempts":todo.len(),"tcp_passed":fresh.len(),
         "resolve_thread_ms":resolve_time.as_millis(),"connect_thread_ms":connect_time.as_millis(),
         "core_ms":launch_ms,"handshake_ms":handshake_ms,"refine_ms":refine_ms,
         "exit_ms":exit_started.elapsed().as_millis(),"candidates":tcp_c.len()+udp_c.len(),"passed":ok.len()
     });
+    core_guard.stats.record(&mut metrics);
     write_json(&run_dir.file("scan-metrics.json"), &metrics)?;
     write_json(&run_dir.file("scan.json"), &ok)?;
     log(format!(
@@ -680,12 +687,12 @@ mod tests {
                 &recent,
                 || {
                     let ms = iter.next().unwrap();
-                    (vec![ms], ms)
+                    Ok((vec![ms], ms))
                 },
                 &Default::default(),
                 &Default::default(),
             );
-            assert_eq!(actual.1, want);
+            assert_eq!(actual.unwrap().1, want);
             assert_eq!(iter.next(), None);
         }
     }

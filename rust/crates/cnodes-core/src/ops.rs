@@ -16,6 +16,9 @@ use crate::util::write_json;
 
 pub const SUMMARY_FILE: &str = "summary.json";
 const VERSION: u32 = 1;
+fn first_attempt() -> u32 {
+    1
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,6 +37,8 @@ pub struct SummaryCounts {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StageRecord {
+    #[serde(default = "first_attempt")]
+    pub attempt: u32,
     pub name: String,
     pub status: String,
     pub duration_ms: u64,
@@ -44,6 +49,16 @@ pub struct StageRecord {
 /// 每次 `maintain` 的最终结果；只记录计数、阶段和错误，不含节点凭据。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSummary {
+    #[serde(default = "first_attempt")]
+    pub attempt: u32,
+    #[serde(default)]
+    pub attempt_ms: u64,
+    #[serde(default)]
+    pub work_ms: u64,
+    #[serde(skip)]
+    clock: Option<Instant>,
+    #[serde(skip)]
+    prior_ms: u64,
     pub version: u32,
     pub run: String,
     pub status: String,
@@ -75,6 +90,11 @@ impl RunSummary {
     pub fn new(run: &Run, apply: bool) -> Self {
         Self {
             version: VERSION,
+            attempt: 1,
+            attempt_ms: 0,
+            work_ms: 0,
+            clock: Some(Instant::now()),
+            prior_ms: 0,
             run: run.name(),
             status: "running".to_string(),
             apply,
@@ -93,7 +113,21 @@ impl RunSummary {
         }
     }
 
-    /// 执行一个阶段并记录成功/失败；失败摘要由调用方统一落盘。
+    /// 续跑继承前序工作时间，排除两次执行之间的等待。
+    pub(crate) fn resume_after(&mut self, previous: &Self) {
+        self.attempt = previous.attempt.saturating_add(1);
+        // For an interrupted or legacy run only completed stages are known.
+        let known = previous
+            .stages
+            .iter()
+            .filter(|s| s.attempt == previous.attempt)
+            .fold(0u64, |a, s| a.saturating_add(s.duration_ms));
+        self.prior_ms = previous
+            .work_ms
+            .saturating_sub(previous.attempt_ms)
+            .saturating_add(previous.attempt_ms.max(known));
+        self.work_ms = self.prior_ms;
+    }
     pub fn stage<T>(
         &mut self,
         run: &Run,
@@ -106,6 +140,7 @@ impl RunSummary {
         match action() {
             Ok(value) => {
                 self.stages.push(StageRecord {
+                    attempt: self.attempt,
                     name: name.to_string(),
                     status: "success".to_string(),
                     duration_ms: started.elapsed().as_millis() as u64,
@@ -123,6 +158,7 @@ impl RunSummary {
             }
             Err(err) => {
                 self.stages.push(StageRecord {
+                    attempt: self.attempt,
                     name: name.to_string(),
                     status: "failed".to_string(),
                     duration_ms: started.elapsed().as_millis() as u64,
@@ -147,6 +183,10 @@ impl RunSummary {
         self.pc_applied |= pc_applied;
         self.finished_at = Some(Local::now().to_rfc3339());
         self.duration_ms = elapsed_since(&self.started_at);
+        if let Some(clock) = self.clock {
+            self.attempt_ms = clock.elapsed().as_millis() as u64;
+            self.work_ms = self.prior_ms.saturating_add(self.attempt_ms);
+        }
         // 已完成阶段的计数由流水线直接维护。异常收尾不读取可能不完整的中间产物。
     }
 
@@ -211,6 +251,7 @@ fn online_nodes(cfg: &Config) -> Option<usize> {
 pub fn manual_stage(run: &Run, name: &str, action: impl FnOnce() -> Result<()>) -> Result<()> {
     let path = run.file(&format!("stage-{name}.json"));
     let mut record = StageRecord {
+        attempt: 1,
         name: name.to_owned(),
         status: "running".into(),
         duration_ms: 0,
@@ -402,6 +443,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn legacy_attempts_do_not_count_resume_idle_time() {
+        let root = tempfile::tempdir().unwrap();
+        let run = run_named(&test_config(root.path()), "retry");
+        let mut prior = RunSummary::new(&run, false);
+        prior.duration_ms = 3600000;
+        prior.stages.push(
+            serde_json::from_value(serde_json::json!({
+                "name":"verify","status":"failed","duration_ms":500
+            }))
+            .unwrap(),
+        );
+        let mut next = RunSummary::new(&run, false);
+        next.resume_after(&prior);
+        assert_eq!((next.attempt, next.work_ms), (2, 500));
+    }
     #[test]
     fn no_success_summary_is_an_alert() {
         let tmp = tempfile::tempdir().unwrap();

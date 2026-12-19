@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
+const dgram = require('node:dgram');
 const { spawn } = require('node:child_process');
 
 
@@ -18,6 +19,7 @@ const nodes = Array.from({ length: samples }, (_, i) => ({
   type: 'hysteria2', password: 'test', _best: 200 + i, _exit: 'US',
 }));
 let tun = true;
+let fault, failedUrl, injected;
 let mode = 'global';
 let globalNow = 'DIRECT';
 let reloads = 0;
@@ -37,8 +39,18 @@ const controller = http.createServer(async (req, res) => {
     res.end('proxies: ' + JSON.stringify(nodes.map(({ name, type, server, port, password }) => ({ name, type, server, port, password }))));
     return;
   }
+  if (req.url === '/source-20') {
+    const batch20 = Array.from({ length: 20 }, (_, i) => ({
+      name: 'reuse-' + i, server: '8.8.4.4', port: 4000 + i, type: 'hysteria2', password: 'test',
+    }));
+    res.writeHead(200);
+    res.end('proxies: ' + JSON.stringify(batch20));
+    return;
+  }
   if (req.url === '/configs?force=true' && req.method === 'PUT') {
     reloads += 1;
+    if (fault === 'rollback-fail' && reloads > 1) {res.writeHead(503); res.end(); return;}
+    if (fault === 'prune-mismatch' && reloads === 2) { mode = 'rule'; }
     res.writeHead(204);
     res.end();
     return;
@@ -55,6 +67,14 @@ const controller = http.createServer(async (req, res) => {
     return;
   }
   if (req.url.startsWith('/proxies/') && req.url.includes('/delay?') && req.method === 'GET') {
+    failedUrl ??= req.url;
+    if (fault === 'all-dead' || (req.url === failedUrl && ['dead','partial-503','malformed','rollback-fail','prune-mismatch'].includes(fault))) {
+      injected++;
+      if (fault === 'malformed') { res.writeHead(200); res.end('{}'); return; }
+      res.writeHead(503);
+      res.end(['dead','all-dead','prune-mismatch'].includes(fault) ? JSON.stringify({message:'An error occurred in the delay test'}) : '');
+      return;
+    }
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ delay: 120 }));
     return;
@@ -78,7 +98,7 @@ const controller = http.createServer(async (req, res) => {
       tun = patch.tun.enable;
     }
     if (typeof patch.mode === 'string') {
-      mode = patch.mode;
+      if (fault !== 'ignored-patch' && fault !== 'no-prune-mismatch' && !(fault === 'prune-mismatch' && reloads === 2)) mode = patch.mode;
     }
   }
   res.writeHead(200, { 'content-type': 'application/json' });
@@ -88,12 +108,46 @@ const controller = http.createServer(async (req, res) => {
 function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 }
+function listenAt(server, port) {
+  return new Promise((resolve, reject) => {
+    const onError = err => { server.off('listening', onListening); reject(err); };
+    const onListening = () => { server.off('error', onError); resolve(); };
+    server.once('error', onError);
+    server.listen(port, '127.0.0.1', onListening);
+  });
+}
 async function ports() {
-  const servers = [http.createServer(), http.createServer()];
-  await Promise.all(servers.map(listen));
-  const values = servers.map(server => server.address().port);
-  await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));
-  return values;
+  const controller = http.createServer();
+  await listenAt(controller, 0);
+  const controllerPort = controller.address().port;
+  const low = 20000, span = 49152 - low;
+  const offset = Date.now() % span;
+  try {
+    for (let step = 0; step < span; step++) {
+      const port = low + ((offset + step) % span);
+      if (port === controllerPort) continue;
+      const udp = dgram.createSocket('udp4');
+      let tcp;
+      try {
+        await new Promise((resolve, reject) => {
+          udp.once('error', reject);
+          udp.bind(port, '127.0.0.1', resolve);
+        });
+        tcp = http.createServer();
+        await listenAt(tcp, port);
+      } catch {
+        try { udp.close(); } catch {}
+        if (tcp?.listening) await new Promise(resolve => tcp.close(resolve));
+        continue;
+      }
+      await new Promise(resolve => tcp.close(resolve));
+      await new Promise(resolve => udp.close(resolve));
+      return [controllerPort, port];
+    }
+    throw new Error('unable to reserve TCP+UDP replay ports');
+  } finally {
+    await new Promise(resolve => controller.close(resolve));
+  }
 }
 function run(exe, args, env, file) {
   return new Promise((resolve, reject) => {
@@ -138,7 +192,7 @@ function checkClosed(rows) {
 }
 
 async function exercise(label, exe, stage, extra = {}) {
-  const batch=extra.large?Array.from({length:30},(_,i)=>({...nodes[0],name:'test-'+i,port:4000+i})):nodes;
+  const batch=extra.count?Array.from({length:extra.count},(_,i)=>({...nodes[0],name:'test-'+i,port:4000+i})):extra.large?Array.from({length:30},(_,i)=>({...nodes[0],name:'test-'+i,port:4000+i})):nodes;
   const runDir = path.join(dir, label);
   fs.mkdirSync(runDir);
   const cfgFile = path.join(runDir, 'settings.json');
@@ -150,8 +204,8 @@ async function exercise(label, exe, stage, extra = {}) {
   fs.writeFileSync(cfgFile, JSON.stringify({
     paths:{coretest:work, data:runDir},
     clash:{exe:fixture,controller:'http://127.0.0.1:'+controller.address().port},
-    verify:{retry_transport:!!extra.retry,workers:extra.large?6:2},scan:{exit_workers:extra.large?6:2,retry_exit:!!extra.large,...(extra.delayStop?{handshake_workers:1,refine_workers:1}:{})},
-    temp_core:{port,mixed_port},
+    verify:{retry_transport:!!extra.retry,workers:extra.width??(extra.large?6:2)},scan:{exit_workers:extra.width??(extra.large?6:2),retry_exit:!!extra.large,...(extra.overlap?{handshake_workers:8,refine_workers:3}:{}),...(extra.delayStop?{handshake_workers:1,refine_workers:1}:{})},
+    temp_core:{port,mixed_port,switch_wait_ms:extra.wait??300},
     network:{control_target:'127.0.0.1:1',control_min_ms:0},
   }));
   const env = {...process.env,CNODES_ROOT:runDir,CNODES_FIXTURE_DIR:runDir,CNODES_MEASURE:extra.interrupt?'0':'1',...extra.env};
@@ -160,12 +214,44 @@ async function exercise(label, exe, stage, extra = {}) {
   if (extra.diagnostics) args.push('--diagnostics');
   const before = performance.now();
   writes = [];
+  if (extra.crash) {
+    const bystander = spawn(process.execPath, ['-e', 'setTimeout(()=>{},60000)'], { windowsHide: true, stdio: 'ignore' });
+    try {
+      const proc=spawn(exe,args,{env:{...env,CNODES_CRASH_PHASE:extra.crash,CNODES_FIXTURE_DELAY:'5000'},windowsHide:true,stdio:'ignore'});
+      const ended=new Promise(resolve=>proc.once('exit',resolve));
+      const pidFile=path.join(runDir,'check.pid');
+      const testing=extra.crash==='test';
+      const ready=()=>testing?fs.existsSync(pidFile)&&Number(fs.readFileSync(pidFile,'utf8'))>0:secondaryEvents(runDir).some(r=>r[0]==='begin');
+      try {
+        for(let i=0;i<250&&!ready();i++)await new Promise(r=>setTimeout(r,50));
+        assert(ready(),label);
+      } finally {proc.kill();await ended;}
+      const pids=testing?[['pid',fs.readFileSync(pidFile,'utf8')]]:events(runDir,'primary').concat(secondaryEvents(runDir)).filter(r=>r[0]==='pid');
+      assert.equal(pids.length,testing?1:2);
+      await new Promise(r=>setTimeout(r,1000));
+      checkClosed(pids);
+      assert.doesNotThrow(() => process.kill(bystander.pid, 0), 'bystander process must survive parent crash');
+      for(const row of pids) for(const port of row.slice(2)){
+        const probe=http.createServer();
+        await new Promise((resolve,reject)=>probe.once('error',reject).listen(Number(port),'127.0.0.1',resolve));
+        await new Promise(resolve=>probe.close(resolve));
+      }
+      assert(!tun && fs.existsSync(path.join(runDir,'tun-recovery.json')));
+      assert.equal(await run(exe,args,{...env,CNODES_MEASURE:'0',CNODES_FIXTURE_DELAY:'150'},path.join(runDir,'resume.log')),0);
+      assert.deepEqual(writes,[false,true,false,true]);
+      assert(tun && !fs.existsSync(path.join(runDir,'tun-recovery.json')));
+      console.log(JSON.stringify({label,reaped:pids.length,bystanderAlive:true,restored:tun}));
+    } finally {
+      try { bystander.kill(); } catch {}
+    }
+    return;
+  }
   const exit = extra.interrupt
     ? await run(fixture, ['--interrupt-run', exe,
       args.map(arg => '"'+arg+'"').join(' '), path.join(runDir,extra.delayStop?'primary.tsv':'secondary.tsv')], env, path.join(runDir,'signal.log'))
     : await run(exe, args, env, path.join(runDir,'console.log'));
   const seconds = (performance.now() - before) / 1000;
-  assert.equal(exit, extra.interrupt ? 130 : 0, runDir);
+  assert.equal(exit, extra.interrupt ? 130 : extra.primaryFault ? 1 : 0, runDir);
   assert.deepEqual(writes, [false,true]);
   assert.equal(tun, true);
   assert(!fs.existsSync(path.join(runDir,'tun-recovery.json')));
@@ -174,6 +260,10 @@ async function exercise(label, exe, stage, extra = {}) {
   const second = secondaryEvents(runDir);
   if(extra.large) assert.equal(second.filter(r=>r[0]==='pid').length,5);
   checkClosed(first.concat(second));
+  if (extra.primaryFault) {
+    assert(!fs.existsSync(path.join(runDir,'scan-metrics.json')));
+    console.log(JSON.stringify({label,exit,restored:tun}));return;
+  }
   if (extra.delayStop) {
     assert.equal(first.filter(row=>row[0]==='begin' && row[1]==='delay').length,1);
     assert.equal(first.filter(row=>row[0]==='begin' && row[1]==='delay')[0][2],String(extra.delayStop));
@@ -190,7 +280,7 @@ async function exercise(label, exe, stage, extra = {}) {
   assert(rows.filter(row => row[0] === 'switch').every(row => row[2] === '0'));
   assert(rows.filter(row => row[0] === 'end').every(row => row[1] === row[2]));
   const requests = rows.filter(row => row[0] === 'begin');
-  assert.equal(rows.filter(row=>row[0]==='end').length,requests.length);
+  assert.equal(rows.filter(row=>row[0]===(extra.burst?'stall':'end')).length,requests.length);
   assert.equal(new Set(requests.map(row => row[1])).size,batch.length);
   const output = JSON.parse(fs.readFileSync(path.join(runDir, stage === 'verify' ? 'verified.json' : 'scan.json')));
   assert.equal(output.length,batch.length);
@@ -219,11 +309,43 @@ async function exercise(label, exe, stage, extra = {}) {
       assert.notEqual(first.find(row=>row[0]==='pid')[3],second.find(row=>row[0]==='pid')[3]);
     } else assert.equal(second.length,0);
   }
+  const metrics=JSON.parse(fs.readFileSync(path.join(runDir,stage+'-metrics.json')));
+  if (extra.burst) {
+    assert.equal(metrics.first_transport_failures,requests.length);
+    assert.equal(metrics.final_failed_nodes,batch.length);
+    assert(metrics.latency_ms.p50>=11000);
+    assert.equal(metrics.transport_failures,requests.length);
+  }
+  if(extra.dual) {
+    const handshake=events(runDir,'handshake');
+    assert(handshake.some(r=>r[0]==='pid'));
+    checkClosed(handshake);
+    assert.equal(metrics.handshake_fallbacks,1);
+    assert.equal(metrics.handshake_attempts,400);
+    assert.equal(metrics.handshake_passed,400);
+  }
+  if(extra.overlap) {
+    assert(metrics.handshake_peak<=8 && metrics.refine_peak<=3);
+    assert(metrics.overlapped_refinements>0);
+    assert(output.every(n=>n._rounds.join(',')==='173,173,173'));
+  }
+  if (stage==='verify' && extra.large) {
+    assert.equal(metrics.first_failed_nodes,batch.length);
+    assert.equal(metrics.retries,batch.length);
+    assert(metrics.deferred_retries>0);
+    assert.equal(metrics.final_failed_nodes,batch.length);
+  }
+  if(extra.width) {
+    const failures=extra.env?.CNODES_FAIL_LANES?.split(',').filter(Boolean).length||0;
+    assert.equal(metrics.init_failures,failures);
+    assert.equal(metrics.lanes??metrics.exit_workers,extra.width-failures);
+    assert.equal(metrics.working_lanes,extra.width-failures);
+  }
   const sameNodePeak = Math.max(...requests.map(row=>+row[3]));
   if(stage==='verify') assert.equal(sameNodePeak, extra.diagnostics ? 4 : 3);
   const peakMiB=Number(fs.readFileSync(path.join(runDir,'peak.txt'),'utf8'))/1048576;
   assert(peakMiB>0);
-  console.log(JSON.stringify({label, stage, seconds, peakMiB, cores:rows.filter(r=>r[0]==='pid').length, requests:requests.length, sameNodePeak}));
+  console.log(JSON.stringify({label, stage, seconds, peakMiB, p95:metrics.latency_ms?.p95,cores:rows.filter(r=>r[0]==='pid').length, requests:requests.length, sameNodePeak}));
 }
 
 // The proxy intentionally returns 502. No unverified node may reach either publisher.
@@ -289,6 +411,14 @@ async function recovery() {
   assert.equal(metrics.status,'failed');
   assert.equal(metrics.verify.passed,0);
   assert(metrics.tun_ms.scan>0 && metrics.tun_ms.verify>0);
+  assert.equal(metrics.direct_session.path,'disable_tun');
+  assert(metrics.direct_session.off_ms>=metrics.tun_ms.scan+metrics.tun_ms.verify);
+  assert(metrics.direct_session.restore_confirmed && metrics.direct_session.disabled_confirmed);
+  assert.equal(metrics.attempt,1);
+  assert.equal(metrics.verify.first_failed_nodes,samples);
+  assert.equal(metrics.verify.final_failed_nodes,samples);
+  assert.equal(metrics.verify.first_transport_failures,samples*3);
+  assert.equal(metrics.verify.returned_jobs,0);
   assert.equal(JSON.parse(fs.readFileSync(path.join(folder,'checkpoint.json'))).version,2);
   assert(!JSON.stringify(metrics).includes(nodes[0].server));
   assert.deepEqual(writes,[false,true]);
@@ -320,6 +450,10 @@ async function recovery() {
   writes=[];
   assert.equal(await invoke(['resume'],'retry'),1,base);
   assert.deepEqual(writes,[false,true]);
+  const resumed=JSON.parse(fs.readFileSync(path.join(folder,'metrics.json')));
+  assert.equal(resumed.attempt,3);
+  assert(resumed.work_ms>resumed.attempt_ms && resumed.duration_ms>=resumed.work_ms-100);
+  assert.equal(resumed.stages_ms.verify,resumed.attempt_stages_ms['1'].verify+resumed.attempt_stages_ms['3'].verify);
   const stages=currentSummary().stages;
   assert.equal(stages.filter(s=>s.name==='scan').length,1);
   assert.equal(stages.filter(s=>s.name==='verify').length,2);
@@ -333,8 +467,15 @@ async function recovery() {
   console.log(JSON.stringify({label:'checkpoint',restored:tun,scan:1,verify:2,published:false}));
 }
 
-async function applyFlow() {
-  const base = path.join(dir, 'apply');
+async function applyFlow(scenario = 'commit') {
+  fault = scenario;
+  failedUrl = null;
+  injected = 0;
+  mode = ['ignored-patch','no-prune-mismatch'].includes(fault) ? 'rule' : 'global';
+  tun = fault !== 'tun-mismatch';
+  globalNow = 'DIRECT';
+  const original = {mode,tun,globalNow};
+  const base = path.join(dir, 'apply-'+fault);
   fs.mkdirSync(base);
   const runDir = path.join(base, 'runs', 'case');
   fs.mkdirSync(runDir, { recursive: true });
@@ -359,6 +500,7 @@ async function applyFlow() {
   fs.writeFileSync(profile, initialSub);
   fs.writeFileSync(runtime, 'proxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\nmode: global\ntun:\n  enable: true\n');
 
+  const before = [sub,profile,runtime].map(p=>fs.readFileSync(p));
   const verified = [
     {
       name: 'US01-vless-direct-0.12s',
@@ -399,27 +541,130 @@ async function applyFlow() {
   assert(fs.existsSync(path.join(output, '.cnodes-generations', activeId, 'shadowrocket-sub.txt')));
 
   reloads = 0;
-  const pcRc = await run(newExe, ['--config', cfg, 'build-pc', '--run', 'case', '--apply'], env, path.join(base, 'pc.log'));
-  assert.equal(pcRc, 0, base);
+  const pcRc = await run(newExe, ['--config', cfg, 'build-pc', '--run', 'case', '--apply', ...(fault==='no-prune-mismatch'?['--no-prune']:[])], env, path.join(base, 'pc.log'));
+  const commit = ['commit','dead'].includes(fault);
+  assert.equal(pcRc, commit ? 0 : 1, base);
   assert(reloads >= 1, 'expected controller reload during apply');
   const subText = fs.readFileSync(sub, 'utf8');
   assert.equal(subText, fs.readFileSync(profile, 'utf8'));
-  assert(subText.includes('us.example') && subText.includes('jp.example'));
+  if (commit) {
+    assert.equal(['us.example','jp.example'].filter(n=>subText.includes(n)).length,fault==='dead'?1:2);
+    assert.equal(reloads,fault==='dead'?2:1);
+  } else {
+    assert.deepEqual([sub,profile,runtime].map(p=>fs.readFileSync(p)),before);
+    if (fault === 'prune-mismatch') assert.equal(reloads, 3);
+    if (fault !== 'rollback-fail') assert.deepEqual({mode,tun,globalNow},original);
+  }
+  if (['dead','partial-503','malformed','rollback-fail','prune-mismatch'].includes(fault)) assert.equal(injected,2);
+  if (fault==='all-dead') assert.equal(injected,4);
   const backupDirs = fs.readdirSync(backups);
   assert.equal(backupDirs.length, 1);
   const journal = JSON.parse(fs.readFileSync(path.join(backups, backupDirs[0], 'apply-journal.json'), 'utf8'));
-  assert.equal(journal.state, 'committed');
-  console.log(JSON.stringify({ label: 'apply-commit', reloads, state: journal.state }));
+  assert.equal(journal.state, commit?'committed':fault==='rollback-fail'?'pending':'restored');
+  console.log(JSON.stringify({ label: 'apply-'+fault, reloads, state: journal.state }));
+  fault = null; tun = true; mode = 'global'; globalNow = 'DIRECT';
+}
+
+async function nestedJob() {
+  const runDir = path.join(dir, 'nested-job');
+  fs.mkdirSync(runDir);
+  const cfgFile = path.join(runDir, 'settings.json');
+  const work = path.join(runDir, 'coretest');
+  fs.mkdirSync(work);
+  fs.writeFileSync(path.join(runDir, 'scan.json'), JSON.stringify(nodes));
+  const [port, mixed_port] = await ports();
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    paths:{coretest:work, data:runDir},
+    clash:{exe:fixture,controller:'http://127.0.0.1:'+controller.address().port},
+    verify:{retry_transport:false,workers:2},
+    temp_core:{port,mixed_port},
+    network:{control_target:'127.0.0.1:1',control_min_ms:0},
+  }));
+  const env = {...process.env,CNODES_ROOT:runDir,CNODES_FIXTURE_DIR:runDir,CNODES_MEASURE:'0',CNODES_FIXTURE_DELAY:'100'};
+  writes = [];
+  const rc = await run(fixture, ['--nested-job-run', newExe, '--config', cfgFile, 'verify', '--run', runDir], env, path.join(runDir, 'nested.log'));
+  assert.equal(rc, 0, runDir);
+  assert.deepEqual(writes, [false, true]);
+  assert.equal(tun, true);
+  assert(!fs.existsSync(path.join(runDir, 'tun-recovery.json')));
+  checkClosed(events(runDir, 'primary').concat(secondaryEvents(runDir)));
+  console.log(JSON.stringify({label:'nested-job',exit:rc,restored:tun}));
+}
+
+async function crossStageReuse() {
+  const base = path.join(dir, 'cross-stage-reuse');
+  fs.mkdirSync(base);
+  const cfg = path.join(base, 'settings.json');
+  const source = path.join(base, 'sources.txt');
+  const subscription = path.join(base, 'online.yaml');
+  const address = 'http://127.0.0.1:' + controller.address().port;
+  fs.writeFileSync(source, 'fixture ' + address + '/source-20\n');
+  fs.writeFileSync(subscription, 'proxies: []\n');
+  const [port, mixed_port] = await ports();
+  fs.writeFileSync(cfg, JSON.stringify({
+    paths:{coretest:path.join(base,'core'),data:base,output:path.join(base,'output')},
+    clash:{exe:fixture,controller:address,subscription},
+    scan:{exit_workers:4,retry_exit:false},
+    verify:{workers:4,retry_transport:false},
+    temp_core:{port,mixed_port},
+    network:{proxy:'',fetch_proxy_first:false,control_target:'127.0.0.1:1',control_min_ms:0},
+  }));
+  const env = {...process.env,CNODES_ROOT:base,CNODES_FIXTURE_DIR:base,CNODES_MEASURE:'0',CNODES_FIXTURE_DELAY:'100',CNODES_FAIL_SWITCH_LANES:'1'};
+  writes = [];
+  const rc = await run(newExe, ['--config', cfg, 'maintain', '--preview', '--sources', source, '--run', 'case'], env, path.join(base, 'maintain.log'));
+  assert.equal(rc, 1, base);
+  assert.deepEqual(writes, [false, true]);
+  assert.equal(tun, true);
+  checkClosed(events(base, 'primary').concat(secondaryEvents(base)));
+  const folder = path.join(base, 'runs', 'case');
+  const summary = JSON.parse(fs.readFileSync(path.join(folder, 'summary.json'), 'utf8'));
+  assert.equal(summary.failed_stage, 'phone');
+  const scanMetrics = JSON.parse(fs.readFileSync(path.join(folder, 'scan-metrics.json'), 'utf8'));
+  assert.equal(scanMetrics.planned_lanes, 4);
+  assert.equal(scanMetrics.switch_failures, 1);
+  assert(scanMetrics.returned_jobs >= 1);
+  assert.equal(scanMetrics.working_lanes, 3);
+  const verifyMetrics = JSON.parse(fs.readFileSync(path.join(folder, 'verify-metrics.json'), 'utf8'));
+  assert.equal(verifyMetrics.planned_lanes, 4);
+  assert.equal(verifyMetrics.lanes, 4);
+  assert.equal(verifyMetrics.working_lanes, 4);
+  assert.equal(verifyMetrics.init_failures, 0);
+  assert.equal(verifyMetrics.switch_failures, 0);
+  const logText = fs.readFileSync(path.join(folder, 'logs', 'maintain.log'), 'utf8');
+  assert(logText.includes('复用扫描临时内核池'), 'expected verify to reuse scan core pool');
+  const pidCount = name => events(base, name).filter(r => r[0] === 'pid').length;
+  assert.equal(pidCount('primary'), 1);
+  assert.equal(pidCount('secondary'), 2);
+  assert.equal(pidCount('secondary2'), 1);
+  assert.equal(pidCount('secondary3'), 1);
+  console.log(JSON.stringify({label:'cross-stage-reuse',scanWorking:scanMetrics.working_lanes,verifyWorking:verifyMetrics.working_lanes,restartedLane1:pidCount('secondary')}));
 }
 
 (async () => {
   let passed=false;
   await listen(controller);
   try {
-    if (process.argv.includes('--smoke')) {
+    const smoke=process.argv.includes('--smoke');
+    if (smoke || process.argv.includes('--faults')) {
+      for (const scenario of ['commit','partial-503','malformed','dead','all-dead','ignored-patch','tun-mismatch','no-prune-mismatch','prune-mismatch','rollback-fail']) await applyFlow(scenario);
+      for(const crash of ['test','serve']) await exercise('crash-'+crash,newExe,'verify',{crash});
+      await nestedJob();
+      await crossStageReuse();
+      if(!smoke && process.argv.includes('--transactions')) {passed=true;return;}
+      for(const primaryFault of ['switch','delay']) await exercise('primary-'+primaryFault,newExe,'scan',{primaryFault,env:{CNODES_PRIMARY_FAULT:primaryFault}});
+      await exercise('pool-default-wait-fault',newExe,'verify',{width:10,count:46,env:{CNODES_FIXTURE_DELAY:'250',CNODES_FAIL_LANES:'1'}});
+      for(const [width,fail] of [[10,'1'],[10,'5'],[10,'9'],[10,'1,5,9'],[12,'']]) {
+        await exercise('pool-'+width+'-'+(fail||'healthy'),newExe,'verify',{width,count:width===12?56:46,wait:100,
+          env:{CNODES_FIXTURE_DELAY:'250',CNODES_FAIL_LANES:fail}});
+      }
+      await exercise('scan-overlap',newExe,'scan',{width:10,count:46,wait:100,overlap:true,env:{CNODES_SLOW_FIRST:'1',CNODES_FIXTURE_DELAY:'100',CNODES_FAIL_LANES:'1'}});
+      await exercise('dual-fallback',newExe,'scan',{width:12,count:400,wait:50,overlap:true,dual:true,env:{CNODES_SLOW_FIRST:'1',CNODES_FIXTURE_DELAY:'30',CNODES_FAIL_HS:'1'}});
+      await exercise('timeout-burst',newExe,'verify',{count:2,burst:true,env:{CNODES_TIMEOUT_BURST:'1'}});
+      if(!smoke) {passed=true;return;}
+    }
+    if (smoke) {
       await interruptDaemonFetch();
       await recovery();
-      await applyFlow();
       await exercise('six-verify',newExe,'verify',{large:true,retry:true,env:{CNODES_FIXTURE_DELAY:'250'}});
       await exercise('six-scan',newExe,'scan',{large:true,env:{CNODES_FIXTURE_DELAY:'250'}});
       await exercise('verify-B',newExe,'verify',{diagnostics:true});

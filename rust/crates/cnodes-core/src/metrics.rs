@@ -58,7 +58,16 @@ fn stage(run: &Run, name: &str) -> Result<Value> {
         return Ok(Value::Null);
     }
     ensure!(v.is_object(), "invalid stage metrics");
-    let mut result=numeric(&v,"candidates raw_candidates handshake_attempts handshake_passed rejected_by_core passed selected tcp_attempts tcp_passed cache_hits tcp_workers handshake_workers refine_workers exit_workers exit_retries unknown_exits retried_handshakes recovered_handshakes tcp_ms handshake_ms refine_ms core_ms exit_ms https_ms lanes retries recovered transport_failures http_failures core_rejected switch_failures init_failures");
+    let mut result=numeric(&v,"handshake_fallbacks switch_thread_ms wait_thread_ms request_thread_ms switches \
+         planned_lanes working_lanes returned_jobs refine_peak overlapped_refinements \
+         deferred_retries first_failed_nodes first_transport_failures final_failed_nodes retry_backoff_ms \
+         candidates raw_candidates handshake_attempts handshake_passed rejected_by_core \
+         passed selected tcp_attempts tcp_passed cache_hits \
+         tcp_workers handshake_workers refine_workers exit_workers exit_retries \
+         unknown_exits retried_handshakes recovered_handshakes tcp_ms handshake_ms \
+         refine_ms core_ms exit_ms https_ms lanes \
+         retries recovered transport_failures http_failures core_rejected \
+         switch_failures init_failures");
     for k in ["latency_ms", "handshake_latency_ms"] {
         if v[k].is_object() {
             result[k] = numeric(&v[k], "count p50 p90 p95 p99");
@@ -80,16 +89,39 @@ fn snapshot(run: &Run) -> Result<Value> {
         });
         out["publish"] = json!({"preview":s.preview,"phone":s.phone_published,"pc":s.pc_applied,
             "partial":s.status=="failed" && s.phone_published==Some(true) && s.apply && !s.pc_applied});
+        out["attempt"] = s.attempt.into();
+        out["attempt_ms"] = s.attempt_ms.into();
+        out["work_ms"] = s.work_ms.into();
         out["duration_ms"] = s.duration_ms.into();
         out["counts"] = json!(s.counts);
         for step in s.stages {
             if matches!(
                 step.name.as_str(),
-                "recover" | "prepare" | "fetch" | "pool" | "scan" | "verify" | "phone" | "pc"
+                "recover"
+                    | "candidates"
+                    | "prepare"
+                    | "fetch"
+                    | "pool"
+                    | "scan"
+                    | "verify"
+                    | "phone"
+                    | "pc"
             ) {
-                out["stages_ms"][&step.name] = step.duration_ms.into();
+                let prior = out["stages_ms"][&step.name].as_u64().unwrap_or_default();
+                out["stages_ms"][&step.name] = prior.saturating_add(step.duration_ms).into();
+                out["attempt_stages_ms"][step.attempt.to_string()][&step.name] =
+                    step.duration_ms.into();
             }
         }
+    }
+    let direct = util::read_json(&run.file("direct-session.json"), Value::Null)?;
+    if let Some(path) = direct["path"].as_str().filter(|s| {
+        matches!(
+            *s,
+            "disable_tun" | "already_off" | "process" | "interface" | "unconfirmed"
+        )
+    }) {
+        out["direct_session"] = json!({"path":path,"off_ms":direct["off_ms"].as_u64(),"disabled_confirmed":direct["disabled_confirmed"].as_bool(),"restore_confirmed":direct["restore_confirmed"].as_bool()});
     }
     for name in ["scan", "verify"] {
         let window = util::read_json(&run.file(&format!("{name}-window.json")), Value::Null)?;
@@ -180,6 +212,36 @@ pub fn compare(cfg: &Config, base: &str, candidate: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn attempts_are_aggregated_without_copying_raw_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let run = Run {
+            path: temp.path().into(),
+        };
+        let mut summary = ops::RunSummary::new(&run, false);
+        summary.attempt = 2;
+        for (attempt, duration_ms) in [(1, 50), (2, 70)] {
+            summary.stages.push(ops::StageRecord {
+                attempt,
+                duration_ms,
+                name: "verify".into(),
+                status: "success".into(),
+                error: Some("SENSITIVE".into()),
+            });
+        }
+        summary.write(&run).unwrap();
+        util::write_json(
+            &run.file("direct-session.json"),
+            &json!({"path":"interface","off_ms":0,"source":"SENSITIVE"}),
+        )
+        .unwrap();
+        let snapshot = snapshot(&run).unwrap();
+        assert_eq!(snapshot["direct_session"]["off_ms"], 0);
+        assert_eq!(snapshot["attempt_stages_ms"]["1"]["verify"], 50);
+        assert_eq!(snapshot["attempt_stages_ms"]["2"]["verify"], 70);
+        assert_eq!(snapshot["stages_ms"]["verify"], 120);
+        assert!(!snapshot.to_string().contains("SENSITIVE"));
+    }
     #[test]
     fn percentiles() {
         assert!(distribution(vec![]).is_null());

@@ -26,9 +26,7 @@ use crate::select;
 use crate::state;
 use crate::transaction::{self, ControllerState, RestoreController, Transaction};
 use crate::types::{BuildPcArgs, Config, Node, PcInfo, Run};
-use crate::util::{
-    dump_yaml, load_yaml, log, read_json, truthy, value_i64, value_string, yaml_text,
-};
+use crate::util::{dump_yaml, load_yaml, log, read_json, truthy, value_string, yaml_text};
 
 /// `urllib.parse.quote(name, safe="")` 的等价字符集：只保留 RFC 3986 unreserved
 /// （字母、数字与 `-._~`），其余一律百分号编码。
@@ -294,14 +292,6 @@ fn delay_url(test_url: &str, name: &str, timeout_ms: u64) -> String {
     format!("/proxies/{quoted_name}/delay?timeout={timeout_ms}&url={quoted_url}")
 }
 
-/// 从控制器响应里取 `delay`；缺失或非法（Python 里 `int()` 抛错）折算为 -1。
-fn parse_delay(text: &str) -> i64 {
-    serde_json::from_str::<Value>(text)
-        .ok()
-        .and_then(|value| value.get("delay").and_then(value_i64))
-        .unwrap_or(-1)
-}
-
 /// 多轮结果折算：取最小正值；没有正值（含空列表）为 -1。
 fn delay_best(results: &[i64]) -> i64 {
     results
@@ -312,20 +302,48 @@ fn delay_best(results: &[i64]) -> i64 {
         .unwrap_or(-1)
 }
 
-/// 对单个节点做多轮延迟测试；每一轮失败都记为 -1，不中断复核。
-fn _delay(cfg: &Config, name: &str, rounds: usize, timeout_ms: u64) -> (Vec<i64>, i64) {
-    let test_url = cfg.get_str("clash.test_url", DEFAULT_TEST_URL);
-    let url = delay_url(&test_url, name, timeout_ms);
-    let timeout = Duration::from_secs_f64(timeout_ms as f64 / 1000.0 + 6.0);
+/// Errors propagate through the existing transaction, never into the prune set.
+fn recheck_node(
+    cfg: &Config,
+    name: &str,
+    rounds: usize,
+    timeout_ms: u64,
+) -> Result<(Vec<i64>, i64)> {
+    let url = delay_url(
+        &cfg.get_str("clash.test_url", DEFAULT_TEST_URL),
+        name,
+        timeout_ms,
+    );
+    let timeout = Duration::from_millis(timeout_ms.saturating_add(6000));
     let mut results = Vec::with_capacity(rounds);
     for _ in 0..rounds {
-        results.push(match net::api(cfg, &url, "GET", None, Some(timeout)) {
-            Ok(text) => parse_delay(&text),
-            Err(_) => -1,
-        });
+        let observation = net::controller_request(cfg, &url, "GET", None, Some(timeout))
+            .and_then(|resp| crate::delay::decode(resp).map_err(anyhow::Error::from));
+        match observation {
+            Ok(sample) => results.push(sample.ms()),
+            Err(err) => {
+                // A healthy config endpoint alone cannot validate a failed probe.
+                net::api(cfg, "/configs", "GET", None, Some(Duration::from_secs(2)))
+                    .context("复核中控制器不可用")?;
+                if results.iter().any(|&ms| ms > 0) {
+                    // 前序轮次已测得明确正延迟，节点已证存活；偶发模糊错误不再触发整次事务回滚。
+                    break;
+                }
+                if results.is_empty() && rounds > 1 {
+                    // The only safe outcome after an ambiguous first response is a positive probe.
+                    let second = net::controller_request(cfg, &url, "GET", None, Some(timeout))
+                        .and_then(|resp| crate::delay::decode(resp).map_err(anyhow::Error::from))
+                        .context("复核证据不足，取消剔除")?;
+                    if second.ms() > 0 {
+                        return Ok((vec![second.ms()], second.ms()));
+                    }
+                }
+                return Err(err.context("复核证据不足，取消剔除"));
+            }
+        }
     }
     let best = delay_best(&results);
-    (results, best)
+    Ok((results, best))
 }
 
 // ---------------------------------------------------------------------------
@@ -434,10 +452,29 @@ type PushHook<'a> = dyn FnMut(&Value) -> Result<()> + 'a;
 
 /// 备份并下发订阅；`prune` 时做全量延迟复核与二次下发。任何异常都从备份回滚
 /// 三个文件，并在可能时重 PUT 旧 runtime。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TargetState {
+    mode: String,
+    tun: bool,
+}
+
+fn target_state_from_runtime(runtime: &Value) -> Result<TargetState> {
+    let mode = runtime["mode"]
+        .as_str()
+        .filter(|mode| !mode.is_empty())
+        .context("目标 runtime 缺少 mode")?
+        .to_string();
+    let tun = runtime["tun"]["enable"]
+        .as_bool()
+        .context("目标 runtime 缺少布尔值 tun.enable")?;
+    Ok(TargetState { mode, tun })
+}
+
 fn _apply(cfg: &Config, data: &mut Value, prune: bool) -> Result<()> {
     let live = controller_state(cfg).context("无法记录下发前的 Clash 控制器状态")?;
     let mut push = |runtime: &Value| push_runtime(cfg, runtime);
-    let mut set = |data: &Value| set_global(cfg, data);
+    let mut set =
+        |data: &Value, expected: &TargetState| apply_and_verify_target(cfg, data, expected);
     let mut restore = |files: &[transaction::FileBackup], controller: Option<&ControllerState>| {
         reload_recovered_runtime(cfg, files, controller, &mut |value| {
             restore_runtime(cfg, value, controller)
@@ -458,7 +495,7 @@ fn _apply(cfg: &Config, data: &mut Value, prune: bool) -> Result<()> {
 
 struct ApplyHooks<'a> {
     push: &'a mut PushHook<'a>,
-    set: &'a mut dyn FnMut(&Value) -> Result<()>,
+    set: &'a mut dyn FnMut(&Value, &TargetState) -> Result<()>,
     restore: &'a mut RestoreController<'a>,
 }
 
@@ -495,7 +532,7 @@ fn _apply_with(
     log(format!("已备份到 {}", transaction.directory().display()));
 
     let outcome = apply_online(cfg, data, &files, prune, &transaction, hooks.push)
-        .and_then(|()| (hooks.set)(data).context("设置 GLOBAL 失败"))
+        .and_then(|expected| (hooks.set)(data, &expected).context("设置 GLOBAL 失败"))
         .and_then(|()| transaction.commit().context("提交下发事务失败"));
     if let Err(err) = outcome {
         log("下发失败，回滚到备份……");
@@ -550,12 +587,12 @@ fn apply_online(
     prune: bool,
     transaction: &Transaction,
     push: &mut PushHook<'_>,
-) -> Result<()> {
-    write_and_push(cfg, data, files, true, transaction, push)?;
+) -> Result<TargetState> {
+    let expected = write_and_push(cfg, data, files, true, transaction, push)?;
     std::thread::sleep(Duration::from_secs(2));
 
     if !prune {
-        return Ok(());
+        return Ok(expected);
     }
 
     log("全量复核：");
@@ -566,9 +603,10 @@ fn apply_online(
     let mut bad: Vec<String> = Vec::new();
     let workers = usize::from(cfg.concurrency()?.pc.recheck_workers.clamp(1, 16));
     let results = recheck(&names, workers, |name| {
-        _delay(cfg, name, PRUNE_ROUNDS, PRUNE_TIMEOUT_MS)
+        recheck_node(cfg, name, PRUNE_ROUNDS, PRUNE_TIMEOUT_MS)
     })?;
-    for (name, (rs, best)) in names.iter().zip(results) {
+    for (name, result) in names.iter().zip(results) {
+        let (rs, best) = result?;
         let best_text = if best > 0 {
             best.to_string()
         } else {
@@ -580,7 +618,7 @@ fn apply_online(
         }
     }
     if bad.is_empty() {
-        return Ok(());
+        return Ok(expected);
     }
 
     net::api(cfg, "/configs", "GET", None, None).context("复核后控制器不可用，取消剔除")?;
@@ -594,9 +632,9 @@ fn apply_online(
         bail!("复核后订阅为空，取消下发");
     }
 
-    write_and_push(cfg, data, files, false, transaction, push)?;
+    let expected = write_and_push(cfg, data, files, false, transaction, push)?;
     std::thread::sleep(Duration::from_secs(1));
-    Ok(())
+    Ok(expected)
 }
 
 /// 写订阅 → 同步 profile → 用新数据覆盖 runtime 的三个键 → 热加载。
@@ -608,7 +646,7 @@ fn write_and_push(
     reset_flags: bool,
     transaction: &Transaction,
     push: &mut PushHook<'_>,
-) -> Result<()> {
+) -> Result<TargetState> {
     // 所有 YAML 在修改任何目标前完成序列化，避免半份新配置。
     let subscription = yaml_text(data)?;
     let mut runtime = load_yaml(files.runtime)?;
@@ -617,10 +655,12 @@ fn write_and_push(
         set_runtime_flags(cfg, &mut runtime)?;
     }
     let runtime_text = yaml_text(&runtime)?;
+    let expected = target_state_from_runtime(&runtime)?;
     transaction.replace(files.subscription, subscription.as_bytes())?;
     transaction.replace(files.profile, subscription.as_bytes())?;
     transaction.replace(files.runtime, runtime_text.as_bytes())?;
-    push(&runtime)
+    push(&runtime)?;
+    Ok(expected)
 }
 
 /// 用新订阅覆盖 runtime 的 `proxies` / `proxy-groups` / `rules`。
@@ -684,7 +724,10 @@ fn load_online_runtime(cfg: &Config, runtime: &Value) -> Result<()> {
 }
 
 fn controller_state(cfg: &Config) -> Result<ControllerState> {
-    let config: Value = serde_json::from_str(&net::api(cfg, "/configs", "GET", None, None)?)?;
+    read_state(cfg, None)
+}
+fn read_state(cfg: &Config, timeout: Option<Duration>) -> Result<ControllerState> {
+    let config: Value = serde_json::from_str(&net::api(cfg, "/configs", "GET", None, timeout)?)?;
     Ok(ControllerState {
         endpoint: net::controller_endpoint(cfg),
         mode: config["mode"]
@@ -695,7 +738,7 @@ fn controller_state(cfg: &Config) -> Result<ControllerState> {
         tun: config["tun"]["enable"]
             .as_bool()
             .context("控制器未返回布尔值 tun.enable")?,
-        global: global_selection(cfg)?,
+        global: global_selection(cfg, timeout)?,
     })
 }
 
@@ -728,7 +771,7 @@ fn restore_runtime(cfg: &Config, runtime: &Value, prior: Option<&ControllerState
 }
 
 /// 把 GLOBAL 指向 `pc.group_auto`（存在时），否则第一个分组。
-fn set_global(cfg: &Config, data: &Value) -> Result<()> {
+fn set_global(cfg: &Config, data: &Value) -> Result<String> {
     let groups = data
         .get("proxy-groups")
         .and_then(Value::as_array)
@@ -749,16 +792,61 @@ fn set_global(cfg: &Config, data: &Value) -> Result<()> {
         Some(&json!({ "name": target })),
         None,
     )?;
-    if global_selection(cfg)? != target {
-        bail!("Clash 控制器未将 GLOBAL 切换到 {target}");
+    Ok(target)
+}
+
+fn verify_target_state(cfg: &Config, expected: &TargetState, target: &str) -> Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut attempts = 0usize;
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut last_mismatch = false;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if attempts > 0 && left < Duration::from_millis(50) {
+            break;
+        }
+        attempts += 1;
+        let timeout = Some(left.clamp(Duration::from_millis(50), Duration::from_secs(2)));
+        match read_state(cfg, timeout) {
+            Ok(current)
+                if current.mode == expected.mode
+                    && current.tun == expected.tun
+                    && current.global == target =>
+            {
+                return Ok(());
+            }
+            Ok(_) => {
+                last_mismatch = true;
+                last_err = None;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100).min(left));
     }
+    if !last_mismatch {
+        if let Some(err) = last_err {
+            return Err(err.context("控制器目标状态读回失败，取消提交"));
+        }
+    }
+    bail!("控制器 mode、TUN 或 GLOBAL 未达到目标，取消提交")
+}
+
+fn apply_and_verify_target(cfg: &Config, data: &Value, expected: &TargetState) -> Result<()> {
+    let target = set_global(cfg, data)?;
+    verify_target_state(cfg, expected, &target)?;
     log(format!("GLOBAL = {target}"));
     Ok(())
 }
 
-fn global_selection(cfg: &Config) -> Result<String> {
+fn global_selection(cfg: &Config, timeout: Option<Duration>) -> Result<String> {
     let response: Value =
-        serde_json::from_str(&net::api(cfg, "/proxies/GLOBAL", "GET", None, None)?)?;
+        serde_json::from_str(&net::api(cfg, "/proxies/GLOBAL", "GET", None, timeout)?)?;
     response["now"]
         .as_str()
         .filter(|name| !name.is_empty())
@@ -941,7 +1029,7 @@ mod tests {
                 Ok(())
             })
         };
-        let mut set = |_: &Value| Ok(());
+        let mut set = |_: &Value, _: &TargetState| Ok(());
 
         let err = _apply_with(
             &cfg,
@@ -1078,21 +1166,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_delay_handles_bad_payloads() {
-        assert_eq!(parse_delay(r#"{"delay": 321}"#), 321);
-        assert_eq!(parse_delay(r#"{"delay": "123"}"#), 123);
-        assert_eq!(parse_delay(r#"{"delay": null}"#), -1);
-        assert_eq!(parse_delay(r#"{}"#), -1);
-        assert_eq!(parse_delay("not json"), -1);
-    }
-}
-
-#[cfg(test)]
-mod recheck_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-    #[test]
     fn bounded_parallel_probes_preserve_identity() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         let names: Vec<_> = (0..16).map(|i| i.to_string()).collect();
         let active = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
@@ -1105,5 +1180,138 @@ mod recheck_tests {
         .unwrap();
         assert_eq!(results, names);
         assert!((2..=4).contains(&peak.load(SeqCst)));
+    }
+
+    fn mock_controller_config(addr: std::net::SocketAddr) -> Config {
+        let mut data = config::defaults();
+        data["clash"]["controller"] = json!(format!("http://{addr}"));
+        Config {
+            data,
+            source: None,
+            root: std::env::temp_dir(),
+        }
+    }
+
+    #[test]
+    fn recheck_node_keeps_node_when_first_round_passed_and_second_is_503() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let cfg = mock_controller_config(server.server_addr().to_ip().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut delay_calls = 0usize;
+            for _ in 0..3 {
+                let req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                let (code, body) = if req.url().starts_with("/configs") {
+                    (200, r#"{"mode":"global","tun":{"enable":true}}"#)
+                } else {
+                    delay_calls += 1;
+                    if delay_calls == 1 {
+                        (200, r#"{"delay":120}"#)
+                    } else {
+                        (503, "")
+                    }
+                };
+                req.respond(tiny_http::Response::from_string(body).with_status_code(code))
+                    .unwrap();
+            }
+        });
+        let (rounds, best) = recheck_node(&cfg, "P1", 2, 1000).unwrap();
+        assert_eq!(rounds, vec![120]);
+        assert_eq!(best, 120);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn recheck_node_aborts_when_first_round_failed_and_second_is_503() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let cfg = mock_controller_config(server.server_addr().to_ip().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut delay_calls = 0usize;
+            for _ in 0..3 {
+                let req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                let (code, body) = if req.url().starts_with("/configs") {
+                    (200, r#"{"mode":"global","tun":{"enable":true}}"#)
+                } else {
+                    delay_calls += 1;
+                    if delay_calls == 1 {
+                        (503, r#"{"message":"An error occurred in the delay test"}"#)
+                    } else {
+                        (503, "")
+                    }
+                };
+                req.respond(tiny_http::Response::from_string(body).with_status_code(code))
+                    .unwrap();
+            }
+        });
+        let err = recheck_node(&cfg, "P1", 2, 1000).unwrap_err();
+        assert!(format!("{err:#}").contains("复核证据不足"), "{err:#}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn verify_target_state_tolerates_transient_read_error_within_deadline() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let cfg = mock_controller_config(server.server_addr().to_ip().unwrap());
+        let expected = TargetState {
+            mode: "global".into(),
+            tun: true,
+        };
+        let handle = std::thread::spawn(move || {
+            let mut config_calls = 0usize;
+            while let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(5)) {
+                let is_global = req.url().starts_with("/proxies/GLOBAL");
+                let (code, body) = if req.url().starts_with("/configs") {
+                    config_calls += 1;
+                    if config_calls == 1 {
+                        (503, "")
+                    } else {
+                        (200, r#"{"mode":"global","tun":{"enable":true}}"#)
+                    }
+                } else {
+                    (200, r#"{"now":"Auto"}"#)
+                };
+                req.respond(tiny_http::Response::from_string(body).with_status_code(code))
+                    .unwrap();
+                if config_calls >= 2 && is_global {
+                    break;
+                }
+            }
+        });
+        verify_target_state(&cfg, &expected, "Auto").unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn verify_target_state_fails_on_persistent_mismatch() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let cfg = mock_controller_config(server.server_addr().to_ip().unwrap());
+        let expected = TargetState {
+            mode: "global".into(),
+            tun: true,
+        };
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = std::sync::Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(200)) {
+                    let body = if req.url().starts_with("/configs") {
+                        r#"{"mode":"rule","tun":{"enable":true}}"#
+                    } else {
+                        r#"{"now":"Auto"}"#
+                    };
+                    let _ =
+                        req.respond(tiny_http::Response::from_string(body).with_status_code(200));
+                }
+            }
+        });
+        let err = verify_target_state(&cfg, &expected, "Auto").unwrap_err();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(err.to_string().contains("未达到目标"), "{err}");
+        handle.join().unwrap();
     }
 }

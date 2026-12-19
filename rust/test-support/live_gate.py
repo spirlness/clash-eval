@@ -74,17 +74,49 @@ def within_deadline(wall, duration_ms):
     return wall < 420 and 0 < duration_ms < 420000
 
 
-def exit_check(folder, rows):
+def repeatability(samples, count):
+    """Report both trials separately. Preserve the historical union gates."""
+    a1, b1, b2, a2 = samples
+    stable = a1.keys() & a2.keys()
+    n = len(stable)
+    kept = [len(stable & b.keys()) for b in (b1, b2)]
+    both = stable & b1.keys() & b2.keys()
+    both_candidates = b1.keys() & b2.keys()
+    baseline_regions = {k: a1[k] for k in stable if a1[k] == a2[k] and a1[k] != "?"}
+    regions = (set(a1.values()) & set(a2.values())) - {"?"}
+    return {
+        "input": count,
+        "baseline_stable": n,
+        "small_sample": n < 10,
+        "detected": list(map(len, samples)),
+        "candidate_kept": kept,
+        "candidate_rates": [k / n if n else None for k in kept],
+        "both_kept": len(both),
+        "both_rate": len(both) / n if n else None,
+        "changed_region_between_candidates": sum(b1[k] != b2[k] for k in both_candidates),
+        "changed_region_from_baseline": [
+            sum(b[k] != cc for k, cc in baseline_regions.items() if k in b)
+            for b in (b1, b2)
+        ],
+        "missing_regions": [sorted(regions - set(b.values())) for b in (b1, b2)],
+    }
+
+
+def exit_check(folder, rows, prefix="missing", expected_digest=EXIT_DIGEST):
     """Replay the same 21 historically unresolved connections in both orders."""
     trials = []
-    frozen = (folder / "missing1A" / "pool.json").read_bytes()
+    regions = []
+    unknown = []
+    frozen = (folder / f"{prefix}1A" / "pool.json").read_bytes()
     digest = hashlib.sha256(frozen).hexdigest()
-    require(digest == EXIT_DIGEST,
+    require(digest == expected_digest,
             "different historical exit cohort")
     ids = {identity(n) for n in json.loads(frozen)}
-    require(len(ids) == 21 and len(rows) == 4, "missing fixed exit replay")
+    require(len(ids) == len(json.loads(frozen)) and len(rows) == 4
+            and (len(ids) == 21 if prefix == "missing" else 0 < len(ids) <= 21),
+            "missing fixed exit replay")
     for i, (side, row) in enumerate(zip("ABBA", rows), 1):
-        name = f"missing{i}{side}"
+        name = f"{prefix}{i}{side}"
         require(row["slot"] == name and row["stage"] == "scan" and row["side"] == side
                 and row["rc"] == 0 and row["unchanged"] and not row["fallback"],
                 "invalid exit replay")
@@ -92,8 +124,13 @@ def exit_check(folder, rows):
         scanned = read(folder / name / "scan.json")
         require(len(scanned) == len({identity(n) for n in scanned}) == row["count"]
                 and all(identity(n) in ids for n in scanned), "unexpected exit sample")
-        trials.append({identity(n) for n in scanned if isinstance(n.get("_exit"), str) and re.fullmatch("[A-Z]{2}", n["_exit"])})
-    return exit_retention(trials, digest)
+        resolved = {identity(n): n["_exit"] for n in scanned
+                    if isinstance(n.get("_exit"), str) and re.fullmatch("[A-Z]{2}", n["_exit"])}
+        regions.append(resolved)
+        trials.append(set(resolved))
+        unknown.append((len(scanned) - len(resolved)) / len(scanned) if scanned else None)
+    return dict(exit_retention(trials, digest), repeatability=repeatability(regions, len(ids)),
+                scanned=[r["count"] for r in rows], unknown_rates=unknown)
 
 
 def exit_retention(trials, digest):
@@ -109,7 +146,8 @@ def evaluate(folder):
     summary = read(summary_dir / "summary.json")
     require(all(s["status"] == "success" for s in summary["stages"]), "failed stage")
     phases = [s["name"] for s in summary["stages"]]
-    require(phases == ["recover", "prepare", "fetch", "pool", "scan", "verify", "phone", "pc"],
+    original = ["recover", "prepare", "fetch", "pool", "scan", "verify", "phone", "pc"]
+    require(phases in [original, original[:4] + ["candidates"] + original[4:]],
             "incomplete maintenance")
     require(summary["mode"] == "daily" and summary["status"] == "success"
             and summary["apply"] and summary["pc_applied"] and summary["phone_published"]
@@ -151,9 +189,14 @@ def evaluate(folder):
     wall = paired[0]["seconds"]
     gates = quality(samples)
     exits = exit_check(folder, rows[begin + 5:begin + 9])
+    recent = None
+    manifest = folder / "recent-exits.json"
+    if manifest.exists():
+        recent = exit_check(folder, rows[begin + 9:begin + 13], "recent", read(manifest)["sha256"])
     gates["stable_exits_retained"] = 0 < exits["stable"] == exits["retained"]
     gates["under_420_seconds"] = within_deadline(wall, summary["duration_ms"])
     return dict(accepted=all(gates.values()), gates=gates, seconds=wall, exit_replay=exits,
+                repeatability=repeatability(samples, len(inputs)), recent_exits=recent,
                 stages_ms={s["name"]: s["duration_ms"] for s in summary["stages"]},
                 counts=counts, regions=sorted(set(all_pass.values()) - {"?"}),
                 peak_mib=paired[0]["peakMiB"], fixed=len(inputs),

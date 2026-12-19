@@ -143,6 +143,7 @@ fn execute(
     summary.mode = Some(cp.mode);
     if resuming {
         let old = ops::read_summary(&run)?.context("缺少历史摘要")?;
+        summary.resume_after(&old);
         summary.started_at = old.started_at;
         summary.counts = old.counts;
         summary.stages = old.stages;
@@ -213,20 +214,21 @@ fn execute(
                     )),
                 )?;
             }
-            crate::workers::with_direct_session(cfg, check, |cores, tun| {
+            let prepared = summary.stage(&run, "candidates", || {
+                scan::prepare_candidates(
+                    cfg,
+                    &run,
+                    &ScanArgs {
+                        all: cp.mode == Mode::Full,
+                        ..Default::default()
+                    },
+                )
+            })?;
+            crate::workers::with_direct_session(cfg, &run, check, |cores, tun| {
                 check()?;
                 util::log("[3/6] 直连扫描");
                 let scanned = summary.stage(&run, "scan", || {
-                    scan::run_in_window(
-                        cfg,
-                        &run,
-                        &ScanArgs {
-                            all: cp.mode == Mode::Full,
-                            ..Default::default()
-                        },
-                        cores,
-                        tun,
-                    )
+                    scan::run_in_window(cfg, &run, prepared, cores, tun)
                 })?;
                 summary.counts.scanned = scanned.len();
                 cp.scanned = true;
@@ -252,6 +254,7 @@ fn execute(
                 verify::MaintainStep::Verified(verified) => {
                     record_verified(&mut summary, verified);
                     summary.stages.push(ops::StageRecord {
+                        attempt: summary.attempt,
                         name: "verify".into(),
                         status: "success".into(),
                         duration_ms: verify_started.elapsed().as_millis() as u64,

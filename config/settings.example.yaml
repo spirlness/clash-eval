@@ -20,6 +20,7 @@ clash:
 temp_core:
   port: 9099
   secret: ''
+  switch_wait_ms: 300
   mixed_port: 7893
 geo:
   online_fallback: false

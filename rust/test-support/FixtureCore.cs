@@ -15,7 +15,10 @@ class FixtureCore {
     static int active;
     static int requestDelay;
     static int delayCalls;
+    static int slowFirst;
     static bool failSwitch;
+    static bool isSecondary;
+    static string laneId = "";
 
     // Sample only this run's CLI and the two fixture PIDs. Never inspect live services.
     static int Measure(int pid, string folder) {
@@ -45,9 +48,24 @@ class FixtureCore {
     static int Main(string[] args) {
         if (args[0] == "--measure") return Measure(int.Parse(args[1]), args[2]);
         if (args[0] == "--interrupt-run") return InterruptRun(args[1], args[2], args[3]);
+        if (args[0] == "--nested-job-run") return NestedJobRun(args);
         string config = args[Array.IndexOf(args, "-f") + 1];
         bool secondary = Path.GetFileName(config).Contains("scan-exit");
+        bool handshake = Path.GetFileName(config).Contains("scan-hs");
+        string lane = Regex.Match(Path.GetFileName(config), @"scan-exit-(\d+)").Groups[1].Value;
+        isSecondary = secondary;
+        laneId = lane;
+        string folder = Environment.GetEnvironmentVariable("CNODES_FIXTURE_DIR");
+        string crash = Environment.GetEnvironmentVariable("CNODES_CRASH_PHASE");
+        if (crash != null) {
+            new Thread(() => {Thread.Sleep(20000); Environment.Exit(0);}) {IsBackground=true}.Start();
+        }
         if (args[0] == "-t") {
+            if (crash == "test") {
+                File.WriteAllText(Path.Combine(folder,"check.pid"),Process.GetCurrentProcess().Id.ToString());
+                Thread.Sleep(15000);
+            }
+            if (secondary && Array.IndexOf((Environment.GetEnvironmentVariable("CNODES_FAIL_LANES")??"").Split(','),lane)>=0) return 1;
             if (secondary && Environment.GetEnvironmentVariable("CNODES_FAIL_SECONDARY") == "1") {
                 Console.WriteLine("secondary unavailable");
                 return 1;
@@ -60,9 +78,8 @@ class FixtureCore {
         int controllerPort = int.Parse(Regex.Match(text, @"external-controller:.*:(\d+)").Groups[1].Value);
         int mixedPort = int.Parse(Regex.Match(text, @"mixed-port:\s*(\d+)").Groups[1].Value);
         requestDelay = int.Parse(Environment.GetEnvironmentVariable("CNODES_FIXTURE_DELAY") ?? "550");
-        string lane = Regex.Match(Path.GetFileName(config), @"scan-exit-(\d+)").Groups[1].Value;
         eventFile = Path.Combine(Environment.GetEnvironmentVariable("CNODES_FIXTURE_DIR"),
-                                 (secondary ? "secondary"+(lane=="1"?"":lane) : "primary") + ".tsv");
+                                 (secondary ? "secondary"+(lane=="1"?"":lane) : handshake ? "handshake" : "primary") + ".tsv");
         File.WriteAllText(Path.ChangeExtension(eventFile, ".pid"), Process.GetCurrentProcess().Id.ToString());
         Event("pid", Process.GetCurrentProcess().Id.ToString(), controllerPort.ToString(), mixedPort.ToString());
         var mixed = Start(mixedPort);
@@ -106,13 +123,36 @@ class FixtureCore {
     }
 
     static void Controller(NetworkStream stream, string line, string body) {
+        if (line.StartsWith("GET /proxies/GLOBAL ")) {
+            lock (Gate) Respond(stream,"200 OK","{\"now\":\""+current+"\"}");
+            return;
+        }
         if (line.StartsWith("PUT /proxies/GLOBAL ")) {
+            if (Environment.GetEnvironmentVariable("CNODES_PRIMARY_FAULT") == "switch" && !failSwitch) { Respond(stream,"503 Service Unavailable",""); return; }
+            if (isSecondary && !string.IsNullOrEmpty(laneId)) {
+                string failLanes = Environment.GetEnvironmentVariable("CNODES_FAIL_SWITCH_LANES") ?? "";
+                if (Array.IndexOf(failLanes.Split(','), laneId) >= 0) {
+                    lock (Gate) {
+                        string dir = Environment.GetEnvironmentVariable("CNODES_FIXTURE_DIR");
+                        string flag = Path.Combine(dir, "lane-" + laneId + "-failed.flag");
+                        if (failSwitch || !File.Exists(flag)) {
+                            File.WriteAllText(flag, "1");
+                            failSwitch = true;
+                        }
+                    }
+                }
+            }
             if (failSwitch) { Respond(stream, "503 Service Unavailable", ""); return; }
             lock (Gate) {
                 current = Regex.Match(body, "\"name\"\\s*:\\s*\"([^\"]+)\"").Groups[1].Value;
                 Event("switch", current, active.ToString());
             }
         }
+        if (line.Contains("/delay?") && eventFile.EndsWith("handshake.tsv") && Environment.GetEnvironmentVariable("CNODES_FAIL_HS")=="1") {
+            Respond(stream,"503 Service Unavailable","");return;
+        }
+        if (line.Contains("/delay?") && Environment.GetEnvironmentVariable("CNODES_SLOW_FIRST")=="1" &&
+            Interlocked.Increment(ref slowFirst)==1) Thread.Sleep(900);
         if (line.Contains("/delay?") && Environment.GetEnvironmentVariable("CNODES_INTERRUPT_DELAY") != null) {
             int threshold = int.Parse(Environment.GetEnvironmentVariable("CNODES_INTERRUPT_DELAY"));
             if (Interlocked.Increment(ref delayCalls) == threshold) {
@@ -120,6 +160,7 @@ class FixtureCore {
                 Thread.Sleep(4000);
             }
         }
+        if (line.Contains("/delay?") && Environment.GetEnvironmentVariable("CNODES_PRIMARY_FAULT") == "delay") {Respond(stream,"503 Service Unavailable","");return;}
         string payload = line.Contains("/delay?") ? "{\"delay\":173}" : "{\"version\":\"fixture\"}";
         Respond(stream, "200 OK", payload);
     }
@@ -129,6 +170,13 @@ class FixtureCore {
         lock (Gate) {
             started = current;
             Event("begin", started, line.Split(' ')[1], (++active).ToString());
+        }
+        if (Environment.GetEnvironmentVariable("CNODES_TIMEOUT_BURST")=="1") {
+            // Stall the CONNECTs on both lanes. Let the client hit its own deadline.
+            lock (Gate) Event("stall",started);
+            Thread.Sleep(12500);
+            lock (Gate) active--;
+            return;
         }
         Thread.Sleep(requestDelay);
         lock (Gate) {
@@ -175,6 +223,8 @@ class FixtureCore {
     [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr handle, uint code);
 
     static int InterruptRun(string exe, string args, string eventPath) {
+        // Clear any inherited IGNORE_CTRL_C attribute from non-interactive hosts.
+        SetConsoleCtrlHandler(IntPtr.Zero, false);
         var si = new Startup { cb = Marshal.SizeOf(typeof(Startup)), flags = 1, showWindow = 0 };
         ProcessInfo pi;
         if (!CreateProcess(exe, new StringBuilder("\"" + exe + "\" " + args), IntPtr.Zero,
@@ -207,6 +257,39 @@ class FixtureCore {
             if (WaitForSingleObject(pi.process, 0) != 0) TerminateProcess(pi.process, 79);
             CloseHandle(pi.thread);
             CloseHandle(pi.process);
+        }
+    }
+
+    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    static extern IntPtr CreateJobObjectW(IntPtr attr, string name);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetCurrentProcess();
+
+    static int NestedJobRun(string[] args) {
+        IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) return 81;
+        try {
+            if (!AssignProcessToJobObject(job, GetCurrentProcess())) return 82;
+            var psi = new ProcessStartInfo {
+                FileName = args[1],
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            var sb = new StringBuilder();
+            for (int i = 2; i < args.Length; i++) {
+                if (sb.Length > 0) sb.Append(' ');
+                sb.Append('"').Append(args[i]).Append('"');
+            }
+            psi.Arguments = sb.ToString();
+            using (var proc = Process.Start(psi)) {
+                if (proc == null) return 83;
+                proc.WaitForExit();
+                return proc.ExitCode;
+            }
+        } finally {
+            CloseHandle(job);
         }
     }
 

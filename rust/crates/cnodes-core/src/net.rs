@@ -42,6 +42,17 @@ pub fn api(
     body: Option<&Value>,
     timeout: Option<Duration>,
 ) -> Result<String> {
+    Ok(controller_request(cfg, path, method, body, timeout)?
+        .error_for_status()?
+        .text()?)
+}
+pub(crate) fn controller_request(
+    cfg: &Config,
+    path: &str,
+    method: &str,
+    body: Option<&Value>,
+    timeout: Option<Duration>,
+) -> Result<Response> {
     static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
     if CLIENT.get().is_none() {
         let _ = CLIENT.set(direct_builder().build()?);
@@ -62,8 +73,7 @@ pub fn api(
             .header("Content-Type", "application/json")
             .body(serde_json::to_vec(body)?);
     }
-    let response = request.send()?.error_for_status()?;
-    Ok(response.text()?)
+    Ok(request.send()?)
 }
 
 /// 读取 TUN 当前状态；控制器不可达或响应异常时返回 `None`。

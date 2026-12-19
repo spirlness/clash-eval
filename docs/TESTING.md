@@ -31,6 +31,25 @@ cargo test --locked --manifest-path rust\Cargo.toml -p cnodes-core checkpoint_in
 Fast、Offline、Bench 强制 Cargo 离线，依赖必须事先缓存。CI 允许下载构建依赖，测试仅使用回环服务。Full 与 Live 使用默认安装位置的 mihomo 和 coretest/Country.mmdb，后者可以用 CNODES_TEST_COUNTRY_MMDB 指定。
 3 个依赖本机内核的集成测试与真实联网用例 ip_api_live_lookup 均已标 `#[ignore]`，直接执行 `cargo test --locked --workspace --manifest-path rust\Cargo.toml` 即可跑通全部可移植测试；仅 `Full` / `Live` 会通过 `--ignored` 显式运行那 3 个本机内核测试。脚本每步检查退出码。只有全部通过时才可把构建标为已验证。
 
+## 故障回归与计时
+
+[架构重构离线验证报告](benchmarks/20261219-refactor-offline.md)包含回放结果、三档基准与复验命令。
+
+`Offline` 会编译 `FixtureCore.cs` 并执行 `replay.cjs --smoke`。故障注入仅在临时目录、合成节点和回环控制器中执行，不读取本机订阅。失败时保留现场。需要单独复查时，在成功构建离线候选后运行以下命令。
+
+```powershell
+$env:CNODES_PROFILE = 'candidate/release'
+node rust/test-support/replay.cjs --faults
+Remove-Item Env:CNODES_PROFILE
+```
+
+- 下发测试覆盖部分 503、畸形证据、明确单节点失败、全空、模式或 TUN 未生效、跳过复核、剔除后二次下发状态不符和回滚失败。核对原文件字节、控制器快照和事务状态。
+- 强制退出覆盖 `-t` 和代理运行期，检查模拟子进程消失、无关旁观进程存活、端口释放和下次持锁恢复。另覆盖外层作业下的嵌套作业启动兼容与 Ctrl-C 路径。
+- 内核池覆盖 1、5、9 号槽分别失败、同时失败、12 核正常、跨阶段复用并补齐退役槽位、主核请求异常、集中超时及复测提前执行。400 份样本覆盖双核分片和握手辅助核中途失效。默认 300 ms 与缩短等待的场景独立报告。
+- `metrics.json` 的 `attempt_ms` 是本次工作时长，`work_ms` 累加各次工作，`duration_ms` 包括续跑前的空闲。中断或旧版摘要只能从已记录阶段估算。按次查看 `attempt_stages_ms`，`stages_ms` 是各阶段累计值。
+- `direct_session.off_ms` 是最近一次直连会话中确认关闭到确认恢复的时间。原本关闭或未切换记为 0，关闭后未确认恢复记为 null。旧 `tun_ms` 只表示操作窗口。`*_thread_ms` 在多实例间累计，不能加到总墙钟耗时。
+- `first_failed_nodes`、`final_failed_nodes` 按实际请求的节点计，`first_transport_failures`、`transport_failures` 按站点计，`retry_backoff_ms` 记录实际阻塞退避毫秒数（延后冷却与尾部原地等待均计入 `wait_thread_ms`）。内核拒绝的配置单独报告。
+
 ## 运行隔离版本
 
 ```powershell
@@ -115,6 +134,12 @@ if ($LASTEXITCODE -ne 0) { throw "实网验收未通过" }
 - 从日常送验样本去掉 HTTPS 结果字段，使用固定随机种子 20261213 打乱，按地区各取一份后补到 30 份。抽样不看通过与否。按 A、B、B、A 复测，所有输入必须逐字节相同，按不含名称和元数据的连接配置识别节点。每次结果必须与 gstatic 204、google 204、cf 200 同时匹配的判断一致。
 - A 两轮都成功的连接必须在 B 至少成功一次。A 两轮都覆盖的已知地区必须至少出现一次，B 的两轮合计成功次数不得低于 A。基线没有稳定连接或地区则拒收。地区取自冻结的扫描结果，衡量的是相应配置是否通过 HTTPS，不能据此证明出口 IP 始终不变。
 - 同一试验目录保存 runs/live 下的阶段数据、backups 下的单个 committed 事务、phone 的活动指针、隔离的 profile.yaml 和 subscription.yaml 以及 q1A、q2B、q3B、q4A 四组 scan.json 和 verified.json。父目录中 baseline.json 记录程序哈希，metrics.jsonl 连续记录整轮及四次复测的 slot、side、stage、rc、unchanged、seconds、peakMiB 和验证 passed、fallback。原始证据含凭据，只保存在忽略目录内。
+
+### 连续两轮质量
+
+既有六项验收规则保留。`repeatability` 另列基线稳定分母、候选两轮各自保留数与比例、两轮共同保留率、缺失地区、候选轮间地区变化（`changed_region_between_candidates`，覆盖候选两轮共同出现的所有节点）及相对稳定基线的每轮地区变化（`changed_region_from_baseline`）。分母为零时比例为空，小于 10 标注 `small_sample`，标注仅作提示。出口组按实际扫描返回数计算未知比例，并单列每轮返回数。
+
+Live 在历史组之外，从上次与本次都通过 HTTPS 且出口已知的配置中固定最多 21 份，剥离测量字段后按 ABBA 复测。该组最多额外执行 4 次隔离扫描，仍需真实 TUN 切换。没有合适样本时 `recent_exits` 为空。输入、摘要和逐轮结果存放在私有试验目录中。离线规则测试不触发该流程。
 
 ### 出口缺失回归
 

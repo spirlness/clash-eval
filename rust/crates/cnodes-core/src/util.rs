@@ -162,6 +162,49 @@ pub fn write_text(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(path, translated)
 }
 
+// On Windows a short-lived reader without FILE_SHARE_DELETE can block replacement.
+// Retry only the atomic rename, never truncate the destination or repeat a side effect.
+fn persist_sibling(mut staged: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    let mut delays = [10, 25, 50, 100, 200].into_iter();
+    loop {
+        match staged.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                if cfg!(windows) && matches!(error.error.raw_os_error(), Some(5 | 32 | 33)) {
+                    if let Some(ms) = delays.next() {
+                        staged = error.file;
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        continue;
+                    }
+                }
+                return Err(error.error)
+                    .with_context(|| format!("原子替换失败：{}", path.display()));
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn json_replacement_waits_for_transient_reader() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("summary.json");
+    std::fs::write(&dest, "0").unwrap();
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&dest)
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(45));
+        drop(reader)
+    });
+    write_json(&dest, &1).unwrap();
+    release.join().unwrap();
+    assert_eq!(std::fs::read_to_string(dest).unwrap(), "1");
+}
+
 pub fn write_json(path: &Path, obj: &impl serde::Serialize) -> Result<PathBuf> {
     use std::io::{BufWriter, Write};
 
@@ -176,7 +219,7 @@ pub fn write_json(path: &Path, obj: &impl serde::Serialize) -> Result<PathBuf> {
         serde_json::to_writer_pretty(&mut writer, obj)?;
         writer.flush()?;
     }
-    temporary.persist(path).map_err(|err| err.error)?;
+    persist_sibling(temporary, path)?;
     Ok(path.to_path_buf())
 }
 
@@ -187,10 +230,7 @@ pub(crate) fn write_synced(path: &Path, mut contents: impl std::io::Read) -> Res
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     std::io::copy(&mut contents, &mut temporary)?;
     temporary.as_file().sync_all()?;
-    temporary
-        .persist(path)
-        .map_err(|err| err.error)
-        .with_context(|| format!("原子替换失败：{}", path.display()))?;
+    persist_sibling(temporary, path)?;
     #[cfg(unix)]
     std::fs::File::open(parent)?.sync_all()?;
     Ok(())

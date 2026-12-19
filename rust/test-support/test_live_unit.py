@@ -4,10 +4,20 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from live import BASELINE_HASH, detect_fallback, select_fixed_sample, verify_baseline
+from live import BASELINE_HASH, recent_sample, detect_fallback, select_fixed_sample, verify_baseline
 
 
 class LiveUnitTests(unittest.TestCase):
+    def test_recent_sample_requires_both_runs_and_strips_results(self):
+        nodes = [dict(server="node.example", port=i, _exit="US", _https_ok=True)
+                 for i in range(1, 32)]
+        previous = [dict(nodes[0], _https_ok=False), *nodes[1:]]
+        recent = recent_sample(previous, nodes)
+        self.assertEqual(len(recent), 21)
+        self.assertEqual(recent, recent_sample(previous, nodes[::-1]))
+        self.assertTrue(all(n["port"] > 1 and set(n) == {"server", "port"} for n in recent))
+        self.assertEqual(recent_sample(nodes, [dict(nodes[1], _exit=None)]), [])
+
     def test_select_fixed_sample_caps_over_30_regions(self):
         results = [
             {
@@ -88,6 +98,13 @@ class LiveUnitTests(unittest.TestCase):
             self.assertTrue(
                 detect_fallback("maintain", folder, "辅助内核切换失败，交由主内核重试")
             )
+            logs = live_dir / "logs"
+            logs.mkdir()
+            (logs / "temp-core-exit-1.log").write_text(
+                'level=error msg="Start Mixed(http+socks) server error: listen udp 127.0.0.1:64348: bind: forbidden"\n',
+                encoding="utf8",
+            )
+            self.assertTrue(detect_fallback("maintain", folder, "normal log"))
 
     def test_verify_baseline_default_and_explicit_hash(self):
         with tempfile.TemporaryDirectory() as tmp:

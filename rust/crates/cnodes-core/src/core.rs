@@ -10,9 +10,14 @@
 //!   请求控制器 API 时**直连**（绕过系统代理和 TUN）。
 
 use std::fs::File;
-use std::io::Read;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::io::{Read, Seek};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+mod job;
+#[cfg(windows)]
+use job::{spawn_core, Child};
+#[cfg(not(windows))]
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -23,7 +28,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::types::{Config, Node};
-use crate::util::{dump_yaml, log, truthy, value_i64, value_string};
+use crate::util::{dump_yaml, log, truthy, value_string};
 
 /// 内核报错里的节点索引，例如 `proxy 1: unsupport proxy type: nope`。
 static PROXY_ERR_RE: LazyLock<Regex> =
@@ -74,26 +79,116 @@ const QUOTE_SET: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 
-/// 以 `CREATE_NO_WINDOW` 启动子进程，避免弹出控制台窗口。
-#[cfg(windows)]
-fn no_window(cmd: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    cmd.creation_flags(CREATE_NO_WINDOW);
-}
-
 #[cfg(not(windows))]
-fn no_window(_cmd: &mut Command) {}
+fn spawn_core(
+    exe: &str,
+    dir: &Path,
+    config: &Path,
+    test: bool,
+    output: &File,
+) -> std::io::Result<Child> {
+    let mut cmd = Command::new(exe);
+    if test {
+        cmd.arg("-t");
+    }
+    cmd.arg("-d")
+        .arg(dir)
+        .arg("-f")
+        .arg(config)
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output.try_clone()?)
+        .spawn()
+}
 
 fn loopback(port: i64) -> Result<SocketAddr> {
     let port = u16::try_from(port).with_context(|| format!("临时内核端口非法：{port}"))?;
     Ok(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)))
 }
 
+struct PortReservations {
+    controller: TcpListener,
+    mixed: TcpListener,
+    mixed_udp: UdpSocket,
+    controller_port: u16,
+    mixed_port: u16,
+}
+
+impl PortReservations {
+    /// 混合端口同时监听 TCP 与 UDP；Windows 的系统保留端口可能只拒绝其中一种协议。
+    fn reserve() -> Result<Self> {
+        let controller =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("无法预留临时内核控制器端口")?;
+        let controller_port = controller.local_addr()?.port();
+        let os_port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .ok()
+            .and_then(|udp| udp.local_addr().ok().map(|addr| (udp, addr.port())));
+        let (mixed, mixed_udp, mixed_port) = Self::reserve_mixed(controller_port, os_port)?;
+        Ok(Self {
+            controller,
+            mixed,
+            mixed_udp,
+            controller_port,
+            mixed_port,
+        })
+    }
+
+    fn reserve_mixed(
+        controller_port: u16,
+        os_port: Option<(UdpSocket, u16)>,
+    ) -> Result<(TcpListener, UdpSocket, u16)> {
+        if let Some((mixed_udp, mixed_port)) = os_port {
+            if mixed_port != controller_port {
+                if let Ok(mixed) = TcpListener::bind((Ipv4Addr::LOCALHOST, mixed_port)) {
+                    return Ok((mixed, mixed_udp, mixed_port));
+                }
+            }
+        }
+        // 系统临时端口可能整段落在另一协议的排除范围；退回低端口区间逐一尝试双协议绑定。
+        const BASE: usize = 20000;
+        const SPAN: usize = 49152 - BASE;
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.subsec_nanos() as usize)
+            .unwrap_or(0);
+        for step in 0..SPAN {
+            let port = (BASE + (seed + step) % SPAN) as u16;
+            if port == controller_port {
+                continue;
+            }
+            let Ok(mixed_udp) = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) else {
+                continue;
+            };
+            let Ok(mixed) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) else {
+                continue;
+            };
+            return Ok((mixed, mixed_udp, port));
+        }
+        bail!("无法为辅助内核分配同时支持 TCP/UDP 的回环端口")
+    }
+
+    fn matches(&self, controller_port: i64, mixed_port: i64) -> bool {
+        self.controller
+            .local_addr()
+            .is_ok_and(|addr| addr.port() == self.controller_port)
+            && self
+                .mixed
+                .local_addr()
+                .is_ok_and(|addr| addr.port() == self.mixed_port)
+            && self
+                .mixed_udp
+                .local_addr()
+                .is_ok_and(|addr| addr.port() == self.mixed_port)
+            && i64::from(self.controller_port) == controller_port
+            && i64::from(self.mixed_port) == mixed_port
+    }
+}
+
 /// 连接失败只能说明端口现在不可连接；成功绑定仍可能与其他监听器竞争。
 /// 启动前后都必须结合子进程状态确认，绝不清理不属于本实例的进程。
 fn ensure_ports_available(port: i64, mixed_port: i64) -> Result<()> {
-    let mut reservations = Vec::with_capacity(2);
+    let mut tcp_reservations = Vec::with_capacity(2);
+    let mut udp_reservation = None;
     for (label, port) in [("控制器", port), ("mixed", mixed_port)] {
         if port == 0 {
             bail!("临时内核{label}端口不能为 0");
@@ -102,11 +197,17 @@ fn ensure_ports_available(port: i64, mixed_port: i64) -> Result<()> {
         if TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
             bail!("临时内核{label}端口 {port} 已被占用，请关闭对应程序后重试");
         }
-        reservations.push(TcpListener::bind(address).with_context(|| {
+        if label == "mixed" {
+            udp_reservation = Some(UdpSocket::bind(address).with_context(|| {
+                format!("临时内核{label}端口 {port} 的 UDP 不可用，请检查占用或修改 temp_core 配置")
+            })?);
+        }
+        tcp_reservations.push(TcpListener::bind(address).with_context(|| {
             format!("临时内核{label}端口 {port} 不可用，请检查占用或修改 temp_core 配置")
         })?);
     }
-    drop(reservations);
+    drop(tcp_reservations);
+    drop(udp_reservation);
     Ok(())
 }
 
@@ -152,23 +253,14 @@ fn config_test(
     };
     let _ = std::fs::create_dir_all(&workdir);
 
-    let mut cmd = Command::new(&exe);
-    cmd.arg("-t")
-        .arg("-d")
-        .arg(&workdir)
-        .arg("-f")
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    no_window(&mut cmd);
-    let child = cmd.spawn().with_context(|| format!("无法启动内核 {exe}"))?;
-
-    let (stdout, stderr, timed_out) =
-        wait_with_output(child, timeout).context("等待内核 -t 失败")?;
-    let mut out = String::from_utf8_lossy(&stdout).into_owned();
-    out.push_str(&String::from_utf8_lossy(&stderr));
-    let out = out.trim().to_string();
+    let mut output = tempfile::tempfile()?;
+    let child = spawn_core(&exe, &workdir, path, true, &output)
+        .with_context(|| format!("无法启动内核 {exe}"))?;
+    let timed_out = wait_for_test(child, timeout).context("等待内核 -t 失败")?;
+    output.rewind()?;
+    let mut bytes = Vec::new();
+    output.read_to_end(&mut bytes)?;
+    let out = String::from_utf8_lossy(&bytes).trim().to_owned();
     if timed_out {
         bail!("内核 -t 超时（{}s）：\n{out}", timeout.as_secs_f64());
     }
@@ -176,59 +268,20 @@ fn config_test(
     Ok((ok, out))
 }
 
-/// 等待子进程退出（超时则强杀），并收集 stdout/stderr。
-fn wait_with_output(
-    mut child: Child,
-    timeout: Duration,
-) -> std::io::Result<(Vec<u8>, Vec<u8>, bool)> {
-    let out_handle = read_pipe(child.stdout.take());
-    let err_handle = read_pipe(child.stderr.take());
+fn wait_for_test(mut child: Child, timeout: Duration) -> std::io::Result<bool> {
     let deadline = Instant::now() + timeout;
-    let mut timed_out = false;
-    let mut wait_error: Option<std::io::Error> = None;
     loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => {
-                wait_error = Some(err);
+        let state = child.try_wait();
+        match state {
+            Ok(Some(_)) => return Ok(false),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
                 let _ = child.kill();
-                let _ = child.wait();
-                break;
+                child.wait()?;
+                return state.map(|_| true);
             }
         }
     }
-    let join = |handle: Option<std::thread::JoinHandle<Vec<u8>>>| {
-        handle
-            .map(|h| h.join().unwrap_or_default())
-            .unwrap_or_default()
-    };
-    let stdout = join(out_handle);
-    let stderr = join(err_handle);
-    match wait_error {
-        Some(err) => Err(err),
-        None => Ok((stdout, stderr, timed_out)),
-    }
-}
-
-fn read_pipe<R: Read + Send + 'static>(
-    pipe: Option<R>,
-) -> Option<std::thread::JoinHandle<Vec<u8>>> {
-    pipe.map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    })
 }
 
 fn resolve_temp_secret(cfg: &Config) -> Result<String> {
@@ -420,6 +473,7 @@ pub struct TempCore {
     pins: std::collections::HashMap<String, String>,
     log_handle: Option<File>,
     _private_home: Option<tempfile::TempDir>,
+    port_reservations: Option<PortReservations>,
 }
 
 // 请求句柄不持有槽位锁。只有 TempCore 负责结束进程。
@@ -468,6 +522,7 @@ impl TempCore {
             },
             log_handle: None,
             _private_home: None,
+            port_reservations: None,
         };
         if prepare {
             core.prepare()?;
@@ -518,15 +573,16 @@ impl TempCore {
                 std::fs::copy(mmdb, home.path().join("Country.mmdb"))?;
             }
         }
-        // 同时持有两个监听套接字，确保拿到不同的端口。启动时会再次检查端口。
-        let controller = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-        let mixed = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        // 持有 TCP+UDP 端口直到实际启动前，避免选到系统排除端口或被并发线程重选。
+        let reserved = PortReservations::reserve()?;
+        let controller_port = reserved.controller_port;
+        let mixed_port = reserved.mixed_port;
         let mut cfg = cfg.clone();
         cfg.data = crate::config::deep_merge(
             &cfg.data,
             &json!({
                 "paths": {"coretest": home.path()},
-                "temp_core": {"port": controller.local_addr()?.port(), "mixed_port": mixed.local_addr()?.port()},
+                "temp_core": {"port": controller_port, "mixed_port": mixed_port},
             }),
         );
         let mut core = Self::new(
@@ -538,6 +594,7 @@ impl TempCore {
             false,
         )?;
         core._private_home = Some(home);
+        core.port_reservations = Some(reserved);
         Ok(core)
     }
 
@@ -669,33 +726,27 @@ impl TempCore {
 
     /// 启动内核并轮询 `/version`。
     pub fn start(&mut self) -> Result<()> {
-        ensure_ports_available(
-            self.control.port,
-            self.cfg.get_i64("temp_core.mixed_port", 7893),
-        )?;
+        let mixed_port = self.cfg.get_i64("temp_core.mixed_port", 7893);
+        let reserved = self.port_reservations.take();
+        if let Some(ports) = reserved.as_ref() {
+            if !ports.matches(self.control.port, mixed_port) {
+                bail!("临时内核端口预留与配置不一致");
+            }
+        } else {
+            ensure_ports_available(self.control.port, mixed_port)?;
+        }
+        let mixed_addr = loopback(mixed_port)?;
         dump_yaml(&self.path, &self.runtime_config())?;
         let handle = File::create(&self.log_path)
             .with_context(|| format!("无法写入内核日志 {}", self.log_path.display()))?;
-        let out = handle.try_clone().context("无法复制内核日志句柄")?;
-        let err = handle.try_clone().context("无法复制内核日志句柄")?;
-
         let coretest = self
             .cfg
             .path("paths.coretest", Some("coretest"))
             .unwrap_or_else(|_| self.cfg.root.join("coretest"));
         let exe = resolve_core_exe(&self.cfg);
-        let mut cmd = Command::new(&exe);
-        cmd.arg("-d")
-            .arg(&coretest)
-            .arg("-f")
-            .arg(&self.path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(out))
-            .stderr(Stdio::from(err));
-        no_window(&mut cmd);
-        let child = cmd
-            .spawn()
-            .with_context(|| format!("无法启动临时内核 {exe}"))?;
+        drop(reserved);
+        let child = spawn_core(&exe, &coretest, &self.path, false, &handle)
+            .with_context(|| format!("无法启动隔离临时内核 {exe}"))?;
         self.log_handle = Some(handle);
         self.control.proc = Some(Arc::new(Mutex::new(child)));
 
@@ -717,7 +768,16 @@ impl TempCore {
                 .api("/version", "GET", None, Some(Duration::from_secs(2)))
                 .is_ok()
             {
-                return Ok(());
+                let log = std::fs::read(&self.log_path)
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .unwrap_or_default();
+                if log.contains("Start Mixed(http+socks) server error") {
+                    self.close();
+                    bail!("临时内核混合端口启动失败：\n{}", tail_chars(&log, 800));
+                }
+                if TcpStream::connect_timeout(&mixed_addr, Duration::from_millis(250)).is_ok() {
+                    return Ok(());
+                }
             }
         }
 
@@ -741,7 +801,7 @@ impl TempCore {
     ) -> Result<String> {
         self.control.api(path, method, body, timeout)
     }
-    pub fn delay(&self, name: &str, rounds: usize, timeout_ms: u64) -> (Vec<i64>, i64) {
+    pub fn delay(&self, name: &str, rounds: usize, timeout_ms: u64) -> Result<(Vec<i64>, i64)> {
         self.control.delay(name, rounds, timeout_ms, || true)
     }
 
@@ -753,6 +813,7 @@ impl TempCore {
             let _ = wait_briefly(&mut child, CLOSE_WAIT);
         }
         self.log_handle = None;
+        self.port_reservations = None;
     }
 
     /// 返回本次子进程 PID，供调用方记录和诊断；不用于查找或终止其他进程。
@@ -780,7 +841,7 @@ impl TempCore {
 }
 
 impl CoreClient {
-    fn ensure_running(&self) -> Result<u32> {
+    pub(crate) fn ensure_running(&self) -> Result<u32> {
         let proc = self
             .proc
             .as_ref()
@@ -801,6 +862,19 @@ impl CoreClient {
         body: Option<&Value>,
         timeout: Option<Duration>,
     ) -> Result<String> {
+        let response = self
+            .request(path, method, body, timeout)?
+            .error_for_status()
+            .context("临时内核返回错误")?;
+        Ok(response.text()?)
+    }
+    fn request(
+        &self,
+        path: &str,
+        method: &str,
+        body: Option<&Value>,
+        timeout: Option<Duration>,
+    ) -> Result<reqwest::blocking::Response> {
         let pid = self.ensure_running()?;
         let url = format!("http://127.0.0.1:{}{}", self.port, path);
         let method = reqwest::Method::from_bytes(method.as_bytes())
@@ -826,10 +900,7 @@ impl CoreClient {
         if after != pid {
             bail!("临时内核实例已变化，拒绝继续请求：{url}");
         }
-        let response = response
-            .error_for_status()
-            .with_context(|| format!("临时内核返回错误：{url}"))?;
-        Ok(response.text()?)
+        Ok(response)
     }
 
     /// 多轮延迟测试，返回（各轮结果，最小正值或 -1）。
@@ -839,29 +910,59 @@ impl CoreClient {
         rounds: usize,
         timeout_ms: u64,
         active: impl Fn() -> bool,
-    ) -> (Vec<i64>, i64) {
+    ) -> Result<(Vec<i64>, i64)> {
+        // Python: timeout = timeout_ms / 1000 + 6（秒）。
+        let request_timeout = Duration::from_millis(timeout_ms.saturating_add(6000));
+        self.delay_with_timeout(name, rounds, timeout_ms, request_timeout, active)
+    }
+
+    fn delay_with_timeout(
+        &self,
+        name: &str,
+        rounds: usize,
+        timeout_ms: u64,
+        request_timeout: Duration,
+        active: impl Fn() -> bool,
+    ) -> Result<(Vec<i64>, i64)> {
         let quoted_name = utf8_percent_encode(name, QUOTE_SET).to_string();
         let test_url = self.test_url.as_str();
         let quoted_url = utf8_percent_encode(test_url, QUOTE_SET).to_string();
         let path = format!("/proxies/{quoted_name}/delay?timeout={timeout_ms}&url={quoted_url}");
-        // Python: timeout = timeout_ms / 1000 + 6（秒）。
-        let request_timeout = Duration::from_millis(timeout_ms.saturating_add(6000));
         let mut results: Vec<i64> = Vec::with_capacity(rounds);
         for _ in 0..rounds {
             if !active() {
-                break;
+                return Err(crate::delay::DelayError::Cancelled.into());
             }
-            let delay = match self.api(&path, "GET", None, Some(request_timeout)) {
-                Ok(text) => serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|value| value.get("delay").and_then(value_i64))
-                    .unwrap_or(-1),
-                Err(_) => -1,
+            let delay = match self.request(&path, "GET", None, Some(request_timeout)) {
+                Ok(response) => crate::delay::decode(response)?.ms(),
+                Err(err) => {
+                    let is_timeout = err
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(|req_err| req_err.is_timeout());
+                    if is_timeout {
+                        self.ensure_running().map_err(|proc_err| {
+                            crate::delay::DelayError::ControllerFault(format!("{proc_err:#}"))
+                        })?;
+                        match self.api("/version", "GET", None, Some(Duration::from_secs(2))) {
+                            Ok(_) => -1,
+                            Err(probe_err) => {
+                                return Err(crate::delay::DelayError::ControllerFault(format!(
+                                    "{probe_err:#}"
+                                ))
+                                .into());
+                            }
+                        }
+                    } else {
+                        return Err(
+                            crate::delay::DelayError::ControllerFault(format!("{err:#}")).into(),
+                        );
+                    }
+                }
             };
             results.push(delay);
         }
         let best = results.iter().copied().filter(|value| *value > 0).min();
-        (results, best.unwrap_or(-1))
+        Ok((results, best.unwrap_or(-1)))
     }
 }
 impl Drop for TempCore {
@@ -898,7 +999,8 @@ mod tests {
             data: crate::config::defaults(),
             source: None,
         };
-        let tun = crate::tun::TunGuard::new_bypass(&cfg).unwrap();
+        let tun =
+            crate::tun::TunGuard::new_bypass(&cfg, crate::tun::DirectPath::AlreadyOff).unwrap();
         let dns = crate::net::DnsCache::default();
         let mut nodes = vec![];
         for (host, ip) in [
@@ -987,5 +1089,151 @@ mod tests {
 
         let err = apply_drop_from_error(&mut data, "yaml syntax error").unwrap_err();
         assert!(err.to_string().contains("无法定位节点"), "{err}");
+    }
+
+    #[test]
+    fn isolated_port_reservations_cover_tcp_and_udp() {
+        let reservations: Vec<_> = (0..32)
+            .map(|_| PortReservations::reserve().unwrap())
+            .collect();
+        let ports: Vec<_> = reservations.iter().map(|r| r.mixed_port).collect();
+        assert!(reservations
+            .iter()
+            .all(|r| r.controller_port != r.mixed_port));
+        let unique: std::collections::HashSet<_> = ports.iter().copied().collect();
+        assert_eq!(unique.len(), ports.len());
+        assert!(reservations.iter().all(|r| {
+            r.mixed.local_addr().unwrap().port() == r.mixed_port
+                && r.mixed_udp.local_addr().unwrap().port() == r.mixed_port
+                && r.controller.local_addr().unwrap().port() == r.controller_port
+        }));
+    }
+
+    #[test]
+    fn mixed_port_fallback_uses_dual_protocol_low_range() {
+        let (mixed, udp, port) = PortReservations::reserve_mixed(0, None).unwrap();
+        assert!((20000..49152).contains(&port));
+        assert_eq!(mixed.local_addr().unwrap().port(), port);
+        assert_eq!(udp.local_addr().unwrap().port(), port);
+    }
+
+    #[test]
+    fn port_check_rejects_udp_only_conflict() {
+        let (udp, mixed_port) = (20000..49152)
+            .find_map(|port| {
+                let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).ok()?;
+                let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok()?;
+                drop(tcp);
+                Some((udp, port))
+            })
+            .expect("找到 TCP 空闲但 UDP 被占用的端口");
+        let controller_port = (20000..49152)
+            .find(|port| {
+                *port != mixed_port && TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok()
+            })
+            .expect("找到空闲控制器端口");
+        let err = ensure_ports_available(controller_port.into(), mixed_port.into()).unwrap_err();
+        assert!(err.to_string().contains("UDP"), "{err}");
+        drop(udp);
+    }
+
+    #[test]
+    fn temp_core_delay_propagates_controller_or_process_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            root: dir.path().into(),
+            data: crate::config::defaults(),
+            source: None,
+        };
+        let core = TempCore::new(
+            &cfg,
+            vec![],
+            "unstarted-delay",
+            dir.path(),
+            &dir.path().join("unstarted.log"),
+            false,
+        )
+        .unwrap();
+        let err = core.delay("p1", 1, 500).unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::delay::DelayError>()
+                .is_some_and(|e| matches!(e, crate::delay::DelayError::ControllerFault(_))),
+            "expected ControllerFault, got {err:#}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn core_client_delay_survives_single_node_client_timeout_when_controller_healthy() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let version_status = Arc::new(std::sync::atomic::AtomicU16::new(200));
+        let v_flag = Arc::clone(&version_status);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let server_thread = std::thread::spawn(move || {
+            while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(100)) else {
+                    continue;
+                };
+                if req.url().contains("/delay?") {
+                    std::thread::sleep(Duration::from_millis(600));
+                    let _ =
+                        req.respond(tiny_http::Response::from_string("{}").with_status_code(200));
+                } else if req.url().starts_with("/version") {
+                    let code = v_flag.load(std::sync::atomic::Ordering::Relaxed);
+                    let body = if code == 200 {
+                        r#"{"version":"test"}"#
+                    } else {
+                        ""
+                    };
+                    let _ =
+                        req.respond(tiny_http::Response::from_string(body).with_status_code(code));
+                }
+            }
+        });
+        let output = tempfile::tempfile().unwrap();
+        let child = job::spawn_for_test(
+            &[
+                std::ffi::OsStr::new("cmd.exe"),
+                std::ffi::OsStr::new("/c"),
+                std::ffi::OsStr::new("ping"),
+                std::ffi::OsStr::new("-n"),
+                std::ffi::OsStr::new("20"),
+                std::ffi::OsStr::new("127.0.0.1"),
+            ],
+            &output,
+        )
+        .unwrap();
+        let proc = Arc::new(Mutex::new(child));
+        let control = CoreClient {
+            port: i64::from(port),
+            secret: String::new(),
+            client: reqwest::blocking::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap(),
+            proc: Some(Arc::clone(&proc)),
+            test_url: "https://example.invalid/204".into(),
+        };
+        let (rounds, best) = control
+            .delay_with_timeout("n1", 1, 100, Duration::from_millis(200), || true)
+            .unwrap();
+        assert_eq!((rounds, best), (vec![-1], -1));
+
+        version_status.store(503, std::sync::atomic::Ordering::Relaxed);
+        let err = control
+            .delay_with_timeout("n1", 1, 100, Duration::from_millis(200), || true)
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::delay::DelayError>()
+                .is_some_and(|e| matches!(e, crate::delay::DelayError::ControllerFault(_))),
+            "expected ControllerFault when /version fails, got {err:#}"
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = proc.lock().unwrap().kill();
+        let _ = proc.lock().unwrap().wait();
+        server_thread.join().unwrap();
     }
 }

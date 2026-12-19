@@ -89,12 +89,31 @@ pub(super) fn error_name(err: &reqwest::Error) -> String {
 pub(super) const RETRY_BACKOFF: Duration = Duration::from_millis(600);
 
 /// The second attempt replaces the entire first attempt, including its successes.
+#[cfg(test)]
 pub(super) fn attempt_group(
+    required: &Value,
+    retry: bool,
+    backoff: Duration,
+    attempt: impl FnMut() -> Map<String, Value>,
+    ensure_active: impl FnMut() -> Result<()>,
+) -> Result<(Map<String, Value>, bool)> {
+    attempt_group_with_wait(
+        required,
+        retry,
+        backoff,
+        attempt,
+        ensure_active,
+        std::thread::sleep,
+    )
+}
+
+pub(super) fn attempt_group_with_wait(
     required: &Value,
     retry: bool,
     backoff: Duration,
     mut attempt: impl FnMut() -> Map<String, Value>,
     mut ensure_active: impl FnMut() -> Result<()>,
+    mut wait: impl FnMut(Duration),
 ) -> Result<(Map<String, Value>, bool)> {
     let first = attempt();
     if !retry || !retryable(&first, required) {
@@ -102,7 +121,7 @@ pub(super) fn attempt_group(
     }
     ensure_active()?;
     if !backoff.is_zero() {
-        std::thread::sleep(backoff);
+        wait(backoff);
         ensure_active()?;
     }
     Ok((attempt(), true))

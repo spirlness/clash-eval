@@ -35,7 +35,7 @@ except ImportError:
     yaml = None
     _YAML_ERR = ()
 
-from live_gate import EXIT_DIGEST, SITES, evaluate, read, require
+from live_gate import EXIT_DIGEST, SITES, evaluate, identity, read, require
 
 ROOT = Path(__file__).resolve().parents[2]
 HISTORY = ROOT / "data/compare/live-gate-20261213/burst"
@@ -285,12 +285,23 @@ def detect_fallback(stage, folder, log_text):
             missing_structured = True
             continue
         metrics = read(path)
-        if metrics.get("switch_failures", 0) > 0 or metrics.get("init_failures", 0) > 0:
+        if any(metrics.get(key, 0) > 0 for key in ("switch_failures", "init_failures", "handshake_fallbacks")):
             fallback = True
         if "init_failures" not in metrics:
             missing_structured = True
     if fallback:
         return True
+    for log_dir in (folder / "logs", folder / "runs/live/logs"):
+        if not log_dir.is_dir():
+            continue
+        for path in log_dir.glob("temp-core*.log"):
+            try:
+                if "Start Mixed(http+socks) server error" in path.read_text(
+                    encoding="utf8", errors="replace"
+                ):
+                    return True
+            except OSError:
+                return True
     if missing_structured:
         return any(label in log_text for label in ("降级", "交由主内核"))
     return False
@@ -310,6 +321,19 @@ def select_fixed_sample(results, limit=30, seed=20261213):
         sample.extend([n for n in items if id(n) not in chosen][: limit - len(sample)])
     require(len(sample) == limit, "insufficient fixed sample")
     return sample
+
+
+def recent_sample(previous, current, limit=21):
+    """Freeze only configurations with an observed exit in both runs."""
+    def eligible(node):
+        cc = node.get("_exit")
+        return (node.get("_https_ok") is True and isinstance(cc, str)
+                and len(cc) == 2 and cc.isascii() and cc.isalpha() and cc.isupper())
+
+    seen = {identity(node) for node in previous if eligible(node)}
+    recent = {identity(node): node for node in current if eligible(node) and identity(node) in seen}
+    return [{k: v for k, v in recent[key].items() if not k.startswith("_")}
+            for key in sorted(recent)[:limit]]
 
 
 def execute(trial, station, router, target, programs, slot, side, stage, folder):
@@ -514,7 +538,14 @@ def main():
         run("trial", "B", "maintain", trial)
         results = read(trial / "runs/live/verified.json")
         sample = select_fixed_sample(results)
-        for stage, prefix in [("verify", "q"), ("scan", "missing")]:
+        recent = recent_sample(read(trial / "runs/seed/verified.json"), results)
+        batches = [("verify", "q"), ("scan", "missing")]
+        if recent:
+            frozen = trial / "recent-pool.json"
+            save(frozen, recent)
+            save(trial / "recent-exits.json", {"sha256": sha(frozen)})
+            batches.append(("scan", "recent"))
+        for stage, prefix in batches:
             for i, side in enumerate("ABBA", 1):
                 slot = f"{prefix}{i}{side}"
                 folder = trial / slot
@@ -522,7 +553,7 @@ def main():
                 if stage == "verify":
                     save(folder / "scan.json", sample)
                 else:
-                    shutil.copyfile(args.exit_fixture, folder / "pool.json")
+                    shutil.copyfile(args.exit_fixture if prefix == "missing" else frozen, folder / "pool.json")
                 run(slot, side, stage, folder)
     require(station.state() == station.before, "final state changed")
     report = evaluate(trial)

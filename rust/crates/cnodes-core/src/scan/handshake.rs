@@ -12,9 +12,12 @@ pub(super) struct Report {
     pub refine_ms: u128,
     pub retried: usize,
     pub rescued: usize,
+    pub refine_peak: usize,
+    pub overlap: usize,
+    pub fallback: bool,
 }
 
-struct LaneLease<'a>(&'a CoreGuard, usize);
+struct LaneLease<'a>(&'a CorePool, usize);
 
 impl Drop for LaneLease<'_> {
     fn drop(&mut self) {
@@ -40,97 +43,10 @@ fn interleave_split(nodes: &[Node]) -> (Vec<&Node>, Vec<&Node>) {
     (left, right)
 }
 
-/// 按奇偶拉链还原交错切分后的原顺序。
-fn interleave_merge<T>(left: Vec<T>, right: Vec<T>) -> Vec<T> {
-    let mut out = Vec::with_capacity(left.len() + right.len());
-    let mut left = left.into_iter();
-    let mut right = right.into_iter();
-    loop {
-        match (left.next(), right.next()) {
-            (Some(a), Some(b)) => {
-                out.push(a);
-                out.push(b);
-            }
-            (Some(a), None) => {
-                out.push(a);
-                out.extend(left);
-                break;
-            }
-            (None, Some(b)) => {
-                out.push(b);
-                out.extend(right);
-                break;
-            }
-            (None, None) => break,
-        }
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn probe_slice(
-    active: &AtomicUsize,
-    peak: &AtomicUsize,
-    tun: &TunGuard,
-    core_guard: &CoreGuard,
-    lane: usize,
-    nodes: &[&Node],
-    workers: usize,
-    delay_timeout: u64,
-    recent: &HashSet<String>,
-    progress: &crate::progress::Progress,
-    retries: &AtomicUsize,
-    recovered: &AtomicUsize,
-) -> Result<Vec<DelaySample>> {
-    if nodes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(workers.min(nodes.len()).max(1))
-        .build()?;
-    let core = core_guard
-        .get(lane)?
-        .as_ref()
-        .expect("已检查内核")
-        .control();
-    let mut samples: Vec<DelaySample> = pool.install(|| {
-        // 逆序派发：让末尾的慢 TCP 与 UDP 节点优先进入握手池，减少尾部空转；收集后再恢复切片原序。
-        nodes
-            .par_iter()
-            .rev()
-            .map(|node| {
-                tun.ensure_active()?;
-                let name = node_name(node);
-                peak.fetch_max(
-                    active.fetch_add(1, Ordering::Relaxed) + 1,
-                    Ordering::Relaxed,
-                );
-                let (rounds, best) = retry_recent(
-                    node,
-                    recent,
-                    || core.delay(&name, 1, delay_timeout, || !tun.cancelled()),
-                    retries,
-                    recovered,
-                );
-                active.fetch_sub(1, Ordering::Relaxed);
-                progress.tick();
-                Ok(DelaySample {
-                    node: (*node).clone(),
-                    rounds,
-                    best,
-                })
-            })
-            .collect::<Result<Vec<_>>>()
-    })?;
-    tun.ensure_active()?;
-    samples.reverse();
-    Ok(samples)
-}
-
 fn try_start_handshake_lane<'a>(
     cfg: &Config,
     run: &Run,
-    core_guard: &'a CoreGuard,
+    core_guard: &'a CorePool,
     tun: &TunGuard,
     nodes: &[&Node],
 ) -> Result<Option<LaneLease<'a>>> {
@@ -160,7 +76,7 @@ pub(super) fn measure(
     cfg: &Config,
     run: &Run,
     core_nodes: &[Node],
-    core_guard: &CoreGuard,
+    core_guard: &CorePool,
     tun: &TunGuard,
     recent: &HashSet<String>,
 ) -> Result<Report> {
@@ -174,147 +90,176 @@ pub(super) fn measure(
 
     let active = AtomicUsize::new(0);
     let peak = AtomicUsize::new(0);
-    let mut effective_workers = handshake_workers.min(core_nodes.len());
-    let first: Vec<DelaySample> = if handshake_workers >= 2
+    let (left, right) = interleave_split(core_nodes);
+    let lease = if handshake_workers >= 2
         && split_for_dual_core(core_nodes.len(), concurrency.scan.exit_workers).is_some()
     {
-        let (left, right) = interleave_split(core_nodes);
-        if let Some(lease) = try_start_handshake_lane(cfg, run, core_guard, tun, &right)? {
-            effective_workers = handshake_workers.min(192);
-            let (left_res, right_res) = std::thread::scope(|scope| {
-                let right_handle = scope.spawn(|| {
-                    probe_slice(
-                        &active,
-                        &peak,
-                        tun,
-                        core_guard,
-                        1,
-                        &right,
-                        effective_workers / 2,
-                        delay_timeout,
-                        recent,
-                        &progress,
-                        &retries,
-                        &recovered,
-                    )
-                });
-                let left_res = probe_slice(
-                    &active,
-                    &peak,
-                    tun,
-                    core_guard,
-                    0,
-                    &left,
-                    effective_workers.div_ceil(2),
-                    delay_timeout,
-                    recent,
-                    &progress,
-                    &retries,
-                    &recovered,
-                );
-                let right_res = right_handle
-                    .join()
-                    .unwrap_or_else(|_| Err(anyhow!("握手辅助线程异常")));
-                (left_res, right_res)
-            });
-            drop(lease);
-            interleave_merge(left_res?, right_res?)
-        } else {
-            probe_slice(
-                &active,
-                &peak,
-                tun,
-                core_guard,
-                0,
-                &core_nodes.iter().collect::<Vec<_>>(),
-                handshake_workers,
-                delay_timeout,
-                recent,
-                &progress,
-                &retries,
-                &recovered,
-            )?
-        }
+        try_start_handshake_lane(cfg, run, core_guard, tun, &right)?
     } else {
-        probe_slice(
-            &active,
-            &peak,
-            tun,
-            core_guard,
-            0,
-            &core_nodes.iter().collect::<Vec<_>>(),
-            handshake_workers,
-            delay_timeout,
-            recent,
-            &progress,
-            &retries,
-            &recovered,
-        )?
+        None
     };
-
-    let retried = retries.load(Ordering::Relaxed);
-    let rescued = recovered.load(Ordering::Relaxed);
-    log(format!("近期通过的配置握手重试 {retried}，恢复 {rescued}"));
-    let surv: Vec<(Node, i64)> = first
-        .into_iter()
-        .filter(|sample| sample.best > 0)
-        .map(|sample| (sample.node, sample.rounds.first().copied().unwrap_or(-1)))
-        .collect();
-    log(format!(
-        "第一轮握手通过 {}/{}，用时 {:.0}s",
-        surv.len(),
-        core_nodes.len(),
-        started.elapsed().as_secs_f64()
-    ));
-
-    // --- 复测 ---------------------------------------------------------------
+    let effective_workers = handshake_workers
+        .min(core_nodes.len())
+        .min(if lease.is_some() { 192 } else { usize::MAX })
+        .max(1);
     let rounds = cfg.get_i64("scan.refine_rounds", 2).max(0) as usize;
-    let refine_workers = concurrency.scan.refine_workers.max(1);
-    let handshake_ms = started.elapsed().as_millis();
-    let refine_started = Instant::now();
-    let mut res: Vec<DelaySample> = if rounds == 0 || surv.is_empty() {
-        surv.into_iter()
-            .map(|(node, ms)| DelaySample {
-                node,
-                rounds: vec![ms],
-                best: ms,
-            })
-            .collect()
-    } else {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(refine_workers.min(surv.len()))
-            .build()?;
-        let core = core_guard.get(0)?.as_ref().expect("已检查内核").control();
-        pool.install(|| {
-            surv.into_par_iter()
-                .map(|(node, first_round)| {
-                    tun.ensure_active()?;
-                    let (mut later, _) =
-                        core.delay(&node_name(&node), rounds, delay_timeout, || {
-                            !tun.cancelled()
-                        });
-                    let mut all = Vec::with_capacity(later.len() + 1);
-                    all.push(first_round);
-                    all.append(&mut later);
-                    let best = all.iter().copied().filter(|ms| *ms > 0).min().unwrap_or(-1);
-                    Ok(DelaySample {
-                        node,
-                        rounds: all,
+    let refine_limit = concurrency
+        .scan
+        .refine_workers
+        .max(1)
+        .min(effective_workers);
+    let primary = core_guard.get(0)?.as_ref().unwrap().control();
+    let secondary = lease
+        .as_ref()
+        .map(|_| core_guard.get(1).map(|s| s.as_ref().unwrap().control()))
+        .transpose()?;
+    // Reverse dispatch per shard. An idle worker may take a completed node for
+    // refinement, never creating a second pool on top of the handshake budget.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(effective_workers)
+        .build()?;
+    let next = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    let refinement = Mutex::new(Vec::new());
+    let finished = Mutex::new(Vec::new());
+    let last_first = AtomicUsize::new(0);
+    let refining = AtomicUsize::new(0);
+    let peak_refining = AtomicUsize::new(0);
+    let first_completed = AtomicUsize::new(0);
+    let overlap = AtomicUsize::new(0);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let work = |worker: usize| -> Result<()> {
+        let shard = usize::from(secondary.is_some() && worker % 2 == 1);
+        let len = if secondary.is_none() {
+            core_nodes.len()
+        } else if shard == 0 {
+            left.len()
+        } else {
+            right.len()
+        };
+        while !stop.load(Ordering::Acquire) {
+            let offset = next[shard].fetch_add(1, Ordering::Relaxed);
+            if offset >= len {
+                break;
+            }
+            let index = if secondary.is_none() {
+                len - 1 - offset
+            } else {
+                2 * (len - 1 - offset) + shard
+            };
+            let node = &core_nodes[index];
+            let name = node_name(node);
+            tun.ensure_active()?;
+            peak.fetch_max(
+                active.fetch_add(1, Ordering::Relaxed) + 1,
+                Ordering::Relaxed,
+            );
+            let probe = || {
+                let measure = |core: &crate::core::CoreClient| {
+                    core.delay(&name, 1, delay_timeout, || !tun.cancelled())
+                };
+                if let Some(aux) = secondary
+                    .as_ref()
+                    .filter(|_| shard == 1 && !core_guard.disabled(1))
+                {
+                    match measure(aux) {
+                        Ok(value) => return Ok(value),
+                        Err(_) => {
+                            tun.ensure_active()?;
+                            core_guard.disable(1);
+                        }
+                    }
+                }
+                measure(&primary)
+            };
+            let (first, best) = retry_recent(node, recent, probe, &retries, &recovered)?;
+            active.fetch_sub(1, Ordering::Relaxed);
+            last_first.fetch_max(started.elapsed().as_millis() as usize, Ordering::Relaxed);
+            first_completed.fetch_add(1, Ordering::Relaxed);
+            progress.tick();
+            if best > 0 {
+                let item = (
+                    index,
+                    DelaySample {
+                        node: node.clone(),
+                        rounds: first,
                         best,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()
-        })?
+                    },
+                );
+                if rounds == 0 {
+                    finished.lock().unwrap().push(item);
+                } else {
+                    refinement.lock().unwrap().push(item);
+                }
+            }
+        }
+        // Each producer also drains. If a late producer sees a full budget,
+        // an existing refiner will pick up its item on the next iteration.
+        loop {
+            tun.ensure_active()?;
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            let item = {
+                let mut queue = refinement.lock().unwrap();
+                if refining.load(Ordering::Relaxed) >= refine_limit {
+                    break;
+                }
+                let Some(item) = queue.pop() else { break };
+                peak_refining.fetch_max(
+                    refining.fetch_add(1, Ordering::Relaxed) + 1,
+                    Ordering::Relaxed,
+                );
+                item
+            };
+            let (index, mut sample) = item;
+            if first_completed.load(Ordering::Relaxed) < core_nodes.len() {
+                overlap.fetch_add(1, Ordering::Relaxed);
+            }
+            let (later, best) =
+                primary.delay(&node_name(&sample.node), rounds, delay_timeout, || {
+                    !tun.cancelled()
+                })?;
+            refining.fetch_sub(1, Ordering::Relaxed);
+            sample.rounds.extend(later);
+            if best > 0 {
+                sample.best = sample.best.min(best);
+            }
+            finished.lock().unwrap().push((index, sample));
+        }
+        Ok(())
     };
+    pool.install(|| {
+        (0..effective_workers)
+            .into_par_iter()
+            .try_for_each(|worker| {
+                work(worker).inspect_err(|_| stop.store(true, Ordering::Release))
+            })
+    })?;
     tun.ensure_active()?;
+    anyhow::ensure!(
+        refinement.into_inner().unwrap().is_empty()
+            && first_completed.into_inner() == core_nodes.len(),
+        "握手队列未排空"
+    );
+    let fallback = if lease.is_some() {
+        core_guard.disabled(1)
+    } else {
+        handshake_workers >= 2
+            && split_for_dual_core(core_nodes.len(), concurrency.scan.exit_workers).is_some()
+    };
+    drop(lease);
+    let handshake_ms = last_first.into_inner() as u128;
+    let refine_ms = started.elapsed().as_millis().saturating_sub(handshake_ms);
+    let mut ordered = finished.into_inner().unwrap();
+    ordered.sort_unstable_by_key(|(index, sample)| (sample.best, *index));
+    let res: Vec<_> = ordered.into_iter().map(|(_, sample)| sample).collect();
+    let retried = retries.into_inner();
+    let rescued = recovered.into_inner();
     log(format!(
-        "握手复测用时 {:.1}s",
-        refine_started.elapsed().as_secs_f64()
+        "第一轮握手通过 {}/{}，重试 {retried}，恢复 {rescued}，复测尾部 {refine_ms}ms",
+        res.len(),
+        core_nodes.len()
     ));
-    let refine_ms = refine_started.elapsed().as_millis();
-    // 稳定排序：可用节点按最优延迟升序，失败（<=0）排最后。
-    res.sort_by_key(|sample| (sample.best <= 0, sample.best));
-
     Ok(Report {
         effective_workers,
         peak_workers: peak.load(Ordering::Relaxed),
@@ -323,33 +268,44 @@ pub(super) fn measure(
         refine_ms,
         retried,
         rescued,
+        refine_peak: peak_refining.into_inner(),
+        overlap: overlap.into_inner(),
+        fallback,
     })
 }
 // Historical evidence buys one fresh measurement, never a pass.
 pub(super) fn retry_recent(
     node: &Node,
     recent: &HashSet<String>,
-    mut probe: impl FnMut() -> (Vec<i64>, i64),
+    mut probe: impl FnMut() -> Result<(Vec<i64>, i64)>,
     retries: &std::sync::atomic::AtomicUsize,
     recovered: &std::sync::atomic::AtomicUsize,
-) -> (Vec<i64>, i64) {
+) -> Result<(Vec<i64>, i64)> {
     use std::sync::atomic::Ordering::Relaxed;
-    let first = probe();
+    let first = probe()?;
     if first.1 > 0 || !recent.contains(&identity_key(node)) {
-        return first;
+        return Ok(first);
     }
     retries.fetch_add(1, Relaxed);
-    let second = probe();
+    let second = probe()?;
     if second.1 > 0 {
         recovered.fetch_add(1, Relaxed);
     }
-    second
+    Ok(second)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn controller_failure_is_not_a_negative_sample() {
+        let n = Node::new();
+        let recent = HashSet::from([identity_key(&n)]);
+        let count = AtomicUsize::new(0);
+        assert!(retry_recent(&n, &recent, || bail!("controller failed"), &count, &count).is_err());
+        assert_eq!(count.into_inner(), 0);
+    }
     #[test]
     fn split_for_dual_core_respects_threshold_and_worker_limit() {
         assert_eq!(split_for_dual_core(0, 6), None);
@@ -374,8 +330,5 @@ mod tests {
         let right_idx: Vec<i64> = right.iter().map(|n| n["idx"].as_i64().unwrap()).collect();
         assert_eq!(left_idx, vec![0, 2, 4, 6]);
         assert_eq!(right_idx, vec![1, 3, 5]);
-        let merged = interleave_merge(left, right);
-        let merged_idx: Vec<i64> = merged.iter().map(|n| n["idx"].as_i64().unwrap()).collect();
-        assert_eq!(merged_idx, vec![0, 1, 2, 3, 4, 5, 6]);
     }
 }

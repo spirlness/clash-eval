@@ -11,9 +11,9 @@
 ## 分层
 
 ```
-cnodes-cli（子命令、maintain 阶段编排、跨进程维护锁）
+cnodes-cli（子命令、跨进程维护锁）
  │
- ├─ 流程：sources  pool  geo  scan  verify  build_pc  build_phone
+ ├─ 流程：pipeline  sources  pool  geo  scan  verify  build_pc  build_phone
  ├─ 策略：parsing  sanitize  select
  └─ 运行支持：core  tun  bypass  interrupt  transaction  phone_output  server
              daemon  init  mmdb  metrics  config  state  util  net  types  ops  scheduler  status
@@ -32,12 +32,14 @@ cnodes-cli（子命令、maintain 阶段编排、跨进程维护锁）
 | `pool` | 解析当天源，与 `base.json` 对比，产出全量池与新增 | 不测网络 |
 | `geo` | DNS 解析 + 本地 `Country.mmdb` 离线国别标注（可选回退 `ip-api`） | 不判可用 |
 | `net` | TUN 开关、控制探测、TCP 探测、HTTP 抓取 | 不管策略 |
-| `tun` | 记录、核对和恢复 TUN 原状态 | 由扫描和验证共用 |
+| `tun` | 记录、核对和恢复 TUN 原状态（仅接收显式直连路径，不反查 `bypass`） | 由扫描和验证共用，不推断旁路策略 |
 | `bypass` | 免关 TUN 物理网卡探测/Socket 绑定（`IP_UNICAST_IF`/`SO_BINDTODEVICE`）与进程规则直连隔离 | 不修改线上规则或订阅 |
 | `core` | 临时内核配置、`-t` 剔除、独立实例启动和控制器 API | 不选节点 |
 | `interrupt` | 进程级 Ctrl-C 分发（支持阶段与守护持久钩子）与清理 guard | — |
 | `pipeline` | 维护模式、阶段状态、检查点和续跑 | 不绕过 CLI 维护锁 |
-| `workers` | 直连控制探测（含 `bypass` 策略分派）、多内核生命周期与中断恢复 | 不定义通过标准 |
+| `workers` | 直连会话、旁路选择、TUN 和中断恢复 | 不定义通过标准 |
+| `workers/pool` | 临时内核的物理槽位、进程生命周期、跨阶段复用判定、派发与退役统计 | 不将队列下标当作内核编号 |
+| `delay` | 区分已测延迟、明确的节点失败及结构化错误（`Indeterminate` / `ControllerFault` / `Cancelled`） | 不决定剔除或回滚 |
 | `scan` | 候选组装、TCP → 握手 → 复测 → 并发出口探测 | 不做 HTTPS 合格判定 |
 | `verify` | 对同一节点并发请求检查站点，按 `verify.require` 判定 | 不下发 |
 | `select` | 底座 / 地区直连 / 手机配额的纯策略 | 不写文件 |
@@ -143,13 +145,13 @@ Windows CLI 对 `scan`、`verify`、`build-pc` 和 `maintain` 使用同一个跨
 ### 临时内核
 
 每个临时内核在启动前都预检其控制器端口和代理端口。启动后，每次控制器 API 请求前后
-都核对本次子进程仍在运行。关闭时按本次启动取得的进程句柄清理。
+都核对本次子进程仍在运行。关闭时按本次启动取得的进程句柄清理。Windows 上通过进程创建属性将每个临时内核及 `-t` 进程分别放进私有作业对象。只有标准输入和日志句柄在继承清单内。CLI 退出时作业句柄关闭，操作系统回收对应进程。若外层作业不允许嵌套则拒绝启动。TUN 和下发事务仍依靠各自日志恢复。
 
 主临时内核使用 `temp_core.port` / `temp_core.mixed_port`（默认 9099/7893）和
 `paths.coretest`（默认 `coretest/`，放置 `Country.mmdb`）。配置需与线上控制器及
 代理端口隔离。`-t` 报 `proxy N:` 时按
 0-based 索引删除并重写含 GLOBAL 的配置，扫描上限 300 次、下发校验 60 次。
-`delay` 走 `/proxies/<name>/delay`，失败折成 -1。
+`delay` 走 `/proxies/<name>/delay`，只有内核确认的延迟测试失败或超时计为 -1。控制器响应异常或进程退出时，主核停止派发，握手辅助核退回主核。
 
 ### 出口探测
 
@@ -193,7 +195,7 @@ TCP 探测和缓存按端点复用。每份已选连接配置独立参与协议�
 
 事务先保存旧文件和控制器的 mode、TUN、GLOBAL。三份新文件分别在同目录写到临时文件，
 刷盘后原子替换。备份目录中的 `apply-journal.json` 保存目标路径、备份路径和控制器
-快照。新配置热加载、复核和 GLOBAL 核对全部成功后才标记 `committed`。
+快照。新配置完成热加载和复核后，核对控制器的 `mode=global`、目标 TUN 和 GLOBAL 分组。读回不一致时在 2 秒窗口内重查，未达目标或无法读取则回滚。仅三项都一致才标记 `committed`。复核只接受有效正延迟或已知的节点失败响应。未识别的错误不能作为剔除依据。
 
 任何一步失败时，原子恢复文件、重载旧 runtime，再恢复并核对控制器快照。两个部分都
 完成后才写 `restored`。回滚失败或进程被强杀时保留 `pending`，下次
@@ -267,7 +269,7 @@ TCP 探测和缓存按端点复用。每份已选连接配置独立参与协议�
 | 节点字段非法 | `parse` 阶段拒绝；`-t` 阶段再兜底剔除 |
 | TUN 关不掉 / 仍拦截 | 立即中止并恢复原状态 |
 | 主临时内核起不来 | 中止该轮、关闭本次启动的进程、恢复 TUN |
-| 第二个出口内核启动或切换失败 | 回到主内核继续探测，记录回退原因 |
+| 辅助出口内核启动或切换失败 | 保留其他健康实例，退回未完成任务，记录回退原因 |
 | 订阅为空或分组全部失效 | 取消写入，不触碰线上文件 |
 | 订阅写入后热加载失败 | 回滚三个文件并重新加载旧配置 |
 | `--apply` 进程被强杀/断电 | 留下 pending 事务；下次 build-pc/maintain 自动恢复文件与旧 runtime |
@@ -289,6 +291,8 @@ TCP 探测和缓存按端点复用。每份已选连接配置独立参与协议�
 
 ## 阶段边界和可观测性
 
+维护在关闭 TUN 之前执行 `candidates` 阶段。握手与复测共享有界线程池，空闲线程可提前复测，最终按延迟和原始下标排序。
+出口与验证使用有物理编号的内核列表。每个实例独立检查进程存活和配置身份。辅助核失败仅退回未完成任务，失败后的实例不再接单。
 scan 分离预算、端点缓存、握手与复测、出口调度。辅助内核切换失败后，本阶段余下各轮不再派发给它。
 verify 分离抽样、站点检查和节点调度，整组重试仅保留最后一次结果。控制器直连客户端与节点代理客户端保持分离。
 pipeline/checkpoint 管理续跑指纹和版本，ops/health 汇总恢复风险，metrics 只输出已知统计字段。

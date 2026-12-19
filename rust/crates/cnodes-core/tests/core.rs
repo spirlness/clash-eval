@@ -3,7 +3,7 @@
 //! 只写 `tempfile` 临时目录；不触碰 `data/`、`output/`、`config/settings.yaml`。
 //! 需要本机 `verge-mihomo.exe`；`Country.mmdb` 从主检出的 `coretest/` 只读复制。
 
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -33,14 +33,31 @@ fn prepare_coretest_dir(dir: &Path) {
 
 /// 同时预留 `count` 个互不相同的本地端口，返回后即刻释放。
 fn free_ports(count: usize) -> Vec<u16> {
-    let listeners: Vec<TcpListener> = (0..count)
-        .map(|_| TcpListener::bind("127.0.0.1:0").expect("绑定临时端口"))
-        .collect();
+    let mut listeners = Vec::with_capacity(count);
+    let mut udps = Vec::with_capacity(count);
+    for port in 20000..49152 {
+        if listeners.len() == count {
+            break;
+        }
+        let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) else {
+            continue;
+        };
+        if let Ok(udp) = UdpSocket::bind(("127.0.0.1", port)) {
+            listeners.push(listener);
+            udps.push(udp);
+        }
+    }
+    assert_eq!(
+        listeners.len(),
+        count,
+        "无法找到同时支持 TCP/UDP 的测试端口"
+    );
     let ports = listeners
         .iter()
         .map(|listener| listener.local_addr().expect("读取临时端口").port())
         .collect();
     drop(listeners);
+    drop(udps);
     ports
 }
 
@@ -336,7 +353,7 @@ fn temp_core_prepares_starts_serves_api_and_closes() {
         wait_port_open(mixed_port, Duration::from_secs(5)),
         "启动后混合端口 {mixed_port} 未就绪"
     );
-    let (delays, best) = core.delay("ok", 1, 1000);
+    let (delays, best) = core.delay("ok", 1, 1000).expect("delay 请求失败");
     assert_eq!(delays.len(), 1);
     assert_eq!(best, -1, "不可达节点的延迟应为 -1：{delays:?}");
 

@@ -1,0 +1,676 @@
+{
+  "baseline_commit": "273b74c",
+  "baseline_sha256": "5ffe13dd688c444b00d2843c42576be7902bf6c9af0858f980249241fe99537a",
+  "candidate_sha256": "59e4d9494b7efab3aeaf43b781cadb1540aca11576a60f849cfdfb23fd194497",
+  "fixture_sha256": "3f65c5d858cc692192ba22f0090687695e1af9cda0f3c505b082b1364d136e8a",
+  "tests": {
+    "rust_pass": 260,
+    "rust_ignored": 4,
+    "python": 17,
+    "local_core": null,
+    "sandbox_router": null
+  },
+  "smoke": [
+    {
+      "label": "apply-commit",
+      "reloads": 1,
+      "state": "committed"
+    },
+    {
+      "label": "apply-partial-503",
+      "reloads": 2,
+      "state": "restored"
+    },
+    {
+      "label": "apply-malformed",
+      "reloads": 2,
+      "state": "restored"
+    },
+    {
+      "label": "apply-dead",
+      "reloads": 2,
+      "state": "committed"
+    },
+    {
+      "label": "apply-all-dead",
+      "reloads": 2,
+      "state": "restored"
+    },
+    {
+      "label": "apply-ignored-patch",
+      "reloads": 2,
+      "state": "restored"
+    },
+    {
+      "label": "apply-tun-mismatch",
+      "reloads": 2,
+      "state": "restored"
+    },
+    {
+      "label": "apply-no-prune-mismatch",
+      "reloads": 2,
+      "state": "restored"
+    },
+    {
+      "label": "apply-prune-mismatch",
+      "reloads": 3,
+      "state": "restored"
+    },
+    {
+      "label": "apply-rollback-fail",
+      "reloads": 2,
+      "state": "pending"
+    },
+    {
+      "label": "crash-test",
+      "reaped": 1,
+      "bystanderAlive": true,
+      "restored": true
+    },
+    {
+      "label": "crash-serve",
+      "reaped": 2,
+      "bystanderAlive": true,
+      "restored": true
+    },
+    {
+      "label": "nested-job",
+      "exit": 0,
+      "restored": true
+    },
+    {
+      "label": "cross-stage-reuse",
+      "scanWorking": 3,
+      "verifyWorking": 4,
+      "restartedLane1": 2
+    },
+    {
+      "label": "primary-switch",
+      "exit": 1,
+      "restored": true
+    },
+    {
+      "label": "primary-delay",
+      "exit": 1,
+      "restored": true
+    },
+    {
+      "label": "pool-default-wait-fault",
+      "stage": "verify",
+      "seconds": 9.581786200000002,
+      "peakMiB": 219.15625,
+      "p95": 273,
+      "cores": 9,
+      "requests": 138,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "pool-10-1",
+      "stage": "verify",
+      "seconds": 8.394957400000013,
+      "peakMiB": 219.94921875,
+      "p95": 271,
+      "cores": 9,
+      "requests": 138,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "pool-10-5",
+      "stage": "verify",
+      "seconds": 8.412375700000004,
+      "peakMiB": 220.23046875,
+      "p95": 274,
+      "cores": 9,
+      "requests": 138,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "pool-10-9",
+      "stage": "verify",
+      "seconds": 8.390314299999998,
+      "peakMiB": 220.421875,
+      "p95": 274,
+      "cores": 9,
+      "requests": 138,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "pool-10-1,5,9",
+      "stage": "verify",
+      "seconds": 8.733816000000006,
+      "peakMiB": 174.734375,
+      "p95": 273,
+      "cores": 7,
+      "requests": 138,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "pool-12-healthy",
+      "stage": "verify",
+      "seconds": 8.275762799999997,
+      "peakMiB": 288.78125,
+      "p95": 275,
+      "cores": 12,
+      "requests": 168,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "scan-overlap",
+      "stage": "scan",
+      "seconds": 9.482146700000012,
+      "peakMiB": 216.69921875,
+      "cores": 9,
+      "requests": 46,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "dual-fallback",
+      "stage": "scan",
+      "seconds": 16.586437000000004,
+      "peakMiB": 65.13671875,
+      "cores": 12,
+      "requests": 400,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "timeout-burst",
+      "stage": "verify",
+      "seconds": 18.19006900000002,
+      "peakMiB": 55.80078125,
+      "p95": 12011,
+      "cores": 2,
+      "requests": 6,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "daemon-fetch-ctrlc",
+      "exit": 130,
+      "tunWrites": 0
+    },
+    {
+      "label": "checkpoint",
+      "restored": true,
+      "scan": 1,
+      "verify": 2,
+      "published": false
+    },
+    {
+      "label": "six-verify",
+      "stage": "verify",
+      "seconds": 12.49117379999999,
+      "peakMiB": 152.30078125,
+      "p95": 272,
+      "cores": 6,
+      "requests": 180,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "six-scan",
+      "stage": "scan",
+      "seconds": 35.094239,
+      "peakMiB": 151.68359375,
+      "cores": 6,
+      "requests": 90,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "verify-B",
+      "stage": "verify",
+      "seconds": 9.19230660000001,
+      "peakMiB": 57.1328125,
+      "p95": 570,
+      "cores": 2,
+      "requests": 32,
+      "sameNodePeak": 4
+    },
+    {
+      "label": "verify-fail",
+      "stage": "verify",
+      "seconds": 12.059593700000027,
+      "peakMiB": 34.08203125,
+      "p95": 560,
+      "cores": 1,
+      "requests": 24,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "verify-switch",
+      "stage": "verify",
+      "seconds": 12.749064599999983,
+      "peakMiB": 55.9375,
+      "p95": 566,
+      "cores": 2,
+      "requests": 24,
+      "sameNodePeak": 3
+    },
+    {
+      "label": "scan-B",
+      "stage": "scan",
+      "seconds": 9.919256799999975,
+      "peakMiB": 56.66796875,
+      "cores": 2,
+      "requests": 8,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "fallback-B",
+      "stage": "scan",
+      "seconds": 13.354180900000035,
+      "peakMiB": 34.35546875,
+      "cores": 1,
+      "requests": 8,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "switch-fallback-B",
+      "stage": "scan",
+      "seconds": 14.05952660000004,
+      "peakMiB": 56.17578125,
+      "cores": 2,
+      "requests": 8,
+      "sameNodePeak": 1
+    },
+    {
+      "label": "handshake-ctrlc",
+      "seconds": 4.868034000000043,
+      "exit": 130,
+      "restored": true,
+      "cores": 1
+    },
+    {
+      "label": "refine-ctrlc",
+      "seconds": 4.8528047999999835,
+      "exit": 130,
+      "restored": true,
+      "cores": 1
+    },
+    {
+      "label": "verify-ctrlc",
+      "seconds": 5.753243599999987,
+      "exit": 130,
+      "restored": true,
+      "cores": 2
+    },
+    {
+      "label": "ctrlc-B",
+      "seconds": 5.878620900000038,
+      "exit": 130,
+      "restored": true,
+      "cores": 2
+    }
+  ],
+  "bench": {
+    "8": {
+      "medians": {
+        "scan-A": 10.521568999999996,
+        "verify-A": 9.915657300000007,
+        "scan-B": 10.077071300000002,
+        "verify-B": 9.4816368
+      },
+      "raw": [
+        {
+          "label": "scan-A0",
+          "stage": "scan",
+          "seconds": 10.6178218,
+          "peakMiB": 55.078125,
+          "cores": 2,
+          "requests": 8,
+          "sameNodePeak": 1
+        },
+        {
+          "label": "scan-B0",
+          "stage": "scan",
+          "seconds": 10.077071300000002,
+          "peakMiB": 55.6953125,
+          "cores": 2,
+          "requests": 8,
+          "sameNodePeak": 1
+        },
+        {
+          "label": "verify-A0",
+          "stage": "verify",
+          "seconds": 10.192587800000002,
+          "peakMiB": 55.53515625,
+          "p95": 597,
+          "cores": 2,
+          "requests": 24,
+          "sameNodePeak": 3
+        },
+        {
+          "label": "verify-B0",
+          "stage": "verify",
+          "seconds": 9.5673616,
+          "peakMiB": 52.05859375,
+          "p95": 572,
+          "cores": 2,
+          "requests": 24,
+          "sameNodePeak": 3
+        },
+        {
+          "label": "scan-B1",
+          "stage": "scan",
+          "seconds": 9.988406699999999,
+          "peakMiB": 54.32421875,
+          "cores": 2,
+          "requests": 8,
+          "sameNodePeak": 1
+        },
+        {
+          "label": "scan-A1",
+          "stage": "scan",
+          "seconds": 10.521568999999996,
+          "peakMiB": 55.69921875,
+          "cores": 2,
+          "requests": 8,
+          "sameNodePeak": 1
+        },
+        {
+          "label": "verify-B1",
+          "stage": "verify",
+          "seconds": 9.4816368,
+          "peakMiB": 54.89453125,
+          "p95": 569,
+          "cores": 2,
+          "requests": 24,
+          "sameNodePeak": 3
+        },
+        {
+          "label": "verify-A1",
+          "stage": "verify",
+          "seconds": 9.882861000000004,
+          "peakMiB": 55.46484375,
+          "p95": 565,
+          "cores": 2,
+          "requests": 24,
+          "sameNodePeak": 3
+        },
+        {
+          "label": "scan-A2",
+          "stage": "scan",
+          "seconds": 10.3838707,
+          "peakMiB": 55.22265625,
+          "cores": 2,
+          "requests": 8,
+          "sameNodePeak": 1
+        },
+        {
+          "label": "scan-B2",
+          "stage": "scan",
+          "seconds": 10.114704299999998,
+          "peakMiB": 54.1640625,
+          "cores": 2,
+          "requests": 8,
+          "sameNodePeak": 1
+        },
+        {
+          "label": "verify-A2",
+          "stage": "verify",
+          "seconds": 9.915657300000007,
+          "peakMiB": 55.39453125,
+          "p95": 567,
+          "cores": 2,
+          "requests": 24,
+          "sameNodePeak": 3
+        },
+        {
+          "label": "verify-B2",
+          "stage": "verify",
+          "seconds": 9.417816300000005,
+          "peakMiB": 55.625,
+          "p95": 568,
+          "cores": 2,
+          "requests": 24,
+          "sameNodePeak": 3
+        }
+      ]
+    },
+    "48": {
+      "medians": {
+        "verify-B": 28.11293550000002,
+        "verify-A": 27.5434436,
+        "scan-A": 31.130339000000006,
+        "scan-B": 30.527174
+      },
+      "raw": [
+        {
+          "label": "scan-A0",
+          "stage": "scan",
+          "seconds": 30.6231116,
+          "peakMiB": 59.62890625,
+          "cores": 2,
+          "requests": 48,
+          "sameNodePeak": 1
+        },
+        {
+          "label": "scan-B0",
+          "stage": "scan",
+          "seconds": 30.1012554,
+          "peakMiB": 60.46484375,
+          "cores": 2,
+          "requests": 48,
+          "sameNodePeak": 1
+        },
+        {
+          "label": "verify-A0",
+          "stage": "verify",
+          "seconds": 27.317493699999993,
+          "peakMiB": 55.6953125,
+          "p95": 577,
+          "cores": 2,
+          "requests": 144,
+          "sameNodePeak": 3
+        },
+        {
+          "label": "verify-B0",
+          "stage": "verify",
+          "seconds": 29.904948399999995,
+          "peakMiB": 39.39453125,
+          "p95": 642,
+          "cores": 2,
+          "requests": 144,
+          "sameNodePeak": 3
+        },
+        {
+          "label": "scan-B1",
+          "stage": "scan",
+          "seconds": 30.527174,
+          "peakMiB": 55.3203125,
+          "cores": 2,
+          "requests": 48,
+          "sameNodePeak": 1
+        },
+        {
+          "label": "scan-A1",
+          "stage": "scan",
+          "seconds": 31.130339000000006,
+          "peakMiB": 57.8046875,
+          "cores": 2,
+          "requests": 48,
+          "sameNodePeak": 1
+        },
+        {
+          "label": "verify-B1",
+          "stage": "verify",
+          "seconds": 26.98050449999998,
+          "peakMiB": 51.8515625,
+          "p95": 575,
+          "cores": 2,
+          "requests": 144,
+          "sameNodePeak": 3
+        },
+        {
+          "label": "verify-A1",
+          "stage": "verify",
+          "seconds": 27.927382600000012,
+          "peakMiB": 54.640625,
+          "p95": 571,
+          "cores": 2,
+          "requests": 144,
+          "sameNodePeak": 3
+        },
+        {
+          "label": "scan-A2",
+          "stage": "scan",
+          "seconds": 31.79232210000002,
+          "peakMiB": 58.65625,
+          "cores": 2,
+          "requests": 48,
+          "sameNodePeak": 1
+        },
+        {
+          "label": "scan-B2",
+          "stage": "scan",
+          "seconds": 31.268471299999977,
+          "peakMiB": 57.97265625,
+          "cores": 2,
+          "requests": 48,
+          "sameNodePeak": 1
+        },
+        {
+          "label": "verify-A2",
+          "stage": "verify",
+          "seconds": 27.5434436,
+          "peakMiB": 53.73046875,
+          "p95": 575,
+          "cores": 2,
+          "requests": 144,
+          "sameNodePeak": 3
+        },
+        {
+          "label": "verify-B2",
+          "stage": "verify",
+          "seconds": 28.11293550000002,
+          "peakMiB": 55.77734375,
+          "p95": 569,
+          "cores": 2,
+          "requests": 144,
+          "sameNodePeak": 3
+        }
+      ]
+    },
+    "160": {
+      "medians": {
+        "verify-B": 76.44239149999997,
+        "scan-A": 88.441807,
+        "scan-B": 88.93555310000002,
+        "verify-A": 75.948527
+      },
+      "raw": [
+        {
+          "label": "scan-A0",
+          "stage": "scan",
+          "seconds": 88.441807,
+          "peakMiB": 59.72265625,
+          "cores": 2,
+          "requests": 160,
+          "sameNodePeak": 1
+        },
+        {
+          "label": "scan-B0",
+          "stage": "scan",
+          "seconds": 91.13769270000002,
+          "peakMiB": 26.28515625,
+          "cores": 2,
+          "requests": 160,
+          "sameNodePeak": 1
+        },
+        {
+          "label": "verify-A0",
+          "stage": "verify",
+          "seconds": 76.7267229,
+          "peakMiB": 42.79296875,
+          "p95": 613,
+          "cores": 2,
+          "requests": 480,
+          "sameNodePeak": 3
+        },
+        {
+          "label": "verify-B0",
+          "stage": "verify",
+          "seconds": 76.7300251,
+          "peakMiB": 50.83984375,
+          "p95": 602,
+          "cores": 2,
+          "requests": 480,
+          "sameNodePeak": 3
+        },
+        {
+          "label": "scan-B1",
+          "stage": "scan",
+          "seconds": 88.68989399999997,
+          "peakMiB": 54.8515625,
+          "cores": 2,
+          "requests": 160,
+          "sameNodePeak": 1
+        },
+        {
+          "label": "scan-A1",
+          "stage": "scan",
+          "seconds": 88.42450909999997,
+          "peakMiB": 61.6484375,
+          "cores": 2,
+          "requests": 160,
+          "sameNodePeak": 1
+        },
+        {
+          "label": "verify-B1",
+          "stage": "verify",
+          "seconds": 76.44239149999997,
+          "peakMiB": 55.78125,
+          "p95": 570,
+          "cores": 2,
+          "requests": 480,
+          "sameNodePeak": 3
+        },
+        {
+          "label": "verify-A1",
+          "stage": "verify",
+          "seconds": 75.948527,
+          "peakMiB": 56.34765625,
+          "p95": 570,
+          "cores": 2,
+          "requests": 480,
+          "sameNodePeak": 3
+        },
+        {
+          "label": "scan-A2",
+          "stage": "scan",
+          "seconds": 90.68608569999994,
+          "peakMiB": 62.1953125,
+          "cores": 2,
+          "requests": 160,
+          "sameNodePeak": 1
+        },
+        {
+          "label": "scan-B2",
+          "stage": "scan",
+          "seconds": 88.93555310000002,
+          "peakMiB": 41.32421875,
+          "cores": 2,
+          "requests": 160,
+          "sameNodePeak": 1
+        },
+        {
+          "label": "verify-A2",
+          "stage": "verify",
+          "seconds": 75.61145880000002,
+          "peakMiB": 68.88671875,
+          "p95": 569,
+          "cores": 2,
+          "requests": 480,
+          "sameNodePeak": 3
+        },
+        {
+          "label": "verify-B2",
+          "stage": "verify",
+          "seconds": 75.0191311,
+          "peakMiB": 69.55078125,
+          "p95": 568,
+          "cores": 2,
+          "requests": 480,
+          "sameNodePeak": 3
+        }
+      ]
+    }
+  }
+}
