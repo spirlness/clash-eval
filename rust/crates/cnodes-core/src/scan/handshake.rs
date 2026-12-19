@@ -1,8 +1,48 @@
 use super::*;
 use crate::tun::TunGuard;
+use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Condvar;
 
 const DUAL_HANDSHAKE_MIN: usize = 400;
+
+struct RefineItem {
+    best: i64,
+    index: usize,
+    shard: usize,
+    sample: DelaySample,
+}
+
+impl PartialEq for RefineItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.best == other.best && self.index == other.index
+    }
+}
+
+impl Eq for RefineItem {}
+
+impl PartialOrd for RefineItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RefineItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // 最大堆：首轮延迟最慢的节点优先复测，同延迟按原始 index 升序保持确定性。
+        self.best
+            .cmp(&other.best)
+            .then_with(|| other.index.cmp(&self.index))
+    }
+}
+
+struct RefineState {
+    queue: BinaryHeap<RefineItem>,
+    first_remaining: usize,
+    refining: usize,
+    waiting: usize,
+    stop: bool,
+}
 
 pub(super) struct Report {
     pub res: Vec<DelaySample>,
@@ -120,14 +160,19 @@ pub(super) fn measure(
         .num_threads(effective_workers)
         .build()?;
     let next = [AtomicUsize::new(0), AtomicUsize::new(0)];
-    let refinement = Mutex::new(Vec::new());
+    let refine_state = Mutex::new(RefineState {
+        queue: BinaryHeap::new(),
+        first_remaining: core_nodes.len(),
+        refining: 0,
+        waiting: 0,
+        stop: false,
+    });
+    let refine_cvar = Condvar::new();
     let finished = Mutex::new(Vec::new());
     let last_first = AtomicUsize::new(0);
-    let refining = AtomicUsize::new(0);
     let peak_refining = AtomicUsize::new(0);
     let first_completed = AtomicUsize::new(0);
     let overlap = AtomicUsize::new(0);
-    let stop = std::sync::atomic::AtomicBool::new(false);
     let work = |worker: usize| -> Result<()> {
         let shard = usize::from(secondary.is_some() && worker % 2 == 1);
         let len = if secondary.is_none() {
@@ -137,7 +182,10 @@ pub(super) fn measure(
         } else {
             right.len()
         };
-        while !stop.load(Ordering::Acquire) {
+        loop {
+            if refine_state.lock().unwrap_or_else(|e| e.into_inner()).stop {
+                return Ok(());
+            }
             let offset = next[shard].fetch_add(1, Ordering::Relaxed);
             if offset >= len {
                 break;
@@ -177,72 +225,138 @@ pub(super) fn measure(
             last_first.fetch_max(started.elapsed().as_millis() as usize, Ordering::Relaxed);
             first_completed.fetch_add(1, Ordering::Relaxed);
             progress.tick();
-            if best > 0 {
-                let item = (
+            let mut first = (best > 0).then_some(first);
+            if best > 0 && rounds == 0 {
+                finished.lock().unwrap().push((
                     index,
                     DelaySample {
                         node: node.clone(),
-                        rounds: first,
+                        rounds: first.take().expect("best > 0"),
                         best,
                     },
-                );
-                if rounds == 0 {
-                    finished.lock().unwrap().push(item);
-                } else {
-                    refinement.lock().unwrap().push(item);
+                ));
+            }
+            {
+                let mut state = refine_state.lock().unwrap_or_else(|e| e.into_inner());
+                state.first_remaining -= 1;
+                if best > 0 && rounds > 0 {
+                    state.queue.push(RefineItem {
+                        best,
+                        index,
+                        shard,
+                        sample: DelaySample {
+                            node: node.clone(),
+                            rounds: first.take().expect("best > 0"),
+                            best,
+                        },
+                    });
+                    if state.first_remaining == 0 {
+                        refine_cvar.notify_all();
+                    } else {
+                        refine_cvar.notify_one();
+                    }
+                } else if state.first_remaining == 0 {
+                    refine_cvar.notify_all();
                 }
             }
         }
-        // Each producer also drains. If a late producer sees a full budget,
-        // an existing refiner will pick up its item on the next iteration.
+        // 首轮结束后按 LPT 优先队列维持满额复测并发；队列暂空但首轮仍在跑时短暂等待而非永久退出。
         loop {
             tun.ensure_active()?;
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
             let item = {
-                let mut queue = refinement.lock().unwrap();
-                if refining.load(Ordering::Relaxed) >= refine_limit {
-                    break;
+                let mut state = refine_state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if state.stop {
+                        return Ok(());
+                    }
+                    if state.refining < refine_limit {
+                        if let Some(item) = state.queue.pop() {
+                            state.refining += 1;
+                            peak_refining.fetch_max(state.refining, Ordering::Relaxed);
+                            break item;
+                        }
+                    }
+                    if state.first_remaining == 0 && state.queue.is_empty() {
+                        return Ok(());
+                    }
+                    if state.refining + state.waiting >= refine_limit {
+                        return Ok(());
+                    }
+                    state.waiting += 1;
+                    let (guard, _) = refine_cvar
+                        .wait_timeout(state, Duration::from_millis(50))
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = guard;
+                    state.waiting -= 1;
+                    drop(state);
+                    tun.ensure_active()?;
+                    state = refine_state.lock().unwrap_or_else(|e| e.into_inner());
                 }
-                let Some(item) = queue.pop() else { break };
-                peak_refining.fetch_max(
-                    refining.fetch_add(1, Ordering::Relaxed) + 1,
-                    Ordering::Relaxed,
-                );
-                item
             };
-            let (index, mut sample) = item;
+            let RefineItem {
+                index,
+                shard: item_shard,
+                mut sample,
+                ..
+            } = item;
             if first_completed.load(Ordering::Relaxed) < core_nodes.len() {
                 overlap.fetch_add(1, Ordering::Relaxed);
             }
-            let (later, best) =
-                primary.delay(&node_name(&sample.node), rounds, delay_timeout, || {
-                    !tun.cancelled()
-                })?;
-            refining.fetch_sub(1, Ordering::Relaxed);
+            let sample_name = node_name(&sample.node);
+            let refine_res = (|| -> Result<(Vec<i64>, i64)> {
+                let measure = |core: &crate::core::CoreClient| {
+                    core.delay(&sample_name, rounds, delay_timeout, || !tun.cancelled())
+                };
+                if let Some(aux) = secondary
+                    .as_ref()
+                    .filter(|_| item_shard == 1 && !core_guard.disabled(1))
+                {
+                    match measure(aux) {
+                        Ok(value) => return Ok(value),
+                        Err(_) => {
+                            tun.ensure_active()?;
+                            core_guard.disable(1);
+                        }
+                    }
+                }
+                measure(&primary)
+            })();
+            {
+                let mut state = refine_state.lock().unwrap_or_else(|e| e.into_inner());
+                state.refining -= 1;
+                if state.first_remaining == 0 && state.queue.is_empty() {
+                    refine_cvar.notify_all();
+                } else {
+                    refine_cvar.notify_one();
+                }
+            }
+            let (later, best) = refine_res?;
             sample.rounds.extend(later);
             if best > 0 {
                 sample.best = sample.best.min(best);
             }
             if let Some(tx) = exits {
                 // Never block a refinement worker behind slow exit probes.
-                let _ = tx.try_send(node_name(&sample.node));
+                let _ = tx.try_send(sample_name);
             }
             finished.lock().unwrap().push((index, sample));
         }
-        Ok(())
     };
     pool.install(|| {
         (0..effective_workers)
             .into_par_iter()
             .try_for_each(|worker| {
-                work(worker).inspect_err(|_| stop.store(true, Ordering::Release))
+                work(worker).inspect_err(|_| {
+                    refine_state.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
+                    refine_cvar.notify_all();
+                })
             })
     })?;
     tun.ensure_active()?;
+    let final_state = refine_state.into_inner().unwrap();
     anyhow::ensure!(
-        refinement.into_inner().unwrap().is_empty()
+        final_state.queue.is_empty()
+            && final_state.first_remaining == 0
             && first_completed.into_inner() == core_nodes.len(),
         "握手队列未排空"
     );
@@ -335,5 +449,32 @@ mod tests {
         let right_idx: Vec<i64> = right.iter().map(|n| n["idx"].as_i64().unwrap()).collect();
         assert_eq!(left_idx, vec![0, 2, 4, 6]);
         assert_eq!(right_idx, vec![1, 3, 5]);
+    }
+
+    #[test]
+    fn refine_heap_pops_slowest_first_then_lowest_index() {
+        let make = |best: i64, index: usize, shard: usize| RefineItem {
+            best,
+            index,
+            shard,
+            sample: DelaySample {
+                node: Node::new(),
+                rounds: vec![best],
+                best,
+            },
+        };
+        let mut heap = BinaryHeap::new();
+        heap.push(make(120, 2, 0));
+        heap.push(make(900, 5, 1));
+        heap.push(make(900, 1, 1));
+        heap.push(make(450, 0, 0));
+        let mut order = Vec::new();
+        while let Some(item) = heap.pop() {
+            order.push((item.best, item.index, item.shard));
+        }
+        assert_eq!(
+            order,
+            vec![(900, 1, 1), (900, 5, 1), (450, 0, 0), (120, 2, 0)]
+        );
     }
 }

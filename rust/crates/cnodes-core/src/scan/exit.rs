@@ -109,8 +109,8 @@ pub(super) fn overlap(
     };
     // Reset before the handshake starts its auxiliary core, never during its lease.
     cores.begin_direct(concurrency.exit_concurrency);
-    let clients = route.clients(concurrency.exit_concurrency, None)?;
-    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(width);
+    let clients = cores.take_direct_clients(&route, concurrency.exit_concurrency)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(width.saturating_mul(4).max(width));
     let rx = Mutex::new(rx);
     let results = Mutex::new(HashMap::new());
     let consume = |index: usize| -> Result<()> {
@@ -182,7 +182,7 @@ pub(super) fn probe_exits(
             .max(1);
         let clients = if early.clients.is_empty() {
             cores.begin_direct(workers);
-            direct.clients(workers, None)?
+            cores.take_direct_clients(&direct, workers)?
         } else {
             early.clients
         };
@@ -199,22 +199,26 @@ pub(super) fn probe_exits(
             "出口探测剩余 {} 条，直连路由并发 {workers}",
             pending.len()
         ));
-        exit_pass_direct(cores, tun, &direct, &clients[..workers], pending, "出口")?;
-        if !cfg.concurrency()?.scan.retry_exit {
-            return Ok(0);
-        }
-        return retry_unknown(
-            nodes,
-            workers,
-            || {
-                tun.ensure_active()?;
-                std::thread::sleep(Duration::from_secs(2));
-                tun.ensure_active()
-            },
-            |width, items, label| {
-                exit_pass_direct(cores, tun, &direct, &clients[..width], items, label)
-            },
-        );
+        let outcome = exit_pass_direct(cores, tun, &direct, &clients[..workers], pending, "出口")
+            .and_then(|()| {
+                if !cfg.concurrency()?.scan.retry_exit {
+                    return Ok(0);
+                }
+                retry_unknown(
+                    nodes,
+                    workers,
+                    || {
+                        tun.ensure_active()?;
+                        std::thread::sleep(Duration::from_secs(2));
+                        tun.ensure_active()
+                    },
+                    |width, items, label| {
+                        exit_pass_direct(cores, tun, &direct, &clients[..width], items, label)
+                    },
+                )
+            });
+        cores.put_direct_clients(&direct, clients);
+        return outcome;
     }
     let profiles: Vec<_> = nodes.iter().map(util::strip_meta).collect();
     let clients = cores.clients(&crate::workers::ClientRequest {

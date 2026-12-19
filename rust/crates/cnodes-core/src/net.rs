@@ -214,7 +214,7 @@ fn tcp_budget_honors_user_limit() {
     );
 }
 
-/// 批量并发 TCP 探活：Windows 上边解析边发起非阻塞连接，按原始下标回填结果。
+/// 批量并发 TCP 探活：纯 IP 优先零等待直发，同域名去重解析，按原始下标回填结果。
 pub(crate) fn tcp_probe_batch<'a>(
     todo: &[(&'a str, &Node)],
     timeout: Duration,
@@ -225,33 +225,108 @@ pub(crate) fn tcp_probe_batch<'a>(
     if todo.is_empty() {
         return Vec::new();
     }
-    let resolve_threads = workers.clamp(1, 128).min(todo.len());
     let outbound = crate::bypass::active_outbound();
     let (resolved, connected) = std::thread::scope(|scope| {
-        // A slow DNS lookup must not hold up endpoints already cleared by the
-        // public-address filter. Only the poll loop owns the connection budget.
+        // 先直发纯 IPv4 与缓存命中端点，再按唯一域名并行查询 DNS，避免慢域名阻塞早期连接预算。
         let (tx, rx) = std::sync::mpsc::channel();
         let resolver = scope.spawn(move || {
-            let resolve = |(idx, (_, node)): (usize, &(&str, &Node))| {
-                let started = Instant::now();
-                let target = resolve_tcp_target(node, dns);
-                let elapsed = started.elapsed();
-                if let Some(target) = target {
-                    let _ = tx.send((idx, target));
-                } else {
+            let mut resolve_times = vec![Duration::ZERO; todo.len()];
+            let mut pending_hosts: std::collections::HashMap<String, Vec<(usize, u16)>> =
+                std::collections::HashMap::new();
+            let mut uncached_domains: Vec<(usize, String, u16)> = Vec::new();
+
+            for (idx, (_, node)) in todo.iter().enumerate() {
+                let host = node
+                    .get("server")
+                    .map(util::value_string)
+                    .unwrap_or_default();
+                let port = node
+                    .get("port")
+                    .and_then(util::value_i64)
+                    .and_then(|p| u16::try_from(p).ok());
+                let (Some(port), false) = (port, host.is_empty()) else {
                     on_done();
+                    continue;
+                };
+                if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+                    if crate::parsing::public_endpoint(ip.into()) && port != 0 {
+                        let _ = tx.send((idx, SocketAddrV4::new(ip, port)));
+                    } else {
+                        on_done();
+                    }
+                } else {
+                    uncached_domains.push((idx, host, port));
                 }
-                elapsed
-            };
-            match rayon::ThreadPoolBuilder::new()
-                .num_threads(resolve_threads)
-                .build()
-            {
-                Ok(pool) => {
-                    pool.install(|| todo.par_iter().enumerate().map(resolve).collect::<Vec<_>>())
-                }
-                Err(_) => todo.iter().enumerate().map(resolve).collect(),
             }
+
+            if !uncached_domains.is_empty() {
+                let cache = dns.lock().ok();
+                for (idx, host, port) in uncached_domains {
+                    if let Some(cached) = cache.as_ref().and_then(|map| map.get(&host)) {
+                        match cached {
+                            Some(ip)
+                                if crate::parsing::public_endpoint((*ip).into()) && port != 0 =>
+                            {
+                                let _ = tx.send((idx, SocketAddrV4::new(*ip, port)));
+                            }
+                            _ => on_done(),
+                        }
+                    } else {
+                        pending_hosts.entry(host).or_default().push((idx, port));
+                    }
+                }
+            }
+
+            if !pending_hosts.is_empty() {
+                let unique: Vec<(String, Vec<(usize, u16)>)> = pending_hosts.into_iter().collect();
+                let resolve_threads = workers.clamp(1, 128).min(unique.len());
+                let resolve_one = |(host, ports): &(String, Vec<(usize, u16)>)| {
+                    let started = Instant::now();
+                    let first_port = ports[0].1;
+                    let ip = (host.as_str(), first_port).to_socket_addrs().ok().and_then(
+                        |mut addresses| {
+                            addresses.find_map(|address| match address {
+                                SocketAddr::V4(v4) => Some(*v4.ip()),
+                                SocketAddr::V6(_) => None,
+                            })
+                        },
+                    );
+                    let elapsed = started.elapsed();
+                    // 同一域名的并发查询以首先写入的结果为准。
+                    let resolved_ip = dns
+                        .lock()
+                        .ok()
+                        .map(|mut map| *map.entry(host.clone()).or_insert(ip))
+                        .unwrap_or(ip);
+                    let mut timings = Vec::with_capacity(ports.len());
+                    for (pos, &(idx, port)) in ports.iter().enumerate() {
+                        let valid = resolved_ip.filter(|addr| {
+                            crate::parsing::public_endpoint((*addr).into()) && port != 0
+                        });
+                        if let Some(addr) = valid {
+                            let _ = tx.send((idx, SocketAddrV4::new(addr, port)));
+                        } else {
+                            on_done();
+                        }
+                        timings.push((idx, if pos == 0 { elapsed } else { Duration::ZERO }));
+                    }
+                    timings
+                };
+                let all_timings: Vec<Vec<(usize, Duration)>> = match rayon::ThreadPoolBuilder::new()
+                    .num_threads(resolve_threads)
+                    .build()
+                {
+                    Ok(pool) => pool.install(|| unique.par_iter().map(resolve_one).collect()),
+                    Err(_) => unique.iter().map(resolve_one).collect(),
+                };
+                for group in all_timings {
+                    for (idx, elapsed) in group {
+                        resolve_times[idx] = elapsed;
+                    }
+                }
+            }
+
+            resolve_times
         });
         let connections = connect_batch(
             todo.len(),
@@ -926,5 +1001,60 @@ mod tests {
         assert!(results[2].0.is_none());
         accept_thread.join().unwrap();
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn tcp_probe_batch_dedups_domains_and_counts_every_item() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let make = |server: &str, port: i64| -> Node {
+            serde_json::json!({"server": server, "port": port})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        let private_ip = make("127.0.0.1", 443);
+        let zero_port = make("1.1.1.1", 0);
+        let cached_a = make("cached.invalid", 443);
+        let cached_b = make("cached.invalid", 8443);
+        let cached_priv = make("priv.invalid", 443);
+        let dup_a = make("nonexistent-a.invalid", 443);
+        let dup_b = make("nonexistent-a.invalid", 8443);
+        let empty = make("", 443);
+
+        let todo: Vec<(&str, &Node)> = vec![
+            ("k0", &private_ip),
+            ("k1", &zero_port),
+            ("k2", &cached_a),
+            ("k3", &cached_b),
+            ("k4", &cached_priv),
+            ("k5", &dup_a),
+            ("k6", &dup_b),
+            ("k7", &empty),
+        ];
+
+        let dns = DnsCache::default();
+        {
+            let mut map = dns.lock().unwrap();
+            map.insert("cached.invalid".into(), None);
+            map.insert(
+                "priv.invalid".into(),
+                Some(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+            );
+        }
+
+        let done = AtomicUsize::new(0);
+        let out = tcp_probe_batch(&todo, Duration::from_millis(50), &dns, 4, &|| {
+            done.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(out.len(), todo.len());
+        assert_eq!(done.load(Ordering::SeqCst), todo.len());
+        for (i, (key, probe)) in out.iter().enumerate() {
+            assert_eq!(*key, todo[i].0);
+            assert!(probe.connected.is_none());
+        }
+        // 重复域名仅写入一次缓存，第二个端口不重复累计解析耗时。
+        assert!(dns.lock().unwrap().contains_key("nonexistent-a.invalid"));
+        assert_eq!(out[6].1.resolve_time, Duration::ZERO);
     }
 }

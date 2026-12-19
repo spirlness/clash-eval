@@ -17,7 +17,6 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 
 use crate::core::TempCore;
@@ -334,9 +333,9 @@ fn verify_selected(
         }
     };
 
-    let (lanes, direct_clients, direct_route, global_clients) = match &backend {
+    let (lanes, mut direct_clients, direct_route, global_clients) = match &backend {
         VerifyBackend::Direct { direct, workers } => {
-            let built = direct.clients(*workers, Some("cnodes-rust/1.0"))?;
+            let built = cores.take_direct_clients(direct, *workers)?;
             util::log(format!("验证并发 {workers}（单核直连路由）"));
             (*workers, Some(built), Some(direct), None)
         }
@@ -345,10 +344,6 @@ fn verify_selected(
             (clients.len(), None, None, Some(clients.as_slice()))
         }
     };
-    let check_workers = rayon::ThreadPoolBuilder::new()
-        .num_threads(plan.sites.len() * lanes)
-        .build()
-        .context("无法创建 HTTPS 检查线程池")?;
     let checks_started = Instant::now();
     let durations = Mutex::new(Vec::new());
     let recovered = std::sync::atomic::AtomicUsize::new(0);
@@ -412,16 +407,14 @@ fn verify_selected(
             tun.ensure_active()?;
             // 等本节点的所有请求返回后才允许下一次路由切换或 GLOBAL 切换。
             let check = || {
-                check_workers.install(|| {
-                    run_checks(&plan.sites, |url| {
-                        let t = Instant::now();
-                        let response = check_once(client, url);
-                        durations
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(t.elapsed().as_millis() as u64);
-                        response
-                    })
+                run_checks(&plan.sites, |url| {
+                    let t = Instant::now();
+                    let response = check_once(client, url);
+                    durations
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(t.elapsed().as_millis() as u64);
+                    response
                 })
             };
             let first = cores.stats.request(check);
@@ -536,7 +529,11 @@ fn verify_selected(
             progress.tick();
         }
     };
-    crate::workers::drain(lanes, work)?;
+    let drain_result = crate::workers::drain(lanes, work);
+    if let (Some(direct), Some(built)) = (direct_route, direct_clients.take()) {
+        cores.put_direct_clients(direct, built);
+    }
+    drain_result?;
     tun.ensure_active()?;
     drop(pending);
     let ok = sel.iter().filter(|node| util::https_verified(node)).count();

@@ -59,17 +59,30 @@ pub(super) fn run_checks(
     sites: &[Check],
     check: impl Fn(&str) -> std::result::Result<u16, String> + Sync,
 ) -> Map<String, Value> {
-    let entries: Vec<_> = sites
-        .par_iter()
-        .map(|&(key, url)| {
-            let start = Instant::now();
-            let entry = match check(url) {
-                Ok(status) => json!([status, start.elapsed().as_millis() as u64]),
-                Err(name) => json!([0, name]),
-            };
-            (key.to_string(), entry)
-        })
-        .collect();
+    let run_one = |(key, url): &Check| {
+        let start = Instant::now();
+        let entry = match check(url) {
+            Ok(status) => json!([status, start.elapsed().as_millis() as u64]),
+            Err(name) => json!([0, name]),
+        };
+        ((*key).to_string(), entry)
+    };
+    let entries: Vec<_> = match sites {
+        [] => Vec::new(),
+        [only] => vec![run_one(only)],
+        [first, rest @ ..] => std::thread::scope(|scope| {
+            let handles: Vec<_> = rest
+                .iter()
+                .map(|site| scope.spawn(move || run_one(site)))
+                .collect();
+            let mut out = Vec::with_capacity(sites.len());
+            out.push(run_one(first));
+            for handle in handles {
+                out.push(handle.join().expect("站点检查线程异常"));
+            }
+            out
+        }),
+    };
     entries.into_iter().collect()
 }
 
@@ -78,7 +91,11 @@ pub(super) fn check_once(
     client: &reqwest::blocking::Client,
     url: &str,
 ) -> std::result::Result<u16, String> {
-    let mut response = match client.get(url).send() {
+    let mut response = match client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, "cnodes-rust/1.0")
+        .send()
+    {
         Ok(response) => response,
         Err(err) => return Err(error_name(&err)),
     };

@@ -227,10 +227,65 @@ pub(crate) struct CorePool {
     aborted: std::sync::atomic::AtomicBool,
     retired: [std::sync::atomic::AtomicBool; MAX_LANES],
     init_failures: std::sync::atomic::AtomicUsize,
+    direct_clients: Mutex<Option<(i64, String, Vec<DirectWorkerClient>)>>,
     pub(super) cores: Arc<[Mutex<Option<TempCore>>; MAX_LANES]>,
 }
 
 impl CorePool {
+    pub(crate) fn take_direct_clients(
+        &self,
+        direct: &DirectRoute,
+        width: usize,
+    ) -> Result<Vec<DirectWorkerClient>> {
+        let mut cached = {
+            let mut slot = self
+                .direct_clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match slot.take() {
+                Some((port, secret, clients))
+                    if port == direct.mixed_port && secret == direct.secret =>
+                {
+                    clients
+                }
+                _ => Vec::new(),
+            }
+        };
+        if cached.len() < width {
+            let missing = width - cached.len();
+            cached.extend(direct.clients(missing, None)?);
+        }
+        Ok(cached)
+    }
+
+    pub(crate) fn put_direct_clients(
+        &self,
+        direct: &DirectRoute,
+        mut clients: Vec<DirectWorkerClient>,
+    ) {
+        if clients.is_empty() {
+            return;
+        }
+        let mut slot = self
+            .direct_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((port, secret, existing)) = slot.as_mut() {
+            if *port == direct.mixed_port && *secret == direct.secret {
+                existing.append(&mut clients);
+                return;
+            }
+        }
+        *slot = Some((direct.mixed_port, direct.secret.clone(), clients));
+    }
+
+    fn clear_direct_clients(&self) {
+        *self
+            .direct_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     pub(crate) fn primary_direct_route(&self) -> Result<Option<DirectRoute>> {
         let slot = self.get(0)?;
         let core = slot.as_ref().expect("active");
@@ -360,6 +415,9 @@ impl CorePool {
         self.retired[lane].store(true, std::sync::atomic::Ordering::Release);
     }
     pub(crate) fn close_lane(&self, lane: usize) {
+        if lane == 0 {
+            self.clear_direct_clients();
+        }
         close_shared_cores(&self.cores[lane..=lane]);
     }
     fn reusable(&self, lane: usize, profiles: &[Node]) -> bool {
@@ -408,6 +466,7 @@ impl CorePool {
             .is_some()
     }
     pub(crate) fn close_all(&self) {
+        self.clear_direct_clients();
         close_shared_cores(self.cores.as_ref());
         self.aborted.store(false, Ordering::Release);
         for flag in &self.retired {
@@ -440,6 +499,9 @@ impl CorePool {
         core.prepare_while(|| tun.ensure_active())?;
         tun.ensure_active()?;
         core.start()?;
+        if lane == 0 {
+            self.clear_direct_clients();
+        }
         slot.replace(core);
         if lane == 0 {
             self.aborted.store(false, Ordering::Release);
