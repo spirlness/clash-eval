@@ -2,6 +2,7 @@
 param(
     [ValidateSet('Fast','Offline','CI','Full','Bench','Live')][string]$Suite = 'Fast',
     [string]$Baseline,
+    [string]$BaselineHash,
     [string]$Mihomo = $env:CNODES_TEST_MIHOMO,
     [string]$CountryDb = $env:CNODES_TEST_COUNTRY_MMDB,
     [string]$ExitFixture,
@@ -108,6 +109,7 @@ try {
     if ($Suite -eq 'Live') {
         $liveArgs = @('-B','rust/test-support/live.py','--config',$Config,'--candidate-hash',$metadata.candidate)
         if ($Baseline) { $liveArgs += @('--baseline',$Baseline) }
+        if ($BaselineHash) { $liveArgs += @('--baseline-hash',$BaselineHash) }
         if ($ExitFixture) { $liveArgs += @('--exit-fixture',$ExitFixture) }
         Invoke-CheckedCommand python @('-B','rust/test-support/test_live.py')
         $metadata | ConvertTo-Json | Set-Content $report

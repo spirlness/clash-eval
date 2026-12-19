@@ -50,6 +50,18 @@ def sha(path):
         return digest.hexdigest()
 
 
+def verify_baseline(baseline, expected_hash=None):
+    expected = (
+        BASELINE_HASH if expected_hash is None else expected_hash.strip().lower()
+    )
+    require(
+        len(expected) == 64 and all(c in "0123456789abcdef" for c in expected),
+        "invalid baseline hash",
+    )
+    require(sha(baseline) == expected, "expected pinned dual-core baseline")
+    return expected
+
+
 def save(path, obj):
     path.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf8")
 
@@ -390,6 +402,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("config/settings.yaml"))
     parser.add_argument("--baseline", type=Path, default=HISTORY / "previous.exe")
+    parser.add_argument("--baseline-hash", default=None)
     parser.add_argument(
         "--exit-fixture", type=Path, default=HISTORY / "missing-fixture.json"
     )
@@ -437,7 +450,7 @@ def main():
         require(source_count >= 1, "expected at least 1 source")
     require(exe.is_file() and db.is_file(), "missing mihomo or database")
     require(sha(candidate) == args.candidate_hash.lower(), "wrong candidate")
-    require(sha(baseline) == BASELINE_HASH, "expected pinned dual-core baseline")
+    verify_baseline(baseline, args.baseline_hash)
     require(sha(args.exit_fixture) == EXIT_DIGEST, "expected pinned 21-node input")
     station = Workstation(cfg)
     require(

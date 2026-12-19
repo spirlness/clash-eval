@@ -364,7 +364,8 @@ fn reject_missing_config_invalid_workers_and_conflicting_modes() {
     assert!(!run(&["maintain", "--mode", "fastest"]).status.success());
     std::fs::create_dir(tmp.path().join("config")).unwrap();
     for invalid in [
-        "verify:\n  workers: 7",
+        "verify:\n  workers: 13",
+        "scan:\n  exit_workers: 13",
         "temp_core:\n  mixed_port: 9099",
         "network:\n  fetch_proxy_first: 'false'",
         "scan:\n  tcp_workers: -1",

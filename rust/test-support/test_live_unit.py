@@ -1,9 +1,10 @@
+import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from live import detect_fallback, select_fixed_sample
+from live import BASELINE_HASH, detect_fallback, select_fixed_sample, verify_baseline
 
 
 class LiveUnitTests(unittest.TestCase):
@@ -87,6 +88,32 @@ class LiveUnitTests(unittest.TestCase):
             self.assertTrue(
                 detect_fallback("maintain", folder, "辅助内核切换失败，交由主内核重试")
             )
+
+    def test_verify_baseline_default_and_explicit_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "baseline.exe"
+            content = b"fake-baseline-binary"
+            binary.write_bytes(content)
+            actual = hashlib.sha256(content).hexdigest()
+            self.assertNotEqual(actual, BASELINE_HASH)
+
+            with self.assertRaisesRegex(
+                ValueError, "expected pinned dual-core baseline"
+            ):
+                verify_baseline(binary)
+
+            self.assertEqual(verify_baseline(binary, actual), actual)
+            self.assertEqual(verify_baseline(binary, f"  {actual.upper()}  "), actual)
+
+            wrong = "0" * 64
+            with self.assertRaisesRegex(
+                ValueError, "expected pinned dual-core baseline"
+            ):
+                verify_baseline(binary, wrong)
+
+            for invalid in ("", "not-a-sha256", "a" * 63, "g" * 64):
+                with self.assertRaisesRegex(ValueError, "invalid baseline hash"):
+                    verify_baseline(binary, invalid)
 
 
 if __name__ == "__main__":

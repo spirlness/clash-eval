@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-19
+
 ### Added
 
 - 补充开源许可证与社区治理文档：`LICENSE`（MIT）、`SECURITY.md`、`CONTRIBUTING.md` 与 `CHANGELOG.md`。
@@ -23,10 +25,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 将 `temp_core.secret` 默认值由固定弱口令 `"x"` 改为空 `""`，未显式配置或设为 `"auto"` 时每次启动主/辅临时内核均动态生成独立的 32 位随机一次性密钥。
 - 将 `config/sources.txt` 中硬编码过期日期的链接替换为动态日期模板并消除无关冲突重名。
 - 补全 Rust workspace 与子 crate（`cnodes-core`、`cnodes-cli`）的包元数据与 README 徽章、合规免责声明。
-- 将 `rust/test-support/live.py` 中对源清单数量的固定 `77` 校验改为可选参数 `--expected-sources` 与 `--sources` 支持。
+- 将 `rust/test-support/live.py` 中对源清单数量的固定 `77` 校验改为可选参数 `--expected-sources` 与 `--sources` 支持，并新增可选 `--baseline-hash` 参数（默认保持原 `BASELINE_HASH`，`rust/check.ps1` 支持 `-BaselineHash` 透传）。
+- 优化 YAML 歧义值序列化回填逻辑、节点所有权复用、阶段计数、发布数据复用与地理查询缓存（R18–R21），并在 `docs/benchmarks/20261218-phase5-offline.md` 归档离线复验与性能对照数据。
+- 收紧 Release 工作流权限与发布校验：构建作业降为只读、校验标签与提交强绑定并在独立 `publish` 作业中复核标签与校验和后发布，不再覆盖既有 Release 资产（R08）。
+- 扩展高召回场景下 `exit` / `verify` 隔离内核并发上限至 `12`（默认仍保持 `6`，`--throughput` 提升为 `10`），并将多辅助临时内核改为并行冷启动、保持连续槽位映射与单核故障降级隔离。
 
 ### Fixed
 
+- 修复下发恢复前的事务归属校验缺陷，改为无副作用归属验证；新事务集中保存至统一目录并兼容旧版嵌套运行目录（R01–R02）。
+- 修复 Windows 计划任务管理风险：按配置安全重启订阅服务，并在注册或卸载失败时回滚任务与脚本（R03–R04）。
+- 修复 Windows 网卡枚举缓冲区对齐与重试安全问题，仅在返回 `NO_ERROR` 时遍历链表（R05）。
+- 修复中断取消信号未贯穿握手与复测队列的问题，确保取消后尽快终止剩余工作（R06）。
+- 统一域名解析安全策略，解析结果沿用公网地址限制（R07）。
+- 修复关闭鉴权时访问日志仍暴露历史令牌路径的问题（R09）。
+- 修复并发请求下 `auto` 令牌非原子初始化问题（R10）。
+- 修复直连节点重名冲突导致的误合并或统计偏差（R11）。
+- 修复交互菜单空回车误触发命令的问题，并新增手机端免下发续跑入口 `[8]`（R12–R13）。
+- 统一 `status --check` 退出码语义，并在维护恢复摘要中准确区分 `direct_prepare` 与 `direct_restore` 失败阶段（R14–R15）。
+- 修复 Windows TCP 并发预算与实例数指标不一致问题，并支持小数下载超时（R16–R17）。
+- 修复守护日志在备份文件已存在时的轮转问题与失败 DNS 缓存重试，完善 2 MiB 并发 GET/HEAD 响应一致性（R22、R24）。
+- 修复离线回放脚本失败时清理现场导致证据丢失的问题（R23）。
+- 修正 `docs/RUNBOOK.md` 中的高并发参数示例及配套架构、测试与安全文档说明。
 - 修复 Release 打包工作流遗漏 `start.cmd`、`rust/start.ps1`、`LICENSE`、`CHANGELOG.md` 与 `docs/SOURCES.md` 的问题。
 - 修复 Release 解压目录布局下 `cnodes.cmd` 与 `rust/start.ps1` 无法识别根目录 `cnodes.exe` 的问题。
 

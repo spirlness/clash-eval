@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-const MAX_LANES: usize = 6;
+const MAX_LANES: usize = 12;
 #[derive(Default)]
 pub(crate) struct CoreGuard {
     pub(crate) dns: net::DnsCache,
@@ -135,13 +135,18 @@ impl CoreGuard {
         reuse: bool,
     ) -> Result<Vec<reqwest::blocking::Client>> {
         let primary = make(self.get(0)?.as_ref().expect("active").mixed_port())?;
-        let mut clients = vec![primary];
-        for lane in 1..lanes(profiles.len(), limit) {
-            let result = if reuse && self.has_lane(lane) && !self.disabled(lane) {
+        let target = lanes(profiles.len(), limit);
+        self.collect_clients_with(
+            primary,
+            target,
+            tun,
+            |lane| reuse && self.has_lane(lane) && !self.disabled(lane),
+            |lane| {
                 let slot = self.get(lane)?;
                 let core = slot.as_ref().expect("active");
                 make(core.mixed_port())
-            } else {
+            },
+            |lane| {
                 self.start(lane, tun, || {
                     TempCore::isolated(cfg, profiles.to_vec(), run, lane)
                 })
@@ -153,16 +158,83 @@ impl CoreGuard {
                     }
                     make(core.mixed_port())
                 })
-            };
-            match result {
-                Ok(c) => clients.push(c),
-                Err(e) => {
-                    tun.ensure_active()?;
-                    close_shared_cores(&self.cores[lane..=lane]);
+            },
+            |lane| close_shared_cores(&self.cores[lane..=lane]),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_clients_with<C: Send>(
+        &self,
+        primary: C,
+        target: usize,
+        tun: &TunGuard,
+        can_reuse: impl Fn(usize) -> bool,
+        reuse_lane: impl Fn(usize) -> Result<C>,
+        start_lane: impl Fn(usize) -> Result<C> + Sync,
+        close_lane: impl Fn(usize),
+    ) -> Result<Vec<C>> {
+        let mut clients = vec![primary];
+        if target <= 1 {
+            return Ok(clients);
+        }
+        tun.ensure_active()?;
+        let mut outcomes: Vec<Option<Result<C>>> = (0..target).map(|_| None).collect();
+        let mut to_start = Vec::new();
+        for (lane, slot) in outcomes.iter_mut().enumerate().skip(1) {
+            if can_reuse(lane) {
+                *slot = Some(reuse_lane(lane));
+            } else {
+                to_start.push(lane);
+            }
+        }
+        if !to_start.is_empty() {
+            let started = std::thread::scope(|scope| {
+                let start_ref = &start_lane;
+                let handles: Vec<_> = to_start
+                    .iter()
+                    .copied()
+                    .map(|lane| (lane, scope.spawn(move || start_ref(lane))))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|(lane, handle)| {
+                        let res = handle
+                            .join()
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("辅助内核初始化线程异常")));
+                        (lane, res)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for (lane, res) in started {
+                outcomes[lane] = Some(res);
+            }
+        }
+        // 中断信号优先向上传播，绝不当作单辅助核初始化失败吞掉。
+        if let Err(err) = tun.ensure_active() {
+            for (lane, slot) in outcomes.into_iter().enumerate().skip(1) {
+                if slot.is_some() {
+                    close_lane(lane);
+                }
+            }
+            return Err(err);
+        }
+        // 按 lane 顺序合并，确保 clients[i] 与 cores.get(i) 严格对齐。
+        let mut degraded_at: Option<usize> = None;
+        for (lane, slot) in outcomes.into_iter().enumerate().skip(1) {
+            match slot.expect("lane outcome populated") {
+                Ok(client) if degraded_at.is_none() => clients.push(client),
+                Ok(_client) => {
+                    close_lane(lane);
+                }
+                Err(err) => {
+                    close_lane(lane);
                     self.init_failures
                         .fetch_add(1, std::sync::atomic::Ordering::Release);
-                    log(format!("辅助内核初始化失败，降级至 {lane} 个内核：{e}"));
-                    break;
+                    if degraded_at.is_none() {
+                        degraded_at = Some(lane);
+                        log(format!("辅助内核初始化失败，降级至 {lane} 个内核：{err}"));
+                    }
                 }
             }
         }
@@ -540,10 +612,92 @@ mod tests {
     #[test]
     fn limits() {
         assert_eq!(lanes(8, 6), 2);
+        assert_eq!(lanes(8, 10), 2);
         assert_eq!(lanes(55, 6), 6);
         assert_eq!(lanes(50, 1), 1);
         assert_eq!(lanes(1, 6), 1);
         assert_eq!(lanes(11, 6), 3);
+        assert_eq!(lanes(46, 10), 10);
+        assert_eq!(lanes(200, 10), 10);
+        assert_eq!(lanes(200, 12), 12);
+        assert_eq!(lanes(200, 99), MAX_LANES);
+    }
+
+    #[test]
+    fn collect_clients_starts_secondaries_in_parallel_and_preserves_alignment() {
+        let root = tempfile::tempdir().unwrap();
+        let mut data = crate::config::defaults();
+        data["network"]["bypass_mode"] = serde_json::json!("auto");
+        let cfg = Config {
+            data,
+            root: root.path().into(),
+            source: None,
+        };
+        let tun = TunGuard::new_bypass(&cfg).unwrap();
+        let cores = CoreGuard::default();
+        let barrier = std::sync::Barrier::new(5);
+        let closed = Mutex::new(Vec::new());
+        // 5 个新辅助核用 Barrier 同步：若非并行启动必然死锁。
+        let clients = cores
+            .collect_clients_with(
+                0usize,
+                6,
+                &tun,
+                |_| false,
+                Ok,
+                |lane| {
+                    barrier.wait();
+                    Ok(lane)
+                },
+                |lane| closed.lock().unwrap().push(lane),
+            )
+            .unwrap();
+        assert_eq!(clients, vec![0, 1, 2, 3, 4, 5]);
+        assert!(closed.lock().unwrap().is_empty());
+        assert_eq!(cores.init_failures(), 0);
+
+        // 部分失败（lane 2 失败）时保留连续对齐的 [0, 1]，关闭 lane >= 2 且仅对实际失败计数。
+        let closed = Mutex::new(Vec::new());
+        let clients = cores
+            .collect_clients_with(
+                0usize,
+                6,
+                &tun,
+                |lane| lane == 1,
+                Ok,
+                |lane| {
+                    if lane == 2 || lane == 4 {
+                        bail!("boom {lane}")
+                    }
+                    Ok(lane)
+                },
+                |lane| closed.lock().unwrap().push(lane),
+            )
+            .unwrap();
+        assert_eq!(clients, vec![0, 1]);
+        assert_eq!(*closed.lock().unwrap(), vec![2, 3, 4, 5]);
+        assert_eq!(cores.init_failures(), 2);
+
+        // 取消信号必须向上传播，不吞掉也不增加 init_failures。
+        cores.close_all();
+        let closed = Mutex::new(Vec::new());
+        tun.cancel();
+        let err = cores
+            .collect_clients_with(
+                0usize,
+                4,
+                &tun,
+                |_| false,
+                Ok,
+                |lane| {
+                    tun.ensure_active()?;
+                    Ok(lane)
+                },
+                |lane| closed.lock().unwrap().push(lane),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("已取消") || err.to_string().contains("中断"));
+        assert_eq!(cores.init_failures(), 0);
     }
     #[test]
     fn reclaims_late_jobs() {

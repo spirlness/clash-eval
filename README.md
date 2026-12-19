@@ -108,7 +108,7 @@ pool.json（全量）  new.json（相对 base 的新连接配置）
       │ scan        TUN 关闭 → 控制探测 → TCP → 临时内核握手/复测 → 并发查询出口
       ▼
 scan.json                     可用节点 + 延迟 + 真实出口
-      │ verify      TUN 关闭 → 最多六个独立内核验证 HTTPS，各内核逐节点切换
+      │ verify      TUN 关闭 → 默认最多 6 个隔离内核（最高可配 12 个，`--throughput` 使用 10 个）验证 HTTPS，各内核逐节点切换
       ▼
 verified.json                 只有 _https_ok=true 才允许下发
       ├─ build-pc    ──► 线上订阅 / profile / runtime（仅 --apply）
@@ -123,7 +123,7 @@ verified.json                 只有 _https_ok=true 才允许下发
 
 默认扫描会保留当前订阅里的有效候选，之后优先安排近期通过的连接配置，再按端点
 轮流选择候选。同端点的连接配置各自验证，延后的候选可用 `scan --all` 补测。
-出口探测默认最多使用六个隔离的临时内核。设 `scan.exit_workers: 1` 可减少内存占用。
+出口探测默认最多使用 6 个隔离的临时内核（最高可配 12 个，`--throughput` 使用 10 个）。设 `scan.exit_workers: 1` 可减少内存占用。
 阶段耗时、样本数量和日志位置见 [运维手册](docs/RUNBOOK.md#查看维护耗时)。
 
 所有源（包括 proxypool / 聚合项目）都只是**候选源**：它们自己的“可用”结论不参与

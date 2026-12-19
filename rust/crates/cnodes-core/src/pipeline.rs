@@ -26,6 +26,8 @@ impl Mode {
             cfg.data["scan"]["tcp_workers"] = 256.into();
             cfg.data["scan"]["handshake_workers"] = 96.into();
             cfg.data["scan"]["refine_workers"] = 32.into();
+            cfg.data["scan"]["exit_workers"] = 10.into();
+            cfg.data["verify"]["workers"] = 10.into();
             cfg.data["pc"]["recheck_workers"] = 10.into();
         }
         if let Some(bypass) = bypass {
@@ -134,7 +136,7 @@ fn execute(
     util::log(format!("=== 维护运行 {} ===", run.name()));
 
     if cp.throughput {
-        util::log("高并发调度：下载 24，TCP 256，握手 96，复测 32，电脑复核 10");
+        util::log("高并发调度：下载 24，TCP 256，握手 96，复测 32，出口 10，验证 10，电脑复核 10");
     }
     let mut summary = ops::RunSummary::new(&run, cp.apply);
     summary.preview = cp.preview;
@@ -364,6 +366,8 @@ mod tests {
             ("scan", "tcp_workers", 256),
             ("scan", "handshake_workers", 96),
             ("scan", "refine_workers", 32),
+            ("scan", "exit_workers", 10),
+            ("verify", "workers", 10),
             ("pc", "recheck_workers", 10),
         ] {
             assert_eq!(tuned.data[section][key], value);

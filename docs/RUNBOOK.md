@@ -50,7 +50,7 @@ $run = '<fetch 输出中的运行目录名称>'
 用于测试已选端点的其他配置。其余候选按日期轮换，日志会报告本轮延后的数量。
 补测某轮全部候选时可用 `scan --run $run --all`，按国家补测可叠加 `--country`。
 
-出口探测默认最多用最多六个隔离的临时内核分担任务，仅一个候选可用时沿用主内核。
+出口探测默认最多用六个隔离的临时内核分担任务（最高可配 12 个，`--throughput` 使用 10 个），仅一个候选可用时沿用主内核。
 需要降低内存占用时，在 `config/settings.yaml` 中设置 `scan.exit_workers: 1`。
 
 常规 `verify` 按 `verify.require` 并发请求当前节点的站点，等全部返回后才切换节点。
@@ -349,7 +349,7 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 | `network.control_target` / `network.control_min_ms` | `1.2.3.4:443` / `1500` | 控制探测目标与阈值 |
 | `network.bypass_mode` / `network.bind_interface` / `network.bind_ip` | `disable_tun` / 空 / 空 | 免关 TUN 旁路测速策略（`disable_tun`/`auto`/`interface`/`process`）与物理网卡名/绑定 IPv4 |
 | `fetch.backoff` | `false` | 连续失败源临时退避 |
-| `verify.workers` | `6` | 验证内核上限，1 到 6 |
+| `verify.workers` | `6` | 验证内核上限，1 到 12（`--throughput` 使用 10） |
 | `verify.retry_transport` | `true` | 必需站点仅出现传输故障时完整复试一次 |
 | `pc.recheck_workers` | `4` | 下发复核并发数，1 到 16 |
 | `fetch.workers` / `fetch.timeout` | `6` / `30` | 源下载并发与超时（秒，允许正小数） |
@@ -358,7 +358,7 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 | `scan.tcp_workers` / `scan.tcp_timeout` | `200` / `2.2` | TCP 探测并发与超时 |
 | `scan.handshake_workers` / `scan.refine_workers` | `80` / `24` | 握手与复测并发 |
 | `scan.retry_exit` | `true` | 复查未知出口，使用新连接，不覆盖已成功的结果 |
-| `scan.exit_workers` | `6` | 出口探测并行内核上限，1 到 6，辅助内核失败时退回可用内核 |
+| `scan.exit_workers` | `6` | 出口探测并行内核上限，1 到 12（`--throughput` 使用 10），辅助内核失败时退回可用内核 |
 | `scan.delay_timeout` / `scan.refine_rounds` | `6000` / `2` | 单轮延迟超时与复测轮数 |
 | `verify.max_ms` / `verify.top_extra` | `4000` / `14` | `max_ms` 是地区样本延迟上限；`top_extra` 额外抽样数（UDP 与最快补充不受 `max_ms` 限制） |
 | `verify.require` | `{gstatic: 204, google: 204, cf: 200}` | 常规请求列表和判定门槛。可加入 github。未知站点和非法状态码直接报错 |
@@ -427,7 +427,7 @@ doctor 只读检查配置路径、端口、控制器、恢复事务及手机订�
 
 ## 高并发维护
 
-`maintain --throughput` 仅在本次维护调整下列五项。默认仍使用本机配置。原运行的检查点会保存此选项，续跑时自动恢复。
+`maintain --throughput` 仅在本次维护调整下列七项。默认仍使用本机配置。原运行的检查点会保存此选项，续跑时自动恢复。
 
 | 配置 | 高并发模式 |
 | --- | ---: |
@@ -435,17 +435,19 @@ doctor 只读检查配置路径、端口、控制器、恢复事务及手机订�
 | scan.tcp_workers | 256 |
 | scan.handshake_workers | 96 |
 | scan.refine_workers | 32 |
+| scan.exit_workers | 10 |
+| verify.workers | 10 |
 | pc.recheck_workers | 10 |
 
 使用 `maintain --throughput --preview` 可预览。正常维护会发布手机订阅，另加 `--apply` 才会正式下发电脑。
 Windows 的 TCP 在途上限取配置和 256 中的较小值，低并发配置同样生效。握手并发按两个实例的合计值控制。样本不少于 400 且并发允许时，双实例平分预算，单实例最多分到 96 个名额。辅助实例启动失败时回到单实例配置。扫描指标的 `*_workers_configured` 表示配置值，`tcp_workers` 和 `handshake_workers` 表示有效额度，`handshake_peak` 是实测最忙时同时进行的首轮握手任务数。
 
 以上并发数覆盖对应本机值，不改变扫描预算、站点规则、探测超时或复核轮数。已有自定义并发限制的机器应先评估内存与带宽。
-验证和出口内核上限仍分别受 verify.workers 和 scan.exit_workers 控制。
+多个辅助内核会并行冷启动，单辅助核失败时按连续健康槽位降级。
 
 ## 完整维护验收
 
-常规日常模式保留 6144 份扫描预算，scan.exit_workers 和 verify.workers 分别限制出口和验证并行内核数，范围为 1 到 6。
+常规日常模式保留 6144 份扫描预算，scan.exit_workers 和 verify.workers 分别限制出口和验证并行内核数，范围为 1 到 12（默认 6，`--throughput` 使用 10）。
 单节点只启动一个内核。其余按每五份配置一个内核向上取整，至少两个，再受配置上限约束。
 每个内核独立切换 GLOBAL，当前节点所有请求和必要的重试结束后才能处理下一个节点。
 只有必需站点失败全部属于传输错误时才重试一次，复试覆盖整组结果，非预期 HTTP 状态码不会触发重试。
