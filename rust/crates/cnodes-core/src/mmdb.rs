@@ -93,8 +93,8 @@ fn normalize_country_code(code: &str) -> Option<String> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod testing {
+#[doc(hidden)]
+pub mod testing {
     //! 测试夹具：手工编码满足 `maxminddb` 元数据校验的微型 MMDB 字节流。
 
     use std::net::Ipv4Addr;
@@ -104,7 +104,10 @@ pub(crate) mod testing {
     /// 搜索树与数据区之间的零分隔区长度。
     const DATA_SEPARATOR_BYTES: usize = 16;
     /// 一条 `/32` 路径正好消耗 32 位，因此逐位建 32 个节点。
+    #[cfg(test)]
     pub(crate) const PATH_NODE_COUNT: usize = 32;
+    #[cfg(not(test))]
+    const PATH_NODE_COUNT: usize = 32;
 
     /// 控制字节（类型 + 长度）；类型号大于 7 时追加扩展字节。
     fn encode_ctrl(type_num: usize, size: usize) -> Vec<u8> {
@@ -145,6 +148,7 @@ pub(crate) mod testing {
     }
 
     /// Boolean 没有负载字节，值直接写进长度字段。
+    #[cfg(test)]
     pub(crate) fn encode_bool(value: bool) -> Vec<u8> {
         encode_ctrl(14, usize::from(value))
     }
@@ -159,6 +163,7 @@ pub(crate) mod testing {
     }
 
     /// 1 字节负载的指针（目标偏移必须小于 2048）。
+    #[cfg(test)]
     pub(crate) fn encode_pointer(target: usize) -> Vec<u8> {
         assert!(target < 2048, "测试指针只覆盖 1 字节负载形式");
         vec![
@@ -229,8 +234,16 @@ pub(crate) mod testing {
     }
 
     /// 仅用于「文件是否合法」判定的最小库：单节点、两个记录都未命中、数据区为空。
-    pub(crate) fn minimal_database() -> Vec<u8> {
+    pub fn minimal_database() -> Vec<u8> {
         assemble(&[0, 0, 1, 0, 0, 1], &[], 1)
+    }
+
+    /// 仅匹配单个 IPv4 地址并返回指定 `country.iso_code` 的最小合法库。
+    pub fn single_ipv4_country_database(target: Ipv4Addr, country: &str) -> Vec<u8> {
+        let data = encode_map(&[("country", encode_map(&[("iso_code", encode_str(country))]))]);
+        let ptr = record_pointer(PATH_NODE_COUNT, 0);
+        let tree = ipv4_tree(target, ptr);
+        assemble(&tree, &data, PATH_NODE_COUNT)
     }
 }
 

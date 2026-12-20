@@ -26,21 +26,12 @@ pub(crate) struct DirectRoute {
 
 impl DirectRoute {
     // Build independent clients in parallel. Never share an authentication slot between workers.
-    pub(crate) fn clients(
-        &self,
-        width: usize,
-        user_agent: Option<&str>,
-    ) -> Result<Vec<DirectWorkerClient>> {
+    pub(crate) fn clients(&self, width: usize) -> Result<Vec<DirectWorkerClient>> {
         use rayon::prelude::*;
         (0..width)
             .into_par_iter()
             .map(|_| {
-                DirectWorkerClient::new(
-                    self.mixed_port,
-                    &self.secret,
-                    Duration::from_secs(12),
-                    user_agent,
-                )
+                DirectWorkerClient::new(self.mixed_port, &self.secret, Duration::from_secs(12))
             })
             .collect()
     }
@@ -57,7 +48,7 @@ impl DirectRoute {
 ///
 /// 通过 `reqwest::Proxy::custom` 在每次建连前读取当前节点的代理凭据，
 /// 避免逐节点重建 tokio runtime 与 rustls 根证书池；
-/// 未调用 `select` 时默认返回无凭据的本地代理地址（fail-closed，触发 407，绝不直连外网）。
+/// 未调用 `select` 或已 `clear` 时默认返回无凭据的本地代理地址（fail-closed，触发 407，绝不直连外网）。
 pub(crate) struct DirectWorkerClient {
     base: reqwest::Url,
     secret: String,
@@ -66,31 +57,24 @@ pub(crate) struct DirectWorkerClient {
 }
 
 impl DirectWorkerClient {
-    pub(crate) fn new(
-        mixed_port: i64,
-        secret: &str,
-        timeout: Duration,
-        user_agent: Option<&str>,
-    ) -> Result<Self> {
+    pub(crate) fn new(mixed_port: i64, secret: &str, timeout: Duration) -> Result<Self> {
         let base = reqwest::Url::parse(&format!("http://127.0.0.1:{mixed_port}"))?;
         let current = Arc::new(RwLock::new(base.clone()));
         let slot = Arc::clone(&current);
         let proxy = reqwest::Proxy::custom(move |_| {
             Some(slot.read().unwrap_or_else(|e| e.into_inner()).clone())
         });
-        let mut builder = reqwest::blocking::Client::builder()
+        let client = reqwest::blocking::Client::builder()
             .no_proxy()
             .proxy(proxy)
             .timeout(timeout)
-            .pool_max_idle_per_host(0);
-        if let Some(ua) = user_agent {
-            builder = builder.user_agent(ua);
-        }
+            .pool_max_idle_per_host(0)
+            .build()?;
         Ok(Self {
             base,
             secret: secret.to_string(),
             current,
-            client: builder.build()?,
+            client,
         })
     }
 
@@ -104,8 +88,25 @@ impl DirectWorkerClient {
         Ok(())
     }
 
+    /// 清除当前节点凭据，恢复为无凭据本地代理（fail-closed，返回 407）。
+    pub(crate) fn clear(&self) {
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = self.base.clone();
+    }
+
     pub(crate) fn client(&self) -> &reqwest::blocking::Client {
         &self.client
+    }
+}
+
+struct DirectClientCache {
+    mixed_port: i64,
+    secret: String,
+    clients: Vec<DirectWorkerClient>,
+}
+
+impl DirectClientCache {
+    fn matches(&self, direct: &DirectRoute) -> bool {
+        self.mixed_port == direct.mixed_port && self.secret == direct.secret
     }
 }
 
@@ -177,6 +178,9 @@ impl ProbeStats {
         self.clear_counters(planned);
         self.direct_mode.store(true, Ordering::Relaxed);
     }
+    pub(crate) fn set_planned(&self, planned: usize) {
+        self.planned.store(planned, Ordering::Relaxed);
+    }
     pub(crate) fn mark_direct_worker(&self, index: usize) {
         self.direct_working
             .fetch_or(1u64 << index, Ordering::Relaxed);
@@ -227,11 +231,21 @@ pub(crate) struct CorePool {
     aborted: std::sync::atomic::AtomicBool,
     retired: [std::sync::atomic::AtomicBool; MAX_LANES],
     init_failures: std::sync::atomic::AtomicUsize,
-    direct_clients: Mutex<Option<(i64, String, Vec<DirectWorkerClient>)>>,
+    direct_clients: Mutex<Option<DirectClientCache>>,
     pub(super) cores: Arc<[Mutex<Option<TempCore>>; MAX_LANES]>,
 }
 
 impl CorePool {
+    pub(crate) fn clear_retired_lanes(&self) {
+        for flag in &self.retired[1..] {
+            flag.store(false, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn set_direct_planned(&self, planned: usize) {
+        self.stats.set_planned(planned);
+    }
+
     pub(crate) fn take_direct_clients(
         &self,
         direct: &DirectRoute,
@@ -243,17 +257,16 @@ impl CorePool {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match slot.take() {
-                Some((port, secret, clients))
-                    if port == direct.mixed_port && secret == direct.secret =>
-                {
-                    clients
-                }
+                Some(cache) if cache.matches(direct) => cache.clients,
                 _ => Vec::new(),
             }
         };
+        for client in &cached {
+            client.clear();
+        }
         if cached.len() < width {
             let missing = width - cached.len();
-            cached.extend(direct.clients(missing, None)?);
+            cached.extend(direct.clients(missing)?);
         }
         Ok(cached)
     }
@@ -266,17 +279,24 @@ impl CorePool {
         if clients.is_empty() {
             return;
         }
+        for client in &clients {
+            client.clear();
+        }
         let mut slot = self
             .direct_clients
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((port, secret, existing)) = slot.as_mut() {
-            if *port == direct.mixed_port && *secret == direct.secret {
-                existing.append(&mut clients);
+        if let Some(existing) = slot.as_mut() {
+            if existing.matches(direct) {
+                existing.clients.append(&mut clients);
                 return;
             }
         }
-        *slot = Some((direct.mixed_port, direct.secret.clone(), clients));
+        *slot = Some(DirectClientCache {
+            mixed_port: direct.mixed_port,
+            secret: direct.secret.clone(),
+            clients,
+        });
     }
 
     fn clear_direct_clients(&self) {
@@ -939,7 +959,7 @@ mod tests {
         });
 
         let worker =
-            DirectWorkerClient::new(i64::from(port), "pw", Duration::from_secs(3), None).unwrap();
+            DirectWorkerClient::new(i64::from(port), "pw", Duration::from_secs(3)).unwrap();
         // 1) 未调用 select 时仍命中本地代理且不携带凭据（fail-closed）
         let r0 = worker
             .client()
@@ -984,5 +1004,72 @@ mod tests {
         assert_eq!(metrics["planned_lanes"], 64);
         assert_eq!(metrics["working_lanes"], 64);
         assert_eq!(metrics["switches"], 0);
+    }
+
+    #[test]
+    fn direct_client_cache_clears_credentials_on_reuse() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = i64::from(listener.local_addr().unwrap().port());
+        let captured = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen = Arc::clone(&captured);
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut auth = None;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("proxy-authorization") {
+                            auth = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                seen.lock().unwrap().push(auth);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let route = DirectRoute {
+            mixed_port: port,
+            secret: "pw".to_string(),
+            users: Arc::new(HashMap::new()),
+            control: crate::core::CoreClient::test_handle(port),
+        };
+        let pool = CorePool::default();
+        let clients = pool.take_direct_clients(&route, 1).unwrap();
+        clients[0].select("u0001").unwrap();
+        let r1 = clients[0]
+            .client()
+            .get("http://example.invalid/1")
+            .send()
+            .unwrap();
+        assert_eq!(r1.status().as_u16(), 407);
+
+        pool.put_direct_clients(&route, clients);
+        let reused = pool.take_direct_clients(&route, 1).unwrap();
+        let r2 = reused[0]
+            .client()
+            .get("http://example.invalid/2")
+            .send()
+            .unwrap();
+        assert_eq!(r2.status().as_u16(), 407);
+
+        server.join().unwrap();
+        let auths = captured.lock().unwrap();
+        assert_eq!(auths.len(), 2);
+        assert_eq!(auths[0].as_deref(), Some("Basic dTAwMDE6cHc="));
+        assert_eq!(auths[1], None);
     }
 }

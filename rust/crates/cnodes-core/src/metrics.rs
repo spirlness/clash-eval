@@ -74,6 +74,25 @@ fn stage(run: &Run, name: &str) -> Result<Value> {
     {
         result["routing_mode"] = json!(mode);
     }
+    if let Some(errors) = v["transport_errors"].as_object() {
+        let mut filtered = serde_json::Map::new();
+        for (key, value) in errors {
+            if let (Some((site, kind)), Some(count)) = (key.split_once('/'), value.as_u64()) {
+                if count > 0
+                    && matches!(site, "gstatic" | "google" | "cf" | "github")
+                    && matches!(
+                        kind,
+                        "TimeoutError" | "ConnectionResetError" | "URLError" | "unknown"
+                    )
+                {
+                    filtered.insert(key.clone(), json!(count));
+                }
+            }
+        }
+        if !filtered.is_empty() {
+            result["transport_errors"] = Value::Object(filtered);
+        }
+    }
     for k in ["latency_ms", "handshake_latency_ms"] {
         if v[k].is_object() {
             result[k] = numeric(&v[k], "count p50 p90 p95 p99");
@@ -282,7 +301,17 @@ mod tests {
         .unwrap();
         util::write_json(
             &run.file("verify-metrics.json"),
-            &json!({"routing_mode":"LEAK-SECRET","cores":1}),
+            &json!({
+                "routing_mode":"LEAK-SECRET",
+                "cores":1,
+                "transport_errors":{
+                    "cf/TimeoutError":2,
+                    "google/URLError":1,
+                    "cf/LEAK-SECRET":9,
+                    "evil.example/URLError":3,
+                    "gstatic/URLError":"not-a-number"
+                }
+            }),
         )
         .unwrap();
         let out = snapshot(&run).unwrap();
@@ -290,6 +319,11 @@ mod tests {
         assert_eq!(out["scan"]["exit_concurrency"], 24);
         assert!(out["verify"].get("routing_mode").is_none());
         assert_eq!(out["verify"]["cores"], 1);
+        assert_eq!(
+            out["verify"]["transport_errors"],
+            json!({"cf/TimeoutError":2,"google/URLError":1})
+        );
         assert!(!out.to_string().contains("LEAK-SECRET"));
+        assert!(!out.to_string().contains("evil.example"));
     }
 }

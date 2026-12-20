@@ -381,10 +381,7 @@ pub fn validate_bypass_mode(mode: &str) -> Result<()> {
 }
 
 pub fn validate_routing_mode(mode: &str) -> Result<()> {
-    match mode.trim().to_ascii_lowercase().as_str() {
-        "auto" | "direct" | "global" => Ok(()),
-        _ => bail!("temp_core.routing_mode 仅支持 auto、direct、global"),
-    }
+    crate::core::RoutingMode::parse(mode).map(drop)
 }
 
 pub fn validate(cfg: &Config) -> Result<()> {

@@ -170,7 +170,15 @@ pub(super) fn probe_exits(
     nodes: &mut [Node],
     mut early: EarlyExits,
 ) -> Result<usize> {
+    // 清理握手辅助核（slot 1）可能遗留的退役标记，避免污染出口阶段的 switch_failures。
+    cores.clear_retired_lanes();
     if nodes.is_empty() {
+        if !early.clients.is_empty() {
+            if let Some(direct) = cores.primary_direct_route()? {
+                cores.put_direct_clients(&direct, early.clients);
+            }
+            cores.set_direct_planned(0);
+        }
         return Ok(0);
     }
     if let Some(direct) = cores.primary_direct_route()? {
@@ -184,6 +192,7 @@ pub(super) fn probe_exits(
             cores.begin_direct(workers);
             cores.take_direct_clients(&direct, workers)?
         } else {
+            cores.set_direct_planned(workers);
             early.clients
         };
         let mut pending = Vec::new();

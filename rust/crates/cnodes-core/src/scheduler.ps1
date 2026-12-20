@@ -21,6 +21,19 @@ function Test-ScriptMatch($actual, $item) {
     return $false
 }
 
+function Test-VbsMatch($actual) {
+    $norm = Normalize-Eol $actual
+    if ($norm -ceq (Normalize-Eol $plan.vbs_text)) {
+        return $true
+    }
+    if ($plan.legacy_vbs_texts) {
+        foreach ($legacy in $plan.legacy_vbs_texts) {
+            if ($norm -ceq (Normalize-Eol $legacy)) { return $true }
+        }
+    }
+    return $false
+}
+
 function Get-OwnedTask($item) {
     # Only the root folder is used by this installer. Enumeration errors are fatal.
     $tasks = @(Get-ScheduledTask | Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq $item.name })
@@ -163,29 +176,34 @@ function Get-AliveSnapshotEntries($snapshot) {
     return @($alive)
 }
 
+function Stop-VerifiedProcess($entry) {
+    # Use Process.Kill() directly: Stop-Process in Windows PowerShell 5.1 can fail with
+    # AccessDenied when opening a Limited scheduled-task child process for termination.
+    try {
+        $proc = [Diagnostics.Process]::GetProcessById($entry.ProcessId)
+        try {
+            # CIM CreationDate is microsecond-truncated while Process.StartTime keeps 100ns ticks;
+            # allow a tight 10ms tolerance to avoid false mismatches while still rejecting PID reuse.
+            $delta = [Math]::Abs(($proc.StartTime.ToUniversalTime() - $entry.CreationDate.ToUniversalTime()).TotalMilliseconds)
+            if ($delta -lt 10) {
+                $proc.Kill()
+            }
+        } finally {
+            $proc.Dispose()
+        }
+    } catch {
+        # Never fall back to unverified Stop-Process: if the process exited or the PID was reused
+        # by a higher-privilege process, defer to the exact CIM (ProcessId + CreationDate) poll below.
+    }
+}
+
 function Stop-ProcessTreeResiduals($snapshot) {
     $items = @($snapshot)
     if (!$items.Count) { return }
     $alive = @(Get-AliveSnapshotEntries $items)
     if (!$alive.Count) { return }
     foreach ($entry in $alive) {
-        # Use Process.Kill() directly: Stop-Process in Windows PowerShell 5.1 can fail with
-        # AccessDenied when opening a Limited scheduled-task child process for termination.
-        try {
-            $proc = [Diagnostics.Process]::GetProcessById($entry.ProcessId)
-            try {
-                # CIM CreationDate is microsecond-truncated while Process.StartTime keeps 100ns ticks;
-                # allow a tight 10ms tolerance to avoid false mismatches while still rejecting PID reuse.
-                $delta = [Math]::Abs(($proc.StartTime.ToUniversalTime() - $entry.CreationDate.ToUniversalTime()).TotalMilliseconds)
-                if ($delta -lt 10) {
-                    $proc.Kill()
-                }
-            } finally {
-                $proc.Dispose()
-            }
-        } catch {
-            Stop-Process -Id $entry.ProcessId -Force -ErrorAction SilentlyContinue
-        }
+        Stop-VerifiedProcess $entry
     }
     for ($i = 0; $i -lt 20; $i++) {
         $alive = @(Get-AliveSnapshotEntries $items)
@@ -200,14 +218,16 @@ if (Test-Path -LiteralPath $plan.vbs_path -ErrorAction Stop) {
     $vbsFile = Get-Item -LiteralPath $plan.vbs_path -Force
     if ($vbsFile.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '拒绝操作链接脚本' }
     $vbsOld = [IO.File]::ReadAllText($plan.vbs_path, $utf8)
-    if ((Normalize-Eol $vbsOld) -cne (Normalize-Eol $plan.vbs_text)) {
+    if (!(Test-VbsMatch $vbsOld)) {
         throw ('静默脚本不属于当前配置或已修改 ' + $plan.vbs_path)
     }
 }
 
 $old = @{}
+$anyTask = $false
 foreach ($item in $plan.items) {
     $task = Get-OwnedTask $item
+    if ($task) { $anyTask = $true }
     $text = $null
     if (Test-Path -LiteralPath $item.path -ErrorAction Stop) {
         $file = Get-Item -LiteralPath $item.path -Force
@@ -219,7 +239,17 @@ foreach ($item in $plan.items) {
         if (!$task) { throw ('存在未关联的脚本，请先检查 ' + $item.path) }
     }
     if ($plan.mode -eq 'restart') {
-        if (!$task) { 'missing'; return }
+        if (!$task) {
+            if ($vbsOld) {
+                $otherTask = $false
+                foreach ($taskName in @($plan.all_task_names)) {
+                    $hits = @(Get-ScheduledTask | Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq $taskName })
+                    if ($hits.Count -gt 0) { $otherTask = $true; break }
+                }
+                if (!$otherTask) { throw ('存在未关联的静默脚本，请先检查 ' + $plan.vbs_path) }
+            }
+            'missing'; return
+        }
         if (!$text) { throw '服务脚本缺失，请先重新安装' }
         if (@($task.Actions)[0].Execute -eq 'wscript.exe' -and !$vbsOld) {
             throw '静默脚本缺失，请先重新安装'
@@ -246,6 +276,9 @@ foreach ($item in $plan.items) {
         if (!$xml) { throw '无法备份已有计划任务' }
     }
     $old[$item.name] = @{xml=$xml; text=$text}
+}
+if ($vbsOld -and !$anyTask) {
+    throw ('存在未关联的静默脚本，请先检查 ' + $plan.vbs_path)
 }
 
 $changed = @()

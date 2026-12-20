@@ -214,92 +214,15 @@ fn port_open_detects_listening_socket() {
 
 #[test]
 fn geo_run_queries_offline_mmdb_without_network() {
-    fn encode_ctrl(type_num: usize, size: usize) -> Vec<u8> {
-        let mut out = Vec::new();
-        let (base_type, ext) = if type_num <= 7 {
-            (type_num as u8, None)
-        } else {
-            (0u8, Some((type_num - 7) as u8))
-        };
-        out.push((base_type << 5) | (size as u8));
-        if let Some(e) = ext {
-            out.push(e);
-        }
-        out
-    }
-    fn encode_str(s: &str) -> Vec<u8> {
-        let mut out = encode_ctrl(2, s.len());
-        out.extend_from_slice(s.as_bytes());
-        out
-    }
-    fn encode_uint(type_num: usize, val: u64) -> Vec<u8> {
-        let bytes = val.to_be_bytes();
-        let first_nz = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
-        let payload = &bytes[first_nz..];
-        let mut out = encode_ctrl(type_num, payload.len());
-        out.extend_from_slice(payload);
-        out
-    }
-
     let (dir, run) = temp_run();
     let cfg = test_config(dir.path());
     std::fs::create_dir_all(dir.path().join("coretest")).unwrap();
 
-    // 合成最小 IPv4 MMDB：仅 1.2.3.4 -> HK
-    let bits = u32::from(std::net::Ipv4Addr::new(1, 2, 3, 4));
-    let node_count = 32usize;
-    let mut tree = Vec::with_capacity(node_count * 6);
-    for depth in 0..32 {
-        let bit = ((bits >> (31 - depth)) & 1) as usize;
-        let next = if depth == 31 {
-            node_count + 16
-        } else {
-            depth + 1
-        };
-        let left = if bit == 0 { next } else { node_count };
-        let right = if bit == 1 { next } else { node_count };
-        tree.extend_from_slice(&[
-            ((left >> 16) & 0xff) as u8,
-            ((left >> 8) & 0xff) as u8,
-            (left & 0xff) as u8,
-            ((right >> 16) & 0xff) as u8,
-            ((right >> 8) & 0xff) as u8,
-            (right & 0xff) as u8,
-        ]);
-    }
-    let mut data = Vec::new();
-    data.extend_from_slice(&encode_ctrl(7, 1));
-    data.extend_from_slice(&encode_str("country"));
-    data.extend_from_slice(&encode_ctrl(7, 1));
-    data.extend_from_slice(&encode_str("iso_code"));
-    data.extend_from_slice(&encode_str("HK"));
-    let mut meta = Vec::new();
-    // 元数据字段与数值类型必须齐全且精确（uint16 / uint32 / uint64），否则 maxminddb 判非法。
-    meta.extend_from_slice(&encode_ctrl(7, 8));
-    meta.extend_from_slice(&encode_str("binary_format_major_version"));
-    meta.extend_from_slice(&encode_uint(5, 2));
-    meta.extend_from_slice(&encode_str("binary_format_minor_version"));
-    meta.extend_from_slice(&encode_uint(5, 0));
-    meta.extend_from_slice(&encode_str("build_epoch"));
-    meta.extend_from_slice(&encode_uint(9, 1));
-    meta.extend_from_slice(&encode_str("database_type"));
-    meta.extend_from_slice(&encode_str("GeoLite2-Country"));
-    meta.extend_from_slice(&encode_str("description"));
-    meta.extend_from_slice(&encode_ctrl(7, 1));
-    meta.extend_from_slice(&encode_str("en"));
-    meta.extend_from_slice(&encode_str("synthetic test database"));
-    meta.extend_from_slice(&encode_str("node_count"));
-    meta.extend_from_slice(&encode_uint(6, node_count as u64));
-    meta.extend_from_slice(&encode_str("record_size"));
-    meta.extend_from_slice(&encode_uint(5, 24));
-    meta.extend_from_slice(&encode_str("ip_version"));
-    meta.extend_from_slice(&encode_uint(5, 4));
-    let mut mmdb = Vec::new();
-    mmdb.extend_from_slice(&tree);
-    mmdb.extend_from_slice(&[0u8; 16]);
-    mmdb.extend_from_slice(&data);
-    mmdb.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
-    mmdb.extend_from_slice(&meta);
+    // 合成仅匹配 1.2.3.4 -> HK 的合法 Country.mmdb（复用 mmdb::testing 夹具）。
+    let mmdb = cnodes_core::mmdb::testing::single_ipv4_country_database(
+        std::net::Ipv4Addr::new(1, 2, 3, 4),
+        "HK",
+    );
     std::fs::write(dir.path().join("coretest/Country.mmdb"), mmdb).unwrap();
 
     let pool = json!([

@@ -112,6 +112,35 @@ fn try_start_handshake_lane<'a>(
     }
 }
 
+struct DelayDispatcher<'a> {
+    primary: &'a crate::core::CoreClient,
+    secondary: Option<&'a crate::core::CoreClient>,
+    core_guard: &'a CorePool,
+    tun: &'a TunGuard,
+    delay_timeout: u64,
+}
+
+impl DelayDispatcher<'_> {
+    fn delay(&self, shard: usize, name: &str, rounds: usize) -> Result<(Vec<i64>, i64)> {
+        let measure = |core: &crate::core::CoreClient| {
+            core.delay(name, rounds, self.delay_timeout, || !self.tun.cancelled())
+        };
+        if let Some(aux) = self
+            .secondary
+            .filter(|_| shard == 1 && !self.core_guard.disabled(1))
+        {
+            match measure(aux) {
+                Ok(value) => return Ok(value),
+                Err(_) => {
+                    self.tun.ensure_active()?;
+                    self.core_guard.disable(1);
+                }
+            }
+        }
+        measure(self.primary)
+    }
+}
+
 pub(super) fn measure(
     cfg: &Config,
     run: &Run,
@@ -154,6 +183,13 @@ pub(super) fn measure(
         .as_ref()
         .map(|_| core_guard.get(1).map(|s| s.as_ref().unwrap().control()))
         .transpose()?;
+    let dispatcher = DelayDispatcher {
+        primary: &primary,
+        secondary: secondary.as_ref(),
+        core_guard,
+        tun,
+        delay_timeout,
+    };
     // Reverse dispatch per shard. An idle worker may take a completed node for
     // refinement, never creating a second pool on top of the handshake budget.
     let pool = rayon::ThreadPoolBuilder::new()
@@ -202,24 +238,7 @@ pub(super) fn measure(
                 active.fetch_add(1, Ordering::Relaxed) + 1,
                 Ordering::Relaxed,
             );
-            let probe = || {
-                let measure = |core: &crate::core::CoreClient| {
-                    core.delay(&name, 1, delay_timeout, || !tun.cancelled())
-                };
-                if let Some(aux) = secondary
-                    .as_ref()
-                    .filter(|_| shard == 1 && !core_guard.disabled(1))
-                {
-                    match measure(aux) {
-                        Ok(value) => return Ok(value),
-                        Err(_) => {
-                            tun.ensure_active()?;
-                            core_guard.disable(1);
-                        }
-                    }
-                }
-                measure(&primary)
-            };
+            let probe = || dispatcher.delay(shard, &name, 1);
             let (first, best) = retry_recent(node, recent, probe, &retries, &recovered)?;
             active.fetch_sub(1, Ordering::Relaxed);
             last_first.fetch_max(started.elapsed().as_millis() as usize, Ordering::Relaxed);
@@ -303,24 +322,7 @@ pub(super) fn measure(
                 overlap.fetch_add(1, Ordering::Relaxed);
             }
             let sample_name = node_name(&sample.node);
-            let refine_res = (|| -> Result<(Vec<i64>, i64)> {
-                let measure = |core: &crate::core::CoreClient| {
-                    core.delay(&sample_name, rounds, delay_timeout, || !tun.cancelled())
-                };
-                if let Some(aux) = secondary
-                    .as_ref()
-                    .filter(|_| item_shard == 1 && !core_guard.disabled(1))
-                {
-                    match measure(aux) {
-                        Ok(value) => return Ok(value),
-                        Err(_) => {
-                            tun.ensure_active()?;
-                            core_guard.disable(1);
-                        }
-                    }
-                }
-                measure(&primary)
-            })();
+            let refine_res = dispatcher.delay(item_shard, &sample_name, rounds);
             {
                 let mut state = refine_state.lock().unwrap_or_else(|e| e.into_inner());
                 state.refining -= 1;

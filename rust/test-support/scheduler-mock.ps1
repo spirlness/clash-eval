@@ -35,12 +35,16 @@ function Get-CimInstance {
     }
     throw ('unexpected Get-CimInstance ' + $ClassName)
 }
-function Stop-Process {
-    param([int]$Id, [switch]$Force, [string]$ErrorAction)
-    $script:mockKilled.Add($Id)
-    if ($Id -eq $script:mockStickyPid) { return }
-    [void]$script:mockProcs.Remove($Id)
+function Stop-MockProcess($entry) {
+    $id = [int]$entry.ProcessId
+    if ($id -eq $PID) { throw 'mock-tried-to-kill-self' }
+    $script:mockKilled.Add($id)
+    if ($id -eq $script:mockStickyPid) { return }
+    [void]$script:mockProcs.Remove($id)
 }
+# Aliases outrank functions in command resolution, so this shadows the production
+# Stop-VerifiedProcess defined inside the management script block without editing it.
+Set-Alias -Name Stop-VerifiedProcess -Value Stop-MockProcess -Scope Script
 function Get-ScheduledTask { $tasks.Values }
 function New-ScheduledTaskAction($Execute,$Argument,$WorkingDirectory) {
     [pscustomobject]@{ Execute=$Execute; Arguments=$Argument; WorkingDirectory=$WorkingDirectory }
@@ -181,6 +185,27 @@ $script:mockRunning = @()
 
 Invoke-Management uninstall
 if ($tasks.Count -or (Test-Path $serve.path) -or (Test-Path $maintain.path) -or (Test-Path $spec.vbs_path)) {throw 'uninstall'}
+# Orphaned cnodes-silent.vbs without any task must block restart, install and uninstall.
+[IO.File]::WriteAllText($spec.vbs_path, $spec.vbs_text)
+Assert-Failure restart '*cnodes-silent.vbs*'
+Assert-Failure install '*cnodes-silent.vbs*'
+Assert-Failure uninstall '*cnodes-silent.vbs*'
+[IO.File]::Delete($spec.vbs_path)
+# Legacy single-quote VBS + silent-guard .cmd scripts can restart, upgrade to sync .cmd + double-quote VBS, and uninstall.
+[IO.File]::WriteAllText($spec.vbs_path, $spec.legacy_vbs_texts[0])
+[IO.File]::WriteAllText($serve.path, $serve.legacy_texts[0])
+[IO.File]::WriteAllText($maintain.path, $maintain.legacy_texts[0])
+$tasks[$serve.name]=[pscustomobject]@{TaskPath='\';TaskName=$serve.name;Actions=(New-ScheduledTaskAction 'wscript.exe' ('"{0}" "{1}"' -f $spec.vbs_path, $serve.path) $spec.root);State='Ready'}
+$tasks[$maintain.name]=[pscustomobject]@{TaskPath='\';TaskName=$maintain.name;Actions=(New-ScheduledTaskAction 'wscript.exe' ('"{0}" "{1}"' -f $spec.vbs_path, $maintain.path) $spec.root);State='Ready'}
+if ((Invoke-Management restart) -ne 'started') {throw 'legacy-silent-restart'}
+Invoke-Management install
+$upgradedVbs = [IO.File]::ReadAllText($spec.vbs_path) -replace "`r`n", "`n"
+$expectedVbs = $spec.vbs_text -replace "`r`n", "`n"
+if ($upgradedVbs -cne $expectedVbs) {throw 'vbs-not-upgraded'}
+$upgradedCmd = [IO.File]::ReadAllText($serve.path)
+if ($upgradedCmd -like '*CNODES_SILENT*') {throw 'cmd-not-upgraded'}
+Invoke-Management uninstall
+if ($tasks.Count -or (Test-Path $serve.path) -or (Test-Path $maintain.path) -or (Test-Path $spec.vbs_path)) {throw 'legacy-silent-uninstall'}
 # Legacy cmd.exe action + legacy script text can restart, upgrade to silent, and uninstall.
 [IO.File]::WriteAllText($serve.path, $serve.legacy_texts[0])
 [IO.File]::WriteAllText($maintain.path, $maintain.legacy_texts[0])
@@ -189,6 +214,22 @@ $tasks[$maintain.name]=[pscustomobject]@{TaskPath='\';TaskName=$maintain.name;Ac
 if ((Invoke-Management restart) -ne 'started') {throw 'legacy-restart'}
 Invoke-Management install
 if ($tasks[$serve.name].Actions.Execute -ne 'wscript.exe' -or !(Test-Path $spec.vbs_path)) {throw 'legacy-upgrade'}
+# 4) Real Stop-VerifiedProcess must never throw or kill on missing PID or mismatched CreationDate.
+function Stop-Process {
+    param([int]$Id, [switch]$Force, [string]$ErrorAction)
+    throw ('forbidden-unverified-stop-process:' + $Id)
+}
+$realCode = @'
+# MANAGEMENT
+'@
+$fnStart = $realCode.IndexOf('function Stop-VerifiedProcess(')
+$fnEnd = $realCode.IndexOf('function Stop-ProcessTreeResiduals(')
+$realFn = $realCode.Substring($fnStart, $fnEnd - $fnStart)
+Remove-Item -Path Alias:\Stop-VerifiedProcess -ErrorAction Stop
+. ([ScriptBlock]::Create($realFn))
+Stop-VerifiedProcess ([pscustomobject]@{ ProcessId = 991002; CreationDate = $t0 })
+Stop-VerifiedProcess ([pscustomobject]@{ ProcessId = $PID; CreationDate = $t0.AddYears(-1) })
+
 Invoke-Management uninstall
 if ($tasks.Count -or (Test-Path $serve.path) -or (Test-Path $maintain.path) -or (Test-Path $spec.vbs_path)) {throw 'legacy-uninstall'}
 'ok'

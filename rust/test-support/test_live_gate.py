@@ -7,7 +7,7 @@ from live_gate import (EXIT_DIGEST, LEGACY_EXIT_DIGEST, identity, exit_retention
 
 class GateTests(unittest.TestCase):
     def test_rotation_uses_only_historical_failures_at_the_anchor(self):
-        nodes = [dict(server="example.org", port=i, _exit="US", _best=77)
+        nodes = [dict(server="sample.example", port=i, _exit="US", _best=77)
                  for i in range(1, 25)]
         history = [[dict(n, _exit=None) for n in nodes[1:]]]
         anchor = nodes[:-1]

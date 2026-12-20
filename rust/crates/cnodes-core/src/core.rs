@@ -1035,6 +1035,20 @@ impl TempCore {
 }
 
 impl CoreClient {
+    #[cfg(test)]
+    pub(crate) fn test_handle(port: i64) -> Self {
+        Self {
+            port,
+            secret: "pw".to_string(),
+            test_url: String::new(),
+            client: reqwest::blocking::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap(),
+            proc: None,
+        }
+    }
+
     pub(crate) fn ensure_running(&self) -> Result<u32> {
         let proc = self
             .proc

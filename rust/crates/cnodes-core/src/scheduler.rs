@@ -58,7 +58,25 @@ pub fn restart_serve(cfg: &Config) -> Result<bool> {
 }
 
 const MANAGEMENT: &str = include_str!("scheduler.ps1");
+// 双层保护引号包裹 target，防止路径含括号、& 或空格时被 cmd.exe /c 剥离引号导致解析失败。
 const SILENT_VBS: &str = "Option Explicit\n\
+' Hidden launcher used by the cnodes scheduled-task scripts.\n\
+' Runs the given .cmd through cmd.exe with no console window and returns its exit code.\n\
+Dim fso, sh, target, quote, cmdExe, cmdLine, rc\n\
+If WScript.Arguments.Count < 1 Then WScript.Quit 2\n\
+Set fso = CreateObject(\"Scripting.FileSystemObject\")\n\
+Set sh = CreateObject(\"WScript.Shell\")\n\
+target = WScript.Arguments(0)\n\
+If Not fso.FileExists(target) Then WScript.Quit 2\n\
+quote = Chr(34)\n\
+cmdExe = sh.ExpandEnvironmentStrings(\"%ComSpec%\")\n\
+cmdLine = quote & cmdExe & quote & \" /c \" & quote & quote & target & quote & quote\n\
+sh.Environment(\"Process\")(\"CNODES_SILENT\") = \"1\"\n\
+rc = sh.Run(cmdLine, 0, True)\n\
+WScript.Quit rc\n";
+
+// 兼容已安装的旧版单层引号 cnodes-silent.vbs（将在下次 ops install 时自动升级）。
+const LEGACY_SILENT_VBS: &str = "Option Explicit\n\
 ' Hidden launcher used by the cnodes scheduled-task scripts.\n\
 ' Runs the given .cmd through cmd.exe with no console window and returns its exit code.\n\
 Dim fso, sh, target, quote, cmdExe, cmdLine, rc\n\
@@ -90,8 +108,8 @@ fn task_plan(
             task_script(&cfg.root, kind, kind == "maintain" && flag, config, &log)
                 .replace('\n', "\r\n")
         };
-        let legacy = |flag| {
-            legacy_task_script(&cfg.root, kind, kind == "maintain" && flag, config, &log)
+        let legacy_guard = |flag| {
+            silent_guard_task_script(&cfg.root, kind, kind == "maintain" && flag, config, &log)
                 .replace('\n', "\r\n")
         };
         items.push(serde_json::json!({
@@ -100,7 +118,7 @@ fn task_plan(
             "path": dir.join(format!("{kind}-task.cmd")),
             "text": script(apply),
             "alternate": script(!apply),
-            "legacy_texts": [legacy(apply), legacy(!apply)],
+            "legacy_texts": [legacy_guard(apply), legacy_guard(!apply)],
         }));
         if mode == "restart" {
             break;
@@ -110,8 +128,10 @@ fn task_plan(
         "mode": mode,
         "root": cfg.root,
         "time": time,
+        "all_task_names": [format!("{prefix}-serve"), format!("{prefix}-maintain")],
         "vbs_path": dir.join("cnodes-silent.vbs"),
         "vbs_text": SILENT_VBS,
+        "legacy_vbs_texts": [LEGACY_SILENT_VBS],
         "items": items,
     })
     .to_string())
@@ -200,7 +220,9 @@ fn format_command_line(
     command_line
 }
 
-fn legacy_task_script(
+/// 新版同步任务脚本：无窗口静默由外层 `wscript.exe + cnodes-silent.vbs` 负责，
+/// `.cmd` 本身不再做异步自举重入，直接调用并透传 `%ERRORLEVEL%`。
+fn task_script(
     root: &Path,
     command: &str,
     apply: bool,
@@ -225,7 +247,8 @@ fn legacy_task_script(
     )
 }
 
-fn task_script(
+/// 兼容历史本机安装的带 silent guard `.cmd` 脚本（将在下次 `ops install` 时升级为新版同步脚本）。
+fn silent_guard_task_script(
     root: &Path,
     command: &str,
     apply: bool,
@@ -327,9 +350,8 @@ mod tests {
             &log,
         );
         assert!(script.contains(r#"cd /d "F:\Documents\clash eval""#));
-        assert!(script.contains("cnodes-silent.vbs"));
-        assert!(script.contains("\n  set \"CNODES_SILENT=1\"\n"));
-        assert!(script.contains("\n    start \"\" wscript.exe"));
+        assert!(!script.contains("start \"\" wscript.exe"));
+        assert!(!script.contains("CNODES_SILENT"));
         assert!(script.contains(r#""F:\Documents\clash eval\cnodes.cmd" --config "config/settings.yaml" maintain --apply"#));
         assert!(script.contains("exit /b %ERRORLEVEL%"));
         assert!(script.contains("GTR 5242880"));
@@ -350,11 +372,24 @@ mod tests {
             .unwrap()
             .ends_with("cnodes-silent.vbs"));
         assert_eq!(plan["vbs_text"].as_str(), Some(SILENT_VBS));
+        assert!(SILENT_VBS.contains("quote & quote & target & quote & quote"));
+        assert_eq!(
+            plan["legacy_vbs_texts"].as_array().unwrap(),
+            &vec![serde_json::json!(LEGACY_SILENT_VBS)]
+        );
+        assert_eq!(plan["all_task_names"].as_array().unwrap().len(), 2);
         for item in plan["items"].as_array().unwrap() {
-            assert!(item["text"].as_str().unwrap().contains("CNODES_SILENT"));
+            assert!(!item["text"].as_str().unwrap().contains("CNODES_SILENT"));
             let legacy = item["legacy_texts"].as_array().unwrap();
             assert_eq!(legacy.len(), 2);
-            assert!(!legacy[0].as_str().unwrap().contains("CNODES_SILENT"));
+            assert!(legacy[0]
+                .as_str()
+                .unwrap()
+                .contains("\r\n  set \"CNODES_SILENT=1\"\r\n"));
+            assert!(legacy[0]
+                .as_str()
+                .unwrap()
+                .contains("\r\n    start \"\" wscript.exe"));
         }
     }
 

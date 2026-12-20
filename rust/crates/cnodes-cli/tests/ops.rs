@@ -479,37 +479,12 @@ fn init_generates_valid_settings_copies_mmdb_and_respects_force() {
     .unwrap();
     std::fs::write(clash_dir.join("profiles/loc1.yaml"), "proxies: []\n").unwrap();
 
-    // 合成最小合法 Country.mmdb：单节点、两个记录都未命中、数据区为空。
-    // 元数据字段与数值类型必须齐全且精确（uint16 / uint32 / uint64），否则 maxminddb 判非法。
-    let mut mmdb = Vec::new();
-    mmdb.extend_from_slice(&[0, 0, 1, 0, 0, 1]); // node_count=1
-    mmdb.extend_from_slice(&[0u8; 16]);
-    mmdb.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
-    let push_str = |out: &mut Vec<u8>, value: &str| {
-        out.push((2 << 5) | value.len() as u8);
-        out.extend_from_slice(value.as_bytes());
-    };
-    mmdb.push((7 << 5) | 8); // Map(8)
-    for (key, type_num, value) in [
-        ("binary_format_major_version", 5u8, 2u8),
-        ("binary_format_minor_version", 5, 0),
-        ("ip_version", 5, 4),
-        ("node_count", 6, 1),
-        ("record_size", 5, 24),
-    ] {
-        push_str(&mut mmdb, key);
-        mmdb.push((type_num << 5) | 1);
-        mmdb.push(value);
-    }
-    push_str(&mut mmdb, "build_epoch"); // uint64：类型号 > 7，需要扩展字节
-    mmdb.extend_from_slice(&[1, 2, 1]);
-    push_str(&mut mmdb, "database_type");
-    push_str(&mut mmdb, "GeoLite2-Country");
-    push_str(&mut mmdb, "description");
-    mmdb.push((7 << 5) | 1);
-    push_str(&mut mmdb, "en");
-    push_str(&mut mmdb, "synthetic test database");
-    std::fs::write(clash_dir.join("Country.mmdb"), mmdb).unwrap();
+    // 合成最小合法 Country.mmdb（复用 cnodes-core 测试夹具，避免重复维护二进制编码）。
+    std::fs::write(
+        clash_dir.join("Country.mmdb"),
+        cnodes_core::mmdb::testing::minimal_database(),
+    )
+    .unwrap();
 
     let fake_exe = tmp.path().join("verge-mihomo.exe");
     std::fs::write(&fake_exe, b"stub").unwrap();
