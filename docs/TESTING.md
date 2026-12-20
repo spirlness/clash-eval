@@ -226,6 +226,22 @@ Fast、Offline、Bench 的可移植测试各通过 181 项，排除三项依赖�
 - **ABBA 质量与历史出口复测**：30 份固定样本按 ABBA 复测通过数 `A=[24, 29]` vs `B=[29, 29]`（耗时 `A=34.08/30.28 s` vs `B=27.98/26.34 s`），稳定节点保留 **23 / 23**（`fixed_regions` 前两轮含 `CA/CH/DE/GB/HK/NL/SE/SG/US` 共 9 个地区、后两轮为 8 个地区，稳定地区无丢失）；21 节点历史出口样本检出 `[2, 2, 2, 2]`，稳定出口保留 **2 / 2**。
 - **6 项门禁与恢复状态**：`baseline_nonempty=true`、`no_count_loss=true`、`stable_nodes_retained=true`、`stable_regions_retained=true`、`stable_exits_retained=true`、`under_420_seconds=true`、`accepted=true`、`controller_restored=true`。
 
+## 并发与调度性能优化实网验收 · 2026-12-20
+
+[脱敏实测记录](benchmarks/20261220-perf-live.json)记录了 77 源、6,144 扫描预算与隔离 `--apply` 电脑复核下的 `9cf31ca` 实网对比（不含私有证据路径与节点信息）：
+
+- **程序与依赖哈希（SHA-256）**：
+  - 基线 A（正式版 `v1.1.0` 副本）：`ead10ee53400050edf8e0f327bf2b02325c7bdd44c6beadfc2d07424fe29b14f`
+  - 候选 B（`9cf31ca`）：`83bccf5ae25b7a58a464667904ca31b38be80ed243000511b2a96225b1cf0b00`
+  - Mihomo 内核：`ab30f18dbe4daa7923ce119287e6493c190a63eb18ca12ecbc00ab2549ae7a89`
+  - `Country.mmdb`：`f604d54eb3d5a6fdab9747c0c62f0b489134b6d94df9e9eb20f1c5e2a537dbfa`
+  - 21 节点固定历史出口样本：`649632d92a91a75715688b98cc6f7f135f1e441d4422cb0ce2f44b200310668e`
+  - 21 节点近期出口样本：`cdaa986b5c7767f4ab0437f4df3eec3e78965e6c4302e9f7ebc134b81104b6d3`
+- **主要优化改动**：`verify` 将每节点多站点并发从 Rayon 改为 `std::thread::scope` 消除阻塞 I/O 调度退化并跨阶段复用 `DirectWorkerClient`；握手复测引入双核协同、LPT 最大堆与 `Condvar` 维持满额并发；TCP 探活改为纯 IPv4 零等待优先直发并按唯一域名去重解析。
+- **实测指标**：墙钟总耗时 **193.057 s**（低于 420 s 门槛，余量 **226.94 s**），峰值内存 **303.65 MiB**；`fetch` **6.74 s**（成功 **59 / 77**、失败 **18**、**32,099,185 B**），`pool` **2.15 s**（新增 **24,796**、合并 **46,057**），`candidates` **0.81 s**，`scan` **125.63 s**（原始候选 **26,878**、预算 **6,144**、TCP 开放 **1,347 / 4,854**、`tcp_ms = 36.36 s`、`core_ms = 3.63 s`、`handshake_ms = 33.49 s`、`refine_ms = 36.56 s`、`overlapped_exits = 342`、`exit_drain_ms = 2.22 s`、`exit_ms = 15.53 s`，扫描通过 **348** 条、未知出口 **6** 条、`switch_failures = 0`、`init_failures = 0`），`verify` **36.24 s**（`https_ms = 36.22 s`、`request_thread_ms = 796.57 s`、单站点 p50/p90/p95/p99 `1324 / 2860 / 3883 / 5507 ms`，HTTPS 通过 **329 / 333** 条，覆盖 **10** 个已知地区 `CA/CH/DE/FI/FR/GB/NL/SE/SG/US`，首轮失败 8 条、重试 8 次恢复 4 条、`http_failures = 0`），`phone` **0.06 s**（**4** 条），`pc` **16.25 s**（**27** 条）。单次实网测试受实时网络状况波动影响，耗时对比不能直接视为稳定加速承诺。
+- **ABBA 质量与出口复测**：30 份固定样本通过数 `A=[28, 28]` vs `B=[28, 27]`（耗时 `A=29.94/39.78 s` vs `B=25.32/24.84 s`），稳定节点保留 **28 / 28**（两轮共同 27/28，地区无变化，`q3B` 单轮少 1 条并缺席 `FI`）；21 节点历史出口样本检出 `[13, 13, 13, 14]`，稳定出口保留 **13 / 13**（两轮共同 13/13，未知率均 **0%**）；21 节点近期出口样本检出 `[20, 21, 21, 21]`，稳定出口保留 **20 / 20**（两轮共同 20/20，未知率均 **0%**）。
+- **门禁与恢复状态**：6 项门禁通过 **5 / 6**（`baseline_nonempty=true`、`stable_nodes_retained=true`、`stable_regions_retained=true`、`stable_exits_retained=true`、`under_420_seconds=true`、`no_count_loss=false`，两轮合计 `55 vs 56`，`accepted=false`），`controller_restored=true`，本次归档留存，尚未推广候选。
+
 ## 发布前核对
 
 仅构建产物时，手动触发 Release 并将标签留空。正式发布使用已有的版本标签，例如 `v1.2.3`。手动触发时选择标签指向的提交，工作流会在构建前和发布前分别核对提交。构建仅有仓库读取权限。发布作业会下载同一次运行的产物、校验摘要并创建新发布。已有发布不会被覆盖。

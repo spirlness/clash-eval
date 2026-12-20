@@ -1,0 +1,363 @@
+{
+  "date": "2026-12-20",
+  "commit": "9cf31ca",
+  "method": "77 sources, 6144 daily budget, isolated throughput apply, pinned v1.1.0 baseline A vs 9cf31ca candidate B.",
+  "accepted": false,
+  "gates": {
+    "baseline_nonempty": true,
+    "no_count_loss": false,
+    "stable_nodes_retained": true,
+    "stable_regions_retained": true,
+    "stable_exits_retained": true,
+    "under_420_seconds": true
+  },
+  "seconds": 193.057,
+  "exit_replay": {
+    "detected": [
+      13,
+      13,
+      13,
+      14
+    ],
+    "stable": 13,
+    "retained": 13,
+    "fixed_sha256": "649632d92a91a75715688b98cc6f7f135f1e441d4422cb0ce2f44b200310668e",
+    "repeatability": {
+      "input": 21,
+      "baseline_stable": 13,
+      "small_sample": false,
+      "detected": [
+        13,
+        13,
+        13,
+        14
+      ],
+      "candidate_kept": [
+        13,
+        13
+      ],
+      "candidate_rates": [
+        1.0,
+        1.0
+      ],
+      "both_kept": 13,
+      "both_rate": 1.0,
+      "changed_region_between_candidates": 0,
+      "changed_region_from_baseline": [
+        0,
+        0
+      ],
+      "missing_regions": [
+        [],
+        []
+      ]
+    },
+    "scanned": [
+      13,
+      13,
+      13,
+      14
+    ],
+    "unknown_rates": [
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "repeatability": {
+    "input": 30,
+    "baseline_stable": 28,
+    "small_sample": false,
+    "detected": [
+      28,
+      28,
+      27,
+      28
+    ],
+    "candidate_kept": [
+      28,
+      27
+    ],
+    "candidate_rates": [
+      1.0,
+      0.9642857142857143
+    ],
+    "both_kept": 27,
+    "both_rate": 0.9642857142857143,
+    "changed_region_between_candidates": 0,
+    "changed_region_from_baseline": [
+      0,
+      0
+    ],
+    "missing_regions": [
+      [],
+      [
+        "FI"
+      ]
+    ]
+  },
+  "recent_exits": {
+    "detected": [
+      20,
+      21,
+      21,
+      21
+    ],
+    "stable": 20,
+    "retained": 20,
+    "fixed_sha256": "cdaa986b5c7767f4ab0437f4df3eec3e78965e6c4302e9f7ebc134b81104b6d3",
+    "repeatability": {
+      "input": 21,
+      "baseline_stable": 20,
+      "small_sample": false,
+      "detected": [
+        20,
+        21,
+        21,
+        21
+      ],
+      "candidate_kept": [
+        20,
+        20
+      ],
+      "candidate_rates": [
+        1.0,
+        1.0
+      ],
+      "both_kept": 20,
+      "both_rate": 1.0,
+      "changed_region_between_candidates": 0,
+      "changed_region_from_baseline": [
+        0,
+        0
+      ],
+      "missing_regions": [
+        [],
+        []
+      ]
+    },
+    "scanned": [
+      20,
+      21,
+      21,
+      21
+    ],
+    "unknown_rates": [
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "stages_ms": {
+    "recover": 0,
+    "prepare": 1,
+    "fetch": 6742,
+    "pool": 2147,
+    "candidates": 812,
+    "scan": 125629,
+    "verify": 36240,
+    "phone": 56,
+    "pc": 16246
+  },
+  "counts": {
+    "fetched_ok": 59,
+    "fetched_fail": 18,
+    "fetched_bytes": 32099185,
+    "pool_new": 24796,
+    "pool_union": 46057,
+    "scanned": 348,
+    "verified": 333,
+    "https_ok": 329,
+    "phone_nodes": 4,
+    "online_nodes": 27
+  },
+  "regions": [
+    "CA",
+    "CH",
+    "DE",
+    "FI",
+    "FR",
+    "GB",
+    "NL",
+    "SE",
+    "SG",
+    "US"
+  ],
+  "peak_mib": 303.65,
+  "fixed": 30,
+  "order": "ABBA",
+  "passed": [
+    28,
+    28,
+    27,
+    28
+  ],
+  "stable": 28,
+  "retained": 28,
+  "fixed_regions": [
+    [
+      "CA",
+      "CH",
+      "DE",
+      "FI",
+      "FR",
+      "GB",
+      "NL",
+      "SE",
+      "SG",
+      "US"
+    ],
+    [
+      "CA",
+      "CH",
+      "DE",
+      "FI",
+      "FR",
+      "GB",
+      "NL",
+      "SE",
+      "SG",
+      "US"
+    ],
+    [
+      "CA",
+      "CH",
+      "DE",
+      "FR",
+      "GB",
+      "NL",
+      "SE",
+      "SG",
+      "US"
+    ],
+    [
+      "CA",
+      "CH",
+      "DE",
+      "FI",
+      "FR",
+      "GB",
+      "NL",
+      "SE",
+      "SG",
+      "US"
+    ]
+  ],
+  "verify_s": [
+    29.943,
+    25.32,
+    24.835,
+    39.776
+  ],
+  "binaries": {
+    "A": "ead10ee53400050edf8e0f327bf2b02325c7bdd44c6beadfc2d07424fe29b14f",
+    "B": "83bccf5ae25b7a58a464667904ca31b38be80ed243000511b2a96225b1cf0b00"
+  },
+  "controller_restored": true,
+  "mihomo_sha256": "ab30f18dbe4daa7923ce119287e6493c190a63eb18ca12ecbc00ab2549ae7a89",
+  "country_db_sha256": "f604d54eb3d5a6fdab9747c0c62f0b489134b6d94df9e9eb20f1c5e2a537dbfa",
+  "scan": {
+    "handshake_fallbacks": 0,
+    "refine_peak": 32,
+    "overlapped_refinements": 61,
+    "retried_handshakes": 14,
+    "recovered_handshakes": 2,
+    "exit_retries": 12,
+    "unknown_exits": 6,
+    "handshake_latency_ms": {
+      "count": 348,
+      "p50": 1129,
+      "p90": 1847,
+      "p95": 2247,
+      "p99": 3148
+    },
+    "handshake_attempts": 1881,
+    "handshake_passed": 348,
+    "rejected_by_core": 4,
+    "raw_candidates": 26878,
+    "tcp_workers_configured": 256,
+    "tcp_workers": 256,
+    "latency_ms": {
+      "count": 4854,
+      "p50": 2205,
+      "p90": 2326,
+      "p95": 2609,
+      "p99": 3534
+    },
+    "cache_hits": 0,
+    "handshake_workers_configured": 96,
+    "handshake_workers": 96,
+    "handshake_peak": 96,
+    "refine_workers": 32,
+    "exit_workers": 1,
+    "exit_concurrency": 32,
+    "switch_failures": 0,
+    "init_failures": 0,
+    "tcp_retries": 10,
+    "tcp_recovered": 2,
+    "tcp_ms": 36356,
+    "tcp_attempts": 4854,
+    "tcp_passed": 1347,
+    "resolve_thread_ms": 596051,
+    "connect_thread_ms": 8419161,
+    "core_ms": 3632,
+    "handshake_ms": 33487,
+    "refine_ms": 36562,
+    "overlapped_exits": 342,
+    "exit_drain_ms": 2218,
+    "exit_ms": 15530,
+    "candidates": 6144,
+    "passed": 348,
+    "planned_lanes": 32,
+    "returned_jobs": 0,
+    "switches": 0,
+    "switch_thread_ms": 0,
+    "wait_thread_ms": 0,
+    "request_thread_ms": 667164,
+    "routing_mode": "direct",
+    "working_lanes": 16
+  },
+  "verification": {
+    "latency_ms": {
+      "count": 1035,
+      "p50": 1324,
+      "p90": 2860,
+      "p95": 3883,
+      "p99": 5507
+    },
+    "switch_failures": 0,
+    "init_failures": 0,
+    "first_failed_nodes": 8,
+    "first_transport_failures": 8,
+    "final_failed_nodes": 4,
+    "deferred_retries": 6,
+    "retry_backoff_ms": 3601,
+    "isolated_rechecks": 4,
+    "isolated_recovered": 0,
+    "core_rejected": 0,
+    "http_failures": 0,
+    "transport_failures": 5,
+    "recovered": 4,
+    "retries": 8,
+    "lanes": 24,
+    "cores": 1,
+    "https_ms": 36223,
+    "selected": 333,
+    "passed": 329,
+    "transport_errors": {
+      "cf/URLError": 1,
+      "google/TimeoutError": 1,
+      "google/URLError": 3
+    },
+    "planned_lanes": 24,
+    "returned_jobs": 0,
+    "switches": 0,
+    "switch_thread_ms": 0,
+    "wait_thread_ms": 3601,
+    "request_thread_ms": 796570,
+    "routing_mode": "direct",
+    "working_lanes": 24
+  }
+}
