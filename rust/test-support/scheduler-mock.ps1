@@ -1,9 +1,46 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $tasks = @{}
 $events = [Collections.Generic.List[string]]::new()
+$script:mockRunning = @()
+$script:mockProcs = @{}
+$script:mockKilled = [Collections.Generic.List[int]]::new()
+$script:mockReuseAfterStop = $false
+$script:mockStickyPid = 0
 $spec = $env:CNODES_TASK_PLAN | ConvertFrom-Json
 $serve = $spec.items[0]
 $maintain = $spec.items[1]
+function New-Object {
+    param([string]$ComObject, [string]$TypeName, [object[]]$ArgumentList)
+    if ($ComObject -eq 'Schedule.Service') {
+        $svc = [pscustomobject]@{}
+        $svc | Add-Member -MemberType ScriptMethod -Name Connect -Value { }
+        $svc | Add-Member -MemberType ScriptMethod -Name GetRunningTasks -Value {
+            param($flags)
+            return @($script:mockRunning)
+        }
+        return $svc
+    }
+    if ($PSBoundParameters.ContainsKey('ComObject')) {
+        return Microsoft.PowerShell.Utility\New-Object -ComObject $ComObject
+    }
+    if ($PSBoundParameters.ContainsKey('ArgumentList')) {
+        return Microsoft.PowerShell.Utility\New-Object -TypeName $TypeName -ArgumentList $ArgumentList
+    }
+    return Microsoft.PowerShell.Utility\New-Object -TypeName $TypeName
+}
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -eq 'Win32_Process') {
+        return @($script:mockProcs.Values)
+    }
+    throw ('unexpected Get-CimInstance ' + $ClassName)
+}
+function Stop-Process {
+    param([int]$Id, [switch]$Force, [string]$ErrorAction)
+    $script:mockKilled.Add($Id)
+    if ($Id -eq $script:mockStickyPid) { return }
+    [void]$script:mockProcs.Remove($Id)
+}
 function Get-ScheduledTask { $tasks.Values }
 function New-ScheduledTaskAction($Execute,$Argument,$WorkingDirectory) {
     [pscustomobject]@{ Execute=$Execute; Arguments=$Argument; WorkingDirectory=$WorkingDirectory }
@@ -28,6 +65,17 @@ function Start-ScheduledTask($TaskName,$TaskPath,$InputObject) {
 function Stop-ScheduledTask($InputObject) {
     $InputObject.State='Ready'
     $events.Add('stop-'+$InputObject.TaskName)
+    # Real Windows Task Scheduler stops only the EnginePID (wscript.exe) and leaves children alive.
+    $path = '\' + $InputObject.TaskName
+    foreach ($entry in @($script:mockRunning | Where-Object { $_.Path -eq $path })) {
+        [void]$script:mockProcs.Remove([int]$entry.EnginePID)
+    }
+    $script:mockRunning = @($script:mockRunning | Where-Object { $_.Path -ne $path })
+    if ($script:mockReuseAfterStop) {
+        $script:mockProcs[991002] = [pscustomobject]@{
+            ProcessId = 991002; ParentProcessId = 990500; CreationDate = [datetime]'2026-12-20T12:59:00'
+        }
+    }
 }
 function Invoke-Management($mode) {
     $spec.mode=$mode
@@ -79,6 +127,58 @@ Assert-Failure restart '*cnodes-silent.vbs*'
 Assert-Failure install '*cnodes-silent.vbs*'
 Assert-Failure uninstall '*cnodes-silent.vbs*'
 [IO.File]::WriteAllText($spec.vbs_path, $savedVbs)
+# 1) Three-layer process tree cleanup: wscript (991000) -> cmd (991001) -> cnodes (991002).
+# Bystander (992000) and older reused-PID fake child (991003) must remain untouched.
+$t0 = [datetime]'2026-12-20T12:00:00'
+$script:mockProcs = @{
+    991000 = [pscustomobject]@{ ProcessId = 991000; ParentProcessId = 990500; CreationDate = $t0 }
+    991001 = [pscustomobject]@{ ProcessId = 991001; ParentProcessId = 991000; CreationDate = $t0.AddSeconds(1) }
+    991002 = [pscustomobject]@{ ProcessId = 991002; ParentProcessId = 991001; CreationDate = $t0.AddSeconds(2) }
+    991003 = [pscustomobject]@{ ProcessId = 991003; ParentProcessId = 991001; CreationDate = $t0.AddMinutes(-5) }
+    992000 = [pscustomobject]@{ ProcessId = 992000; ParentProcessId = 990500; CreationDate = $t0.AddSeconds(3) }
+}
+$script:mockRunning = @([pscustomobject]@{ Path = ('\' + $serve.name); EnginePID = 991000 })
+$script:mockKilled.Clear()
+$script:mockReuseAfterStop = $false
+$script:mockStickyPid = 0
+$tasks[$serve.name].State = 'Running'
+if ((Invoke-Management restart) -ne 'started') { throw 'tree-restart' }
+if (($script:mockKilled -join ',') -ne '991002,991001') { throw ('wrong-kill-order:' + ($script:mockKilled -join ',')) }
+if (!$script:mockProcs.ContainsKey(992000) -or !$script:mockProcs.ContainsKey(991003)) { throw 'killed-bystander' }
+if ($script:mockProcs.ContainsKey(991001) -or $script:mockProcs.ContainsKey(991002)) { throw 'residual-left' }
+
+# 2) PID reuse after Stop-ScheduledTask must not kill the new unrelated process.
+$script:mockProcs = @{
+    991000 = [pscustomobject]@{ ProcessId = 991000; ParentProcessId = 990500; CreationDate = $t0 }
+    991001 = [pscustomobject]@{ ProcessId = 991001; ParentProcessId = 991000; CreationDate = $t0.AddSeconds(1) }
+    991002 = [pscustomobject]@{ ProcessId = 991002; ParentProcessId = 991001; CreationDate = $t0.AddSeconds(2) }
+}
+$script:mockRunning = @([pscustomobject]@{ Path = ('\' + $serve.name); EnginePID = 991000 })
+$script:mockKilled.Clear()
+$script:mockReuseAfterStop = $true
+$tasks[$serve.name].State = 'Running'
+if ((Invoke-Management restart) -ne 'started') { throw 'pid-reuse-restart' }
+if (($script:mockKilled -join ',') -ne '991001') { throw ('killed-reused-pid:' + ($script:mockKilled -join ',')) }
+if (!$script:mockProcs.ContainsKey(991002)) { throw 'lost-reused-process' }
+$script:mockReuseAfterStop = $false
+
+# 3) Sticky residual child fails restart before calling Start-ScheduledTask.
+$script:mockProcs = @{
+    991000 = [pscustomobject]@{ ProcessId = 991000; ParentProcessId = 990500; CreationDate = $t0 }
+    991001 = [pscustomobject]@{ ProcessId = 991001; ParentProcessId = 991000; CreationDate = $t0.AddSeconds(1) }
+    991002 = [pscustomobject]@{ ProcessId = 991002; ParentProcessId = 991001; CreationDate = $t0.AddSeconds(2) }
+}
+$script:mockRunning = @([pscustomobject]@{ Path = ('\' + $serve.name); EnginePID = 991000 })
+$script:mockKilled.Clear()
+$script:mockStickyPid = 991002
+$events.Clear()
+$tasks[$serve.name].State = 'Running'
+Assert-Failure restart '*停止服务残留子进程超时*'
+if ($events -contains ('start-' + $serve.name)) { throw 'started-with-sticky-child' }
+$script:mockStickyPid = 0
+$script:mockProcs = @{}
+$script:mockRunning = @()
+
 Invoke-Management uninstall
 if ($tasks.Count -or (Test-Path $serve.path) -or (Test-Path $maintain.path) -or (Test-Path $spec.vbs_path)) {throw 'uninstall'}
 # Legacy cmd.exe action + legacy script text can restart, upgrade to silent, and uninstall.
