@@ -216,7 +216,8 @@ netstat -ano | findstr 59192    # 端口以 phone.port 为准
 
 两个任务都以当前用户身份、交互式登录方式运行：**用户未登录或机器睡眠时不执行**。
 维护最长运行 6 小时；服务无执行时限。生成脚本与日志在 `data/ops/`
-（`maintain-task.log`、`serve-task.log`，每次启动前超过 5 MB 自动截断）。任务固化
+（`cnodes-silent.vbs`、`maintain-task.log`、`serve-task.log`，每次启动前超过 5 MB 自动截断）。
+任务默认通过 `wscript.exe` 调用 `cnodes-silent.vbs` 无窗口静默启动（兼容旧版 `cmd.exe` 任务）。任务固化
 仓库根与显式 `--config`；移动仓库后需重新执行 `ops install`。
 
 `maintain` 创建运行目录后会在正常完成或报错退出时更新 `<run>/summary.json`，

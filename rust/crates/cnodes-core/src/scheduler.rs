@@ -58,6 +58,21 @@ pub fn restart_serve(cfg: &Config) -> Result<bool> {
 }
 
 const MANAGEMENT: &str = include_str!("scheduler.ps1");
+const SILENT_VBS: &str = "Option Explicit\n\
+' Hidden launcher used by the cnodes scheduled-task scripts.\n\
+' Runs the given .cmd through cmd.exe with no console window and returns its exit code.\n\
+Dim fso, sh, target, quote, cmdExe, cmdLine, rc\n\
+If WScript.Arguments.Count < 1 Then WScript.Quit 2\n\
+Set fso = CreateObject(\"Scripting.FileSystemObject\")\n\
+Set sh = CreateObject(\"WScript.Shell\")\n\
+target = WScript.Arguments(0)\n\
+If Not fso.FileExists(target) Then WScript.Quit 2\n\
+quote = Chr(34)\n\
+cmdExe = sh.ExpandEnvironmentStrings(\"%ComSpec%\")\n\
+cmdLine = quote & cmdExe & quote & \" /c \" & quote & target & quote\n\
+sh.Environment(\"Process\")(\"CNODES_SILENT\") = \"1\"\n\
+rc = sh.Run(cmdLine, 0, True)\n\
+WScript.Quit rc\n";
 
 fn task_plan(
     cfg: &Config,
@@ -75,16 +90,31 @@ fn task_plan(
             task_script(&cfg.root, kind, kind == "maintain" && flag, config, &log)
                 .replace('\n', "\r\n")
         };
+        let legacy = |flag| {
+            legacy_task_script(&cfg.root, kind, kind == "maintain" && flag, config, &log)
+                .replace('\n', "\r\n")
+        };
         items.push(serde_json::json!({
-            "name":format!("{prefix}-{kind}"),"kind":kind,
-            "path":dir.join(format!("{kind}-task.cmd")),
-            "text":script(apply),"alternate":script(!apply)
+            "name": format!("{prefix}-{kind}"),
+            "kind": kind,
+            "path": dir.join(format!("{kind}-task.cmd")),
+            "text": script(apply),
+            "alternate": script(!apply),
+            "legacy_texts": [legacy(apply), legacy(!apply)],
         }));
         if mode == "restart" {
             break;
         }
     }
-    Ok(serde_json::json!({"mode":mode,"root":cfg.root,"time":time,"items":items}).to_string())
+    Ok(serde_json::json!({
+        "mode": mode,
+        "root": cfg.root,
+        "time": time,
+        "vbs_path": dir.join("cnodes-silent.vbs"),
+        "vbs_text": SILENT_VBS,
+        "items": items,
+    })
+    .to_string())
 }
 
 fn manage(
@@ -152,12 +182,11 @@ fn task_prefix(cfg: &Config) -> Result<String> {
     Ok(prefix)
 }
 
-fn task_script(
+fn format_command_line(
     root: &Path,
     command: &str,
     apply: bool,
     config_path: Option<&Path>,
-    log: &Path,
 ) -> String {
     let mut command_line = format!("\"{}\"", root.join("cnodes.cmd").display());
     if let Some(config) = config_path {
@@ -168,9 +197,53 @@ fn task_script(
     if apply {
         command_line.push_str(" --apply");
     }
+    command_line
+}
+
+fn legacy_task_script(
+    root: &Path,
+    command: &str,
+    apply: bool,
+    config_path: Option<&Path>,
+    log: &Path,
+) -> String {
+    let command_line = format_command_line(root, command, apply, config_path);
     format!(
         "@echo off\n\
          setlocal\n\
+         cd /d \"{root}\"\n\
+         if not exist \"{cmd}\" exit /b 2\n\
+         set \"LOG={log}\"\n\
+         if exist \"%LOG%\" for %%I in (\"%LOG%\") do if %%~zI GTR {limit} del \"%LOG%\"\n\
+         call {command_line} >>\"%LOG%\" 2>&1\n\
+         exit /b %ERRORLEVEL%\n",
+        root = root.display(),
+        cmd = root.join("cnodes.cmd").display(),
+        log = log.display(),
+        limit = TASK_LOG_LIMIT,
+        command_line = command_line,
+    )
+}
+
+fn task_script(
+    root: &Path,
+    command: &str,
+    apply: bool,
+    config_path: Option<&Path>,
+    log: &Path,
+) -> String {
+    let command_line = format_command_line(root, command, apply, config_path);
+    format!(
+        "@echo off\n\
+         setlocal\n\
+         rem --- silent guard: relaunch hidden via cnodes-silent.vbs, then close this window ---\n\
+         if not defined CNODES_SILENT (\n\
+         \x20 set \"CNODES_SILENT=1\"\n\
+         \x20 if exist \"%~dp0cnodes-silent.vbs\" (\n\
+         \x20   start \"\" wscript.exe \"%~dp0cnodes-silent.vbs\" \"%~f0\"\n\
+         \x20   exit /b 0\n\
+         \x20 )\n\
+         )\n\
          cd /d \"{root}\"\n\
          if not exist \"{cmd}\" exit /b 2\n\
          set \"LOG={log}\"\n\
@@ -254,9 +327,35 @@ mod tests {
             &log,
         );
         assert!(script.contains(r#"cd /d "F:\Documents\clash eval""#));
+        assert!(script.contains("cnodes-silent.vbs"));
+        assert!(script.contains("\n  set \"CNODES_SILENT=1\"\n"));
+        assert!(script.contains("\n    start \"\" wscript.exe"));
         assert!(script.contains(r#""F:\Documents\clash eval\cnodes.cmd" --config "config/settings.yaml" maintain --apply"#));
         assert!(script.contains("exit /b %ERRORLEVEL%"));
         assert!(script.contains("GTR 5242880"));
+    }
+
+    #[test]
+    fn task_plan_includes_silent_vbs_and_legacy_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            root: dir.path().to_owned(),
+            source: None,
+            data: crate::config::defaults(),
+        };
+        let raw = task_plan(&cfg, "install", true, "03:17", None).unwrap();
+        let plan: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(plan["vbs_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("cnodes-silent.vbs"));
+        assert_eq!(plan["vbs_text"].as_str(), Some(SILENT_VBS));
+        for item in plan["items"].as_array().unwrap() {
+            assert!(item["text"].as_str().unwrap().contains("CNODES_SILENT"));
+            let legacy = item["legacy_texts"].as_array().unwrap();
+            assert_eq!(legacy.len(), 2);
+            assert!(!legacy[0].as_str().unwrap().contains("CNODES_SILENT"));
+        }
     }
 
     #[test]

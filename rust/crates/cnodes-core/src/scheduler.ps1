@@ -3,6 +3,24 @@
 $plan = $env:CNODES_TASK_PLAN | ConvertFrom-Json
 $utf8 = [Text.UTF8Encoding]::new($false)
 
+function Normalize-Eol($s) {
+    if ($null -eq $s) { return $null }
+    return ($s -replace "`r`n", "`n")
+}
+
+function Test-ScriptMatch($actual, $item) {
+    $norm = Normalize-Eol $actual
+    if ($norm -ceq (Normalize-Eol $item.text) -or $norm -ceq (Normalize-Eol $item.alternate)) {
+        return $true
+    }
+    if ($item.legacy_texts) {
+        foreach ($legacy in $item.legacy_texts) {
+            if ($norm -ceq (Normalize-Eol $legacy)) { return $true }
+        }
+    }
+    return $false
+}
+
 function Get-OwnedTask($item) {
     # Only the root folder is used by this installer. Enumeration errors are fatal.
     $tasks = @(Get-ScheduledTask | Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq $item.name })
@@ -10,8 +28,14 @@ function Get-OwnedTask($item) {
     $task = $tasks[0]
     $actions = @($task.Actions)
     if ($tasks.Count -ne 1 -or $actions.Count -ne 1 -or
-        $actions[0].Execute -ne 'cmd.exe' -or $actions[0].WorkingDirectory -ne $plan.root -or
-        $actions[0].Arguments -ne ('/c ""{0}""' -f $item.path)) {
+        $actions[0].WorkingDirectory -ne $plan.root) {
+        throw ('拒绝操作其他安装的同名任务 ' + $item.name)
+    }
+    $isSilent = ($actions[0].Execute -eq 'wscript.exe' -and
+        $actions[0].Arguments -eq ('"{0}" "{1}"' -f $plan.vbs_path, $item.path))
+    $isLegacy = ($actions[0].Execute -eq 'cmd.exe' -and
+        $actions[0].Arguments -eq ('/c ""{0}""' -f $item.path))
+    if (!$isSilent -and !$isLegacy) {
         throw ('拒绝操作其他安装的同名任务 ' + $item.name)
     }
     return $task
@@ -28,7 +52,7 @@ function Write-Launcher($path, $text) {
 }
 
 function Register-Launcher($item, $replace) {
-    $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/c ""{0}""' -f $item.path) -WorkingDirectory $plan.root
+    $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument ('"{0}" "{1}"' -f $plan.vbs_path, $item.path) -WorkingDirectory $plan.root
     if ($item.kind -eq 'serve') {
         $trigger = New-ScheduledTaskTrigger -AtLogOn
         $count = 10
@@ -44,6 +68,16 @@ function Register-Launcher($item, $replace) {
     Register-ScheduledTask -TaskPath '\' -TaskName $item.name -Action $action -Trigger $trigger -Settings $settings -Description ('cnodes ' + $item.kind) -Force:$replace | Out-Null
 }
 
+$vbsOld = $null
+if (Test-Path -LiteralPath $plan.vbs_path -ErrorAction Stop) {
+    $vbsFile = Get-Item -LiteralPath $plan.vbs_path -Force
+    if ($vbsFile.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '拒绝操作链接脚本' }
+    $vbsOld = [IO.File]::ReadAllText($plan.vbs_path, $utf8)
+    if ((Normalize-Eol $vbsOld) -cne (Normalize-Eol $plan.vbs_text)) {
+        throw ('静默脚本不属于当前配置或已修改 ' + $plan.vbs_path)
+    }
+}
+
 $old = @{}
 foreach ($item in $plan.items) {
     $task = Get-OwnedTask $item
@@ -52,7 +86,7 @@ foreach ($item in $plan.items) {
         $file = Get-Item -LiteralPath $item.path -Force
         if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '拒绝操作链接脚本' }
         $text = [IO.File]::ReadAllText($item.path, $utf8)
-        if ($text -cne $item.text -and $text -cne $item.alternate) {
+        if (!(Test-ScriptMatch $text $item)) {
             throw ('脚本不属于当前配置或已修改 ' + $item.path)
         }
         if (!$task) { throw ('存在未关联的脚本，请先检查 ' + $item.path) }
@@ -60,6 +94,9 @@ foreach ($item in $plan.items) {
     if ($plan.mode -eq 'restart') {
         if (!$task) { 'missing'; return }
         if (!$text) { throw '服务脚本缺失，请先重新安装' }
+        if (@($task.Actions)[0].Execute -eq 'wscript.exe' -and !$vbsOld) {
+            throw '静默脚本缺失，请先重新安装'
+        }
         if ($task.State -in 'Running','Queued') {
             Stop-ScheduledTask -InputObject $task
             for ($i=0; $i -lt 20; $i++) {
@@ -83,7 +120,12 @@ foreach ($item in $plan.items) {
 
 $changed = @()
 $written = @()
+$vbsWritten = $false
 try {
+    if ($plan.mode -eq 'install' -and (Normalize-Eol $vbsOld) -cne (Normalize-Eol $plan.vbs_text)) {
+        Write-Launcher $plan.vbs_path $plan.vbs_text
+        $vbsWritten = $true
+    }
     foreach ($item in $plan.items) {
         $prior = $old[$item.name]
         if ($plan.mode -eq 'install') {
@@ -106,6 +148,16 @@ try {
                 $written += $item
             }
         }
+        if ($vbsOld -and $changed.Count -gt 0) {
+            $remaining = $false
+            foreach ($item in $plan.items) {
+                if (Get-OwnedTask $item) { $remaining = $true; break }
+            }
+            if (!$remaining) {
+                [IO.File]::Delete($plan.vbs_path)
+                $vbsWritten = $true
+            }
+        }
     }
 } catch {
     $failure = $_
@@ -126,6 +178,20 @@ try {
             $prior = $old[$item.name]
             if ($prior.text) { Write-Launcher $item.path $prior.text }
             elseif (!(Get-OwnedTask $item)) { [IO.File]::Delete($item.path) }
+        } catch { $errors += $_.Exception.Message }
+    }
+    if ($vbsWritten) {
+        try {
+            if ($vbsOld) { Write-Launcher $plan.vbs_path $vbsOld }
+            else {
+                $remaining = $false
+                foreach ($item in $plan.items) {
+                    if (Get-OwnedTask $item) { $remaining = $true; break }
+                }
+                if (!$remaining -and [IO.File]::Exists($plan.vbs_path)) {
+                    [IO.File]::Delete($plan.vbs_path)
+                }
+            }
         } catch { $errors += $_.Exception.Message }
     }
     if ($errors.Count) { throw ($failure.Exception.Message + '。回滚异常 ' + ($errors -join ' / ')) }

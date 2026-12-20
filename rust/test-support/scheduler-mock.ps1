@@ -46,10 +46,15 @@ function Assert-Failure($mode,$reason) {
 if ($serve.name -ne 'custom-serve' -or (Invoke-Management restart) -ne 'missing') { throw 'prefix' }
 $fail=$maintain.name
 Assert-Failure install 'register-failed'
-if ($tasks.Count -or (Test-Path $serve.path) -or (Test-Path $maintain.path)) {throw 'rollback'}
+if ($tasks.Count -or (Test-Path $serve.path) -or (Test-Path $maintain.path) -or (Test-Path $spec.vbs_path)) {throw 'rollback'}
 $fail=''
 Invoke-Management install
 if ($tasks.Count -ne 2 -or (Invoke-Management restart) -ne 'started') {throw 'restart'}
+if (!(Test-Path $spec.vbs_path)) {throw 'missing-vbs'}
+if ($tasks[$serve.name].Actions.Execute -ne 'wscript.exe' -or
+    $tasks[$serve.name].Actions.Arguments -ne ('"{0}" "{1}"' -f $spec.vbs_path, $serve.path)) {
+    throw 'wrong-silent-action'
+}
 if (($events -join ',') -ne 'start-custom-serve,stop-custom-serve,start-custom-serve') { throw 'wrong instance' }
 $original = [IO.File]::ReadAllText($maintain.path)
 $maintain.text,$maintain.alternate=$maintain.alternate,$maintain.text
@@ -57,13 +62,33 @@ $fail=$maintain.name
 Assert-Failure install 'register-failed'
 if ($tasks.Count -ne 2 -or [IO.File]::ReadAllText($maintain.path) -cne $original) {throw 'lost previous installation'}
 Assert-Failure uninstall 'remove-failed'
-if ($tasks.Count -ne 2 -or !(Test-Path $serve.path)) {throw 'partial uninstall'}
+if ($tasks.Count -ne 2 -or !(Test-Path $serve.path) -or !(Test-Path $spec.vbs_path)) {throw 'partial uninstall'}
 $fail=''
 $tasks[$serve.name].Actions.Execute='other.exe'
 Assert-Failure restart '*custom-serve*'
 Assert-Failure uninstall '*custom-serve*'
 Assert-Failure install '*custom-serve*'
-$tasks[$serve.name].Actions.Execute='cmd.exe'
+$tasks[$serve.name].Actions.Execute='wscript.exe'
+$tasks[$serve.name].Actions.Arguments='"' + $spec.vbs_path + '.evil" "' + $serve.path + '"'
+Assert-Failure restart '*custom-serve*'
+$tasks[$serve.name].Actions.Arguments='"{0}" "{1}"' -f $spec.vbs_path, $serve.path
+# Tampered cnodes-silent.vbs must be rejected on all operations.
+$savedVbs = [IO.File]::ReadAllText($spec.vbs_path)
+[IO.File]::WriteAllText($spec.vbs_path, 'tampered')
+Assert-Failure restart '*cnodes-silent.vbs*'
+Assert-Failure install '*cnodes-silent.vbs*'
+Assert-Failure uninstall '*cnodes-silent.vbs*'
+[IO.File]::WriteAllText($spec.vbs_path, $savedVbs)
 Invoke-Management uninstall
-if ($tasks.Count -or (Test-Path $serve.path) -or (Test-Path $maintain.path)) {throw 'uninstall'}
+if ($tasks.Count -or (Test-Path $serve.path) -or (Test-Path $maintain.path) -or (Test-Path $spec.vbs_path)) {throw 'uninstall'}
+# Legacy cmd.exe action + legacy script text can restart, upgrade to silent, and uninstall.
+[IO.File]::WriteAllText($serve.path, $serve.legacy_texts[0])
+[IO.File]::WriteAllText($maintain.path, $maintain.legacy_texts[0])
+$tasks[$serve.name]=[pscustomobject]@{TaskPath='\';TaskName=$serve.name;Actions=(New-ScheduledTaskAction 'cmd.exe' ('/c ""{0}""' -f $serve.path) $spec.root);State='Ready'}
+$tasks[$maintain.name]=[pscustomobject]@{TaskPath='\';TaskName=$maintain.name;Actions=(New-ScheduledTaskAction 'cmd.exe' ('/c ""{0}""' -f $maintain.path) $spec.root);State='Ready'}
+if ((Invoke-Management restart) -ne 'started') {throw 'legacy-restart'}
+Invoke-Management install
+if ($tasks[$serve.name].Actions.Execute -ne 'wscript.exe' -or !(Test-Path $spec.vbs_path)) {throw 'legacy-upgrade'}
+Invoke-Management uninstall
+if ($tasks.Count -or (Test-Path $serve.path) -or (Test-Path $maintain.path) -or (Test-Path $spec.vbs_path)) {throw 'legacy-uninstall'}
 'ok'
