@@ -326,6 +326,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "cnodes-test-support"
+version = "1.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "cnodes-core",
+ "ctrlc",
+ "regex",
+ "reqwest",
+ "ring",
+ "serde_json",
+ "serde_yaml_ng",
+ "tempfile",
+ "tiny_http",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "colorchoice"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

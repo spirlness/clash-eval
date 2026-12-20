@@ -6,7 +6,6 @@
 
 - **Rust 工具链**：`1.88+`（需包含 `rustfmt` 与 `clippy`）
 - **PowerShell**：Windows PowerShell 7（`pwsh`）
-- **Python**：`3.10+`（推荐使用 [`uv`](https://docs.astral.sh/uv/) 管理环境）
 - **离线回放与完整 CI 套件（可选）**：Node.js `22+` 与 Windows `.NET Framework 4` 的 `csc.exe`
 
 ## 构建与测试工作流
@@ -14,7 +13,7 @@
 所有 Cargo 命令均在仓库根目录执行，并显式传入 `--manifest-path rust\Cargo.toml` 与 `--locked`：
 
 ```powershell
-# 日常开发快速检查（格式、Clippy 零警告、Python 规则单测、全部可移植 Rust 单元与集成测试）
+# 日常开发快速检查（格式、Clippy 零警告、离线验收规则及全部可移植 Rust 单元与集成测试）
 .\rust\check.ps1 -Suite Fast
 
 # 修改调度、进程/TUN 生命周期、下发事务或恢复逻辑时必跑（含模拟控制器故障注入与独立 release 构建）

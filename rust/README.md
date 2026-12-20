@@ -49,6 +49,10 @@ rust/
 │   │       └── scheduler.rs    # Windows 计划任务安装/查询/卸载
 │   └── cnodes-cli/
 │       └── src/                # clap 子命令与跨进程维护锁
+├── test-support/               # cnodes-test-support，独立于生产构建
+│   ├── src/                    # gate、freeze-exits、live（Windows）
+│   ├── replay.cjs              # 隔离回放
+│   └── FixtureCore.cs          # 模拟内核
 └── fixtures/                   # 提交到仓库的小样本（无凭据）
 ```
 

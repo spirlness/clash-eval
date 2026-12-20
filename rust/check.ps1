@@ -40,8 +40,6 @@ try {
         Invoke-CheckedCommand $env:CNODES_TEST_MIHOMO @('-v')
     }
     if ($Suite -in 'Fast','Offline','Bench') { $env:CARGO_NET_OFFLINE = 'true' }
-    Invoke-CheckedCommand python @('-B','rust/test-support/test_live_gate.py')
-    Invoke-CheckedCommand python @('-B','rust/test-support/test_live_unit.py')
     $manifest = @('--manifest-path','rust\Cargo.toml')
     $workspace = @('--locked','--workspace') + $manifest
     Invoke-CheckedCommand cargo (@('fmt','--all') + $manifest + @('--','--check'))
@@ -60,6 +58,7 @@ try {
     Invoke-CheckedCommand cargo $tests
     if ($Suite -in 'Full','Live') {
         Invoke-CheckedCommand cargo (@('test','--locked','-p','cnodes-core','--test','core','--test','build_pc') + $manifest + @('--','--ignored'))
+        Invoke-CheckedCommand cargo (@('test','--locked','-p','cnodes-test-support') + $manifest + @('--','--ignored'))
     }
     if ($Suite -eq 'Fast') { $metadata.passed=$true; $metadata | ConvertTo-Json | Set-Content $report; return }
     $compiler = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -107,13 +106,13 @@ try {
         Invoke-CheckedCommand node @('rust/test-support/replay.cjs','--smoke') | Tee-Object -FilePath rust/target/smoke.jsonl
     }
     if ($Suite -eq 'Live') {
-        $liveArgs = @('-B','rust/test-support/live.py','--config',$Config,'--candidate-hash',$metadata.candidate)
+        $liveArgs = @('run','--locked','--quiet','-p','cnodes-test-support') + $manifest +
+            @('--','live','--config',$Config,'--candidate-hash',$metadata.candidate)
         if ($Baseline) { $liveArgs += @('--baseline',$Baseline) }
         if ($BaselineHash) { $liveArgs += @('--baseline-hash',$BaselineHash) }
         if ($ExitFixture) { $liveArgs += @('--exit-fixture',$ExitFixture) }
-        Invoke-CheckedCommand python @('-B','rust/test-support/test_live.py')
         $metadata | ConvertTo-Json | Set-Content $report
-        Invoke-CheckedCommand python $liveArgs
+        Invoke-CheckedCommand cargo $liveArgs
         $metadata.evidence = (Get-Content -Raw rust/target/live-result.json | ConvertFrom-Json).evidence
     }
     $metadata.passed=$true

@@ -1,0 +1,32 @@
+[package]
+name = "cnodes-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Private Live acceptance, evidence checks and exit fixture preparation"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+cnodes-core = { path = "../crates/cnodes-core" }
+regex.workspace = true
+ring = "0.17"
+serde_json.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+chrono.workspace = true
+ctrlc.workspace = true
+reqwest.workspace = true
+serde_yaml_ng.workspace = true
+tiny_http.workspace = true
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }

@@ -138,6 +138,7 @@ clash-eval/
 ├── rust/                        # Rust workspace
 │   ├── crates/cnodes-cli/       # 命令行与跨进程锁
 │   ├── crates/cnodes-core/      # 下载、候选池、扫描、验证和发布
+│   ├── test-support/            # Rust 验收工具、隔离回放与测试内核
 │   ├── fixtures/                # 测试样本
 │   └── target/release/cnodes.exe # 本机运行程序
 ├── config/

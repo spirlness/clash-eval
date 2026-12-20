@@ -1,8 +1,8 @@
 # 测试与开发
 
 在 Windows PowerShell 7 中从仓库根运行。依赖 Rust 1.88 或更新版本、rustfmt、Clippy。
-所有套件需要 Python 3.10+。Offline、CI、Full 和 Bench 还使用 Node.js 22 或更新版本及 Windows .NET Framework 4 的 csc.exe。
-`Live` 套件另需本机 `psutil` 与 `PyYAML`（已在 [rust/test-support/pyproject.toml](../rust/test-support/pyproject.toml) 声明，推荐 `uv sync --project rust/test-support` 或使用 `uv run --project rust/test-support`）。
+离线验收、样本冻结和 Live 由 [cnodes-test-support](../rust/test-support/Cargo.toml) 提供，所有套件均无需 Python。默认生产构建不包含此工具。
+除 Fast 外，各套件的隔离回放还使用 Node.js 22 或更新版本及 Windows .NET Framework 4 的 csc.exe。
 所有 Cargo 命令读取仓库中的锁文件。测试脚本临时隔离本机 CNODES_CONFIG、CNODES_ROOT 和编译目录设置，退出时恢复。
 避免与维护、扫描、验证或并行测试同时运行。Windows 上检测到已有维护锁时最多等待 20 分钟，超时退出，不关闭现有进程。
 
@@ -21,15 +21,15 @@ cargo test --locked --manifest-path rust\Cargo.toml -p cnodes-core checkpoint_in
 
 | 套件 | 范围 |
 | --- | --- |
-| Fast | 格式、Clippy 全目标零警告、Python 规则单测及全部可移植 Rust 单元与集成测试 |
+| Fast | 格式、Clippy 全目标零警告、离线验收规则、固定抽样及全部可移植 Rust 单元与集成测试 |
 | Offline | Fast、独立 release 构建、模拟控制器（含 `build-phone` + `build-pc --apply` 提交闭环）、故障注入及中断恢复，全程使用本机依赖缓存 |
 | CI | Fast、独立 release 构建、模拟故障回放。Windows GitHub Actions 在 push、PR 或手动触发时运行 |
-| Full | 包含 CI 全部检查，另执行标记 `#[ignore]` 且依赖本机 mihomo 的三个内核测试和一个电脑端预览测试 |
+| Full | 包含 CI 全部检查，另执行依赖本机 mihomo 的三个内核测试、一个电脑端预览测试和两个使用模拟工作站的沙箱恢复测试 |
 | Bench | Fast、独立 release 构建和指定基线的三轮交替对照 |
-| Live | 包含 Full、隔离沙箱路由单测（`test_live.py`）以及真实网络与基线对照验收（`live.py` + `live_gate.py`，需本机 `mihomo`、`Country.mmdb`、`psutil`、`PyYAML` 及隔离基线副本） |
+| Live | 包含 Full，另用独立的基线程序和已冻结的出口样本执行实网对照，会短暂切换并恢复工作站 TUN |
 
 Fast、Offline、Bench 强制 Cargo 离线，依赖必须事先缓存。CI 允许下载构建依赖，测试仅使用回环服务。Full 与 Live 使用默认安装位置的 mihomo 和 coretest/Country.mmdb，后者可以用 CNODES_TEST_COUNTRY_MMDB 指定。
-4 个依赖本机内核的集成测试与真实联网用例 ip_api_live_lookup 均已标 `#[ignore]`，直接执行 `cargo test --locked --workspace --manifest-path rust\Cargo.toml` 即可跑通全部可移植测试；仅 `Full` / `Live` 会通过 `--ignored` 显式运行那 4 个本机内核测试。脚本每步检查退出码。只有全部通过时才可把构建标为已验证。
+直接执行 `cargo test --locked --workspace --manifest-path rust\Cargo.toml` 可运行全部可移植测试。仅 `Full` / `Live` 会通过 `--ignored` 显式运行上述本机内核测试。脚本每步检查退出码。只有全部通过时才可把构建标为已验证。
 
 ## 故障回归与计时
 
@@ -126,13 +126,28 @@ scan 的差异很小。这批节点走 UDP 协议，不能据此评估 TCP、DNS
 
 ## 实网验收
 
-`rust/test-support/live_gate.py` 是只读验收工具，使用 Python 3 标准库。常规 CI 只运行规则的反例测试，不执行真实维护。每次候选推广前，在本地对隔离测试证据运行检查。退出码非零时不推广。缺失证据、性能未达标和质量下降都阻止验收。
+从仓库根运行 [gate](../rust/test-support/src/gate.rs) 可只读复核已有证据。常规 CI 只运行离线测试。退出码 0 表示通过，1 表示报告完整但未达标，2 表示参数、证据或执行有误。退出码非零时不推广。
 
 ```powershell
-python -B rust/test-support/test_live_gate.py
-python -B rust/test-support/live_gate.py data/compare/live-gate-20261213/burst/trial6
+cargo test --locked --manifest-path rust/Cargo.toml -p cnodes-test-support
+if ($LASTEXITCODE -ne 0) { throw "验收工具自测失败" }
+$trial = Get-ChildItem -Path 'data/compare/live-*/trial' -Directory |
+    Sort-Object FullName -Descending | Select-Object -First 1
+if (!$trial) { throw "没有可复核的本地验收记录" }
+cargo run --locked --manifest-path rust/Cargo.toml -p cnodes-test-support -- gate $trial.FullName
 if ($LASTEXITCODE -ne 0) { throw "实网验收未通过" }
 ```
+
+Windows 上可用 `live --preflight` 核对当前配置、候选及基线程序摘要、样本、控制器和本机文件。预检调用 `doctor`，不切换 TUN。先用 Full 构建候选，基线文件和预先记录的 SHA-256 在下面的两条命令中保持一致。
+
+```powershell
+$candidate = (Get-FileHash rust/target/candidate/release/cnodes.exe).Hash
+$baseline = '预先保留的基线副本路径'
+$pinned = '基线冻结时记录的 SHA-256'
+cargo run --locked --manifest-path rust/Cargo.toml -p cnodes-test-support -- live --preflight --candidate-hash $candidate --baseline $baseline --baseline-hash $pinned
+```
+
+需要执行真实验收时运行 `.\rust\check.ps1 -Suite Live -Baseline $baseline -BaselineHash $pinned`。实测会暂时关闭工作站 TUN，电脑热加载和订阅写入仅发往隔离副本。原始证据保存在 `data/compare/live-*/trial`，汇总保存在 `rust/target/live-result.json`。省略基线参数时沿用历史基线和固定摘要。
 
 ### 实测口径
 
@@ -154,7 +169,7 @@ Live 在历史组之外，从上次与本次都通过 HTTPS 且出口已知的�
 
 本次取 28 份正式扫描（截至本地运行 `20261219-1055`）及 8 份 P0 之前的隔离扫描（UTC 13:00 前）中曾经缺失出口的连接，与上述正式运行的握手成功列表取交集。恰好 21 个不同身份全部入选，包括当次仍缺失出口的 6 个。选取时不读取候选版本本轮的结果。去除测量字段后按连接身份摘要排序，冻结文件 SHA-256 为 `649632d92a91a75715688b98cc6f7f135f1e441d4422cb0ce2f44b200310668e`。
 
-在仓库根目录用 `python -B rust/test-support/freeze_exits.py --anchor 20261219-1055 --before-utc 20261219-130000` 离线复核。原始文件与来源清单保存在 Git 忽略的 `data/compare/exit-fixtures/20261219/`，包含私密连接信息，不上传。新机器缺少历史记录时，可从保留证据的 `missing1A/pool.json` 恢复同摘要的输入。
+历史扫描齐全时，在仓库根目录用 `cargo run --locked --manifest-path rust/Cargo.toml -p cnodes-test-support -- freeze-exits --anchor 20261219-1055 --before-utc 20261219-130000` 离线复核。原始文件与来源清单保存在 Git 忽略的 `data/compare/exit-fixtures/20261219/`，包含私密连接信息，不上传。新机器缺少历史记录时，可从保留证据的 `missing1A/pool.json` 恢复同摘要的输入。
 
 后续轮换须在新一轮实测前确定正式扫描和历史截止时间。脚本在符合条件的身份不足 21 个时拒绝生成，超过时按摘要顺序取前 21 个。使用 `--write` 仅能创建新目录。将新摘要和默认路径登记到验收脚本，同时保留旧摘要的复核能力。不得根据候选成败调整样本或在同一试验内交换节点。验收启动时将固定摘要写入 `baseline.json`，四轮都核对相同文件字节，不使用热缓存。
 按 A、B、B、A 在四个独立目录 missing1A、missing2B、missing3B、missing4A 复查，
