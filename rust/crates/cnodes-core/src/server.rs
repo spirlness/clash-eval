@@ -298,8 +298,8 @@ fn respond_redirect(request: Request, location: &str) -> u16 {
 
 /// 返回状态码，便于调用方记录访问日志。
 fn serve_file(request: Request, root: &Path, token: Option<&str>) -> u16 {
-    let raw_path = request.url().split('?').next().unwrap_or("/").to_string();
-    let (internal_path, redirect_prefix) = match authorize_and_strip(&raw_path, token) {
+    let raw_path = request.url().split('?').next().unwrap_or("/");
+    let (internal_path, redirect_prefix) = match authorize_and_strip(raw_path, token) {
         Ok(parts) => parts,
         Err(Some(location)) => return respond_redirect(request, &location),
         Err(None) => return respond_text(request, 401, "401 Unauthorized"),
@@ -405,18 +405,23 @@ fn header(name: &str, value: &str) -> Header {
 }
 
 fn content_type(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .map(|ext| ext.to_string_lossy().to_lowercase())
-        .as_deref()
-    {
-        Some("html") | Some("htm") => "text/html; charset=utf-8",
-        Some("txt") => "text/plain; charset=utf-8",
-        Some("json") => "application/json",
-        Some("png") => "image/png",
-        Some("zip") => "application/zip",
-        Some("yaml") | Some("yml") => "application/yaml",
-        _ => "application/octet-stream",
+    let Some(ext) = path.extension().and_then(OsStr::to_str) else {
+        return "application/octet-stream";
+    };
+    if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
+        "text/html; charset=utf-8"
+    } else if ext.eq_ignore_ascii_case("txt") {
+        "text/plain; charset=utf-8"
+    } else if ext.eq_ignore_ascii_case("json") {
+        "application/json"
+    } else if ext.eq_ignore_ascii_case("png") {
+        "image/png"
+    } else if ext.eq_ignore_ascii_case("zip") {
+        "application/zip"
+    } else if ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml") {
+        "application/yaml"
+    } else {
+        "application/octet-stream"
     }
 }
 
@@ -521,5 +526,29 @@ mod tests {
         }
         assert!(try_header("Location", "/ok/").is_some());
         assert!(try_header("Location", "/bad\r\nX-Inject: 1").is_none());
+    }
+
+    #[test]
+    fn content_type_matches_ascii_case_insensitively() {
+        use super::content_type;
+        use std::path::Path;
+
+        for (file, expected) in [
+            ("index.html", "text/html; charset=utf-8"),
+            ("INDEX.HTML", "text/html; charset=utf-8"),
+            ("page.HtM", "text/html; charset=utf-8"),
+            ("sub.txt", "text/plain; charset=utf-8"),
+            ("SUB.TXT", "text/plain; charset=utf-8"),
+            ("meta.Json", "application/json"),
+            ("qr.PNG", "image/png"),
+            ("bundle.ZiP", "application/zip"),
+            ("clash.yaml", "application/yaml"),
+            ("clash.YML", "application/yaml"),
+            ("clash.YaMl", "application/yaml"),
+            ("archive.bin", "application/octet-stream"),
+            ("noext", "application/octet-stream"),
+        ] {
+            assert_eq!(content_type(Path::new(file)), expected, "{file}");
+        }
     }
 }

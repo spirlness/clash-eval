@@ -168,13 +168,31 @@ pub fn compose_pc(cfg: &Config, verified: &[Node], sub: &Value) -> Result<(Value
     }
 
     // 旧底座：原配置必须通过验证且延迟达标。
-    let mut bases: Vec<Node> = kept
-        .iter()
-        .filter(|node| node_name(node).starts_with(BASE_PREFIX))
-        .cloned()
-        .collect();
+    // 正常情况下节点不会同时是 base 与 chained，直接移动所有权避免冗余深拷贝。
+    let mut bases: Vec<Node> = Vec::new();
+    let mut existing_direct: Vec<Node> = Vec::new();
+    let mut chained: Vec<Node> = Vec::new();
+    for node in kept {
+        let is_base = node_name(&node).starts_with(BASE_PREFIX);
+        let is_chained = nbool(&node, "dialer-proxy");
+        if is_base && is_chained {
+            bases.push(node.clone());
+            chained.push(node);
+        } else if is_base {
+            bases.push(node);
+        } else if is_chained {
+            chained.push(node);
+        } else {
+            existing_direct.push(node);
+        }
+    }
     let mut base_eps: HashSet<(String, i64)> = bases.iter().map(endpoint_key).collect();
-    let mut used_names: HashSet<String> = kept.iter().map(node_name).collect();
+    let mut used_names: HashSet<String> = bases
+        .iter()
+        .chain(&existing_direct)
+        .chain(&chained)
+        .map(node_name)
+        .collect();
     // Historical dialer references must not bind to a different newly generated proxy.
     used_names.extend(dropped.iter().cloned());
 
@@ -209,26 +227,16 @@ pub fn compose_pc(cfg: &Config, verified: &[Node], sub: &Value) -> Result<(Value
         proxy.insert("name".to_string(), Value::String(name));
         picked_bases.push(proxy);
     }
+    let new_base_names: Vec<String> = picked_bases.iter().map(node_name).collect();
     base_eps.extend(picked_bases.iter().map(endpoint_key));
-    bases.extend(picked_bases.iter().cloned());
+    bases.extend(picked_bases);
     let base_names: Vec<String> = bases.iter().map(node_name).collect();
 
-    let mut chained: Vec<Node> = kept
-        .iter()
-        .filter(|node| nbool(node, "dialer-proxy"))
-        .cloned()
-        .collect();
     if bases.is_empty() && !chained.is_empty() {
         dropped.extend(chained.iter().map(node_name));
         chained.clear();
     }
 
-    let existing_direct: Vec<Node> = kept
-        .iter()
-        .filter(|node| !nbool(node, "dialer-proxy"))
-        .filter(|node| !node_name(node).starts_with(BASE_PREFIX))
-        .cloned()
-        .collect();
     // 历史直连可能与底座同端点（Python 注释：用于保留 HK/US 地区分组），
     // 这里只保证本轮新增不重复。
     let mut existing_eps: HashSet<(String, i64)> = base_eps;
@@ -242,18 +250,20 @@ pub fn compose_pc(cfg: &Config, verified: &[Node], sub: &Value) -> Result<(Value
         }
     }
 
+    // 预先按延迟做一次稳定排序，各地区直接顺序扫描，避免按地区重复分配与排序。
+    let mut surv_by_best = surv.clone();
+    surv_by_best.sort_by_key(|node| best_or(node, MISSING_BEST_MS));
+
     let mut new_direct: Vec<Node> = Vec::new();
+    let mut new_direct_names: Vec<String> = Vec::new();
     for cc in &regions {
-        let mut pool: Vec<&Node> = surv
-            .iter()
-            .copied()
-            .filter(|node| nstr(node, "_exit") == Some(cc.as_str()))
-            .collect();
-        pool.sort_by_key(|node| best_or(node, MISSING_BEST_MS));
         let mut got = 0i64;
-        for node in pool {
+        for &node in &surv_by_best {
             if got >= direct_per_region {
                 break;
+            }
+            if nstr(node, "_exit") != Some(cc.as_str()) {
+                continue;
             }
             let best_ms = best_or(node, MISSING_BEST_MS);
             if best_ms > direct_max_ms {
@@ -273,15 +283,23 @@ pub fn compose_pc(cfg: &Config, verified: &[Node], sub: &Value) -> Result<(Value
                 }
             };
             got += 1;
+            new_direct_names.push(name.clone());
             proxy.insert("name".to_string(), Value::String(name));
             new_direct.push(proxy);
         }
     }
 
-    let mut proxies: Vec<Node> = bases;
-    proxies.extend(existing_direct.iter().cloned());
-    proxies.extend(new_direct.iter().cloned());
-    proxies.extend(chained.iter().cloned());
+    let mut direct_names: Vec<String> =
+        Vec::with_capacity(existing_direct.len() + new_direct_names.len());
+    direct_names.extend(existing_direct.iter().map(node_name));
+    direct_names.extend(new_direct_names.iter().cloned());
+
+    let mut proxies: Vec<Node> =
+        Vec::with_capacity(bases.len() + existing_direct.len() + new_direct.len() + chained.len());
+    proxies.extend(bases);
+    proxies.extend(existing_direct);
+    proxies.extend(new_direct);
+    proxies.extend(chained);
     let mut seen_names: HashSet<String> = HashSet::new();
     proxies.retain(|node| seen_names.insert(node_name(node)));
     if proxies.is_empty() {
@@ -289,8 +307,6 @@ pub fn compose_pc(cfg: &Config, verified: &[Node], sub: &Value) -> Result<(Value
     }
 
     let names: Vec<String> = proxies.iter().map(node_name).collect();
-    let mut direct_names: Vec<String> = existing_direct.iter().map(node_name).collect();
-    direct_names.extend(new_direct.iter().map(node_name));
 
     let direct_set: HashSet<&str> = direct_names.iter().map(String::as_str).collect();
     let base_set: HashSet<&str> = base_names.iter().map(String::as_str).collect();
@@ -349,10 +365,11 @@ pub fn compose_pc(cfg: &Config, verified: &[Node], sub: &Value) -> Result<(Value
         ));
     }
 
+    let total = proxies.len();
     let mut data: Map<String, Value> = (*root).clone();
     data.insert(
         "proxies".to_string(),
-        Value::Array(proxies.iter().cloned().map(Value::Object).collect()),
+        Value::Array(proxies.into_iter().map(Value::Object).collect()),
     );
     data.insert("proxy-groups".to_string(), Value::Array(groups));
 
@@ -363,11 +380,11 @@ pub fn compose_pc(cfg: &Config, verified: &[Node], sub: &Value) -> Result<(Value
     let info = PcInfo {
         surv: surv.len(),
         bases: base_names,
-        new_bases: picked_bases.iter().map(node_name).collect(),
+        new_bases: new_base_names,
         dropped,
-        new_direct: new_direct.iter().map(node_name).collect(),
+        new_direct: new_direct_names,
         counts,
-        total: proxies.len(),
+        total,
     };
     Ok((Value::Object(data), info))
 }
@@ -574,4 +591,84 @@ fn output_proxy_strips_routing_control_fields() {
     assert!(!proxy.contains_key("dialer-proxy"));
     assert!(!proxy.contains_key("interface-name"));
     assert!(!proxy.contains_key("routing-mark"));
+}
+
+#[test]
+fn compose_pc_preserves_stable_order_and_ownership_assembly() {
+    let mut cfg = Config {
+        data: crate::config::defaults(),
+        root: Default::default(),
+        source: None,
+    };
+    cfg.data["pc"]["max_bases"] = json!(1);
+    cfg.data["pc"]["direct_per_region"] = json!(2);
+    cfg.data["pc"]["regions"] = json!(["HK", "US"]);
+    cfg.data["pc"]["group_regions"] = json!(["HK", "US"]);
+    cfg.data["pc"]["keep_base_max_ms"] = json!(800);
+    cfg.data["pc"]["base_max_ms"] = json!(1000);
+    cfg.data["pc"]["direct_max_ms"] = json!(2000);
+
+    let old_base = json!({"name":"BASE0-vless","server":"base.old","type":"vless","port":443});
+    let old_direct =
+        json!({"name":"HK01-ss-direct-0.30s","server":"hk.old","type":"ss","port":443});
+    let old_chained = json!({"name":"Chain01","server":"chain.old","type":"trojan","port":443,"dialer-proxy":"BASE0-vless"});
+    let old_dropped =
+        json!({"name":"US01-ss-direct-0.90s","server":"dead.old","type":"ss","port":443});
+
+    let verified: Vec<Node> = serde_json::from_value(json!([
+        // 旧直连：在 verified 中存活，应保留并推动 HK 序号从 02 开始。
+        {"name":"hk-old-surv","server":"hk.old","type":"ss","port":443,"_https_ok":true,"_exit":"HK","_best":320},
+        // 新底座：hy2 优先级高于 vless，应被选为新增底座（且与 old_base 不同服务器）。
+        {"name":"new-hy2","server":"base.new","type":"hysteria2","port":443,"_https_ok":true,"_exit":"SG","_best":500},
+        // HK 同延迟节点：应保持输入稳定顺序 hk-tie-1 在 hk-tie-2 前。
+        {"name":"hk-tie-1","server":"hk1.new","type":"vless","port":443,"_https_ok":true,"_exit":"HK","_best":300},
+        {"name":"hk-tie-2","server":"hk2.new","type":"vless","port":443,"_https_ok":true,"_exit":"HK","_best":300},
+        {"name":"hk-slow","server":"hk3.new","type":"vless","port":443,"_https_ok":true,"_exit":"HK","_best":450},
+        // US 节点：按延迟升序选取 us-fast 再 us-mid，跳过超阈值节点。
+        {"name":"us-slow","server":"us1.new","type":"ss","port":443,"_https_ok":true,"_exit":"US","_best":2500},
+        {"name":"us-mid","server":"us2.new","type":"ss","port":443,"_https_ok":true,"_exit":"US","_best":700},
+        {"name":"us-fast","server":"us3.new","type":"ss","port":443,"_https_ok":true,"_exit":"US","_best":200},
+    ]))
+    .unwrap();
+
+    let sub = json!({
+        "proxies": [old_base, old_direct, old_chained, old_dropped]
+    });
+    let (result, info) = compose_pc(&cfg, &verified, &sub).unwrap();
+    let names: Vec<&str> = result["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(info.new_bases, vec!["BASE0-hysteria2"]);
+    assert_eq!(info.bases, vec!["BASE0-hysteria2"]);
+    assert_eq!(info.dropped, vec!["BASE0-vless", "US01-ss-direct-0.90s"]);
+    assert_eq!(
+        info.new_direct,
+        vec![
+            "HK02-vless-direct-0.30s",
+            "HK03-vless-direct-0.30s",
+            "US01-ss-direct-0.20s",
+            "US02-ss-direct-0.70s",
+        ]
+    );
+    assert_eq!(
+        names,
+        vec![
+            "BASE0-hysteria2",
+            "HK01-ss-direct-0.30s",
+            "HK02-vless-direct-0.30s",
+            "HK03-vless-direct-0.30s",
+            "US01-ss-direct-0.20s",
+            "US02-ss-direct-0.70s",
+            "Chain01",
+        ]
+    );
+    assert_eq!(
+        result["proxies"][2]["server"], "hk1.new",
+        "同延迟应保持稳定顺序"
+    );
+    assert_eq!(result["proxies"][3]["server"], "hk2.new");
+    assert_eq!(info.total, names.len());
 }

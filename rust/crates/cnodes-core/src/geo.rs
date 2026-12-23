@@ -9,6 +9,7 @@
 //!
 //! 缓存与 pool 都按读取时的键序往返，保持与 Python `dict` 相同的顺序语义。
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::Path;
@@ -195,15 +196,24 @@ pub fn country_distribution(pool: &[Node]) -> Vec<(String, usize)> {
     let mut order: Vec<String> = Vec::new();
     let mut counts: HashMap<String, usize> = HashMap::new();
     for node in pool {
-        let cc = match node.get("_srv_cc") {
-            Some(value) if util::truthy(value) => value_string(value),
-            _ => "?".to_string(),
+        let cc: Cow<'_, str> = match node.get("_srv_cc") {
+            Some(Value::String(s)) => {
+                if s.is_empty() {
+                    Cow::Borrowed("?")
+                } else {
+                    Cow::Borrowed(s.as_str())
+                }
+            }
+            Some(value) if util::truthy(value) => Cow::Owned(value_string(value)),
+            _ => Cow::Borrowed("?"),
         };
-        let count = counts.entry(cc.clone()).or_insert(0);
-        if *count == 0 {
-            order.push(cc);
+        if let Some(slot) = counts.get_mut(cc.as_ref()) {
+            *slot += 1;
+        } else {
+            let owned = cc.into_owned();
+            order.push(owned.clone());
+            counts.insert(owned, 1);
         }
-        *count += 1;
     }
     let mut dist: Vec<(String, usize)> = order
         .into_iter()
@@ -274,18 +284,23 @@ pub fn run(cfg: &Config, run: &Run, args: &GeoArgs) -> Result<GeoInfo> {
     };
 
     for node in &mut pool {
-        let server = node.get("server").map(value_string).unwrap_or_default();
-        let ip = if is_ip(&server) {
-            Some(server)
-        } else {
-            dns.get(&server).and_then(|value| match value {
-                Value::String(ip) if !ip.is_empty() => Some(ip.clone()),
-                _ => None,
-            })
+        let cc = {
+            let server: Cow<'_, str> = match node.get("server") {
+                Some(Value::String(s)) => Cow::Borrowed(s.as_str()),
+                Some(value) => Cow::Owned(value_string(value)),
+                None => Cow::Borrowed(""),
+            };
+            let ip = if is_ip(server.as_ref()) {
+                Some(server.as_ref())
+            } else {
+                dns.get(server.as_ref()).and_then(|value| match value {
+                    Value::String(ip) if !ip.is_empty() => Some(ip.as_str()),
+                    _ => None,
+                })
+            };
+            ip.and_then(|ip_str| geo.get(ip_str).cloned())
+                .unwrap_or(Value::Null)
         };
-        let cc = ip
-            .and_then(|ip| geo.get(&ip).cloned())
-            .unwrap_or(Value::Null);
         node.insert("_srv_cc".to_string(), cc);
     }
 
@@ -341,5 +356,119 @@ fn read_cache(path: &Path) -> Result<Map<String, Value>> {
         Value::Object(map) => Ok(map),
         value if !util::truthy(&value) => Ok(Map::new()),
         _ => bail!("{} 不是 JSON 对象", path.display()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config;
+    use serde_json::json;
+
+    fn node(value: Value) -> Node {
+        value.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn country_distribution_borrows_strings_and_preserves_order() {
+        let pool = vec![
+            node(json!({"_srv_cc": "SG"})),
+            node(json!({"_srv_cc": "HK"})),
+            node(json!({"_srv_cc": ""})),
+            node(json!({"_srv_cc": null})),
+            node(json!({})),
+            node(json!({"_srv_cc": "HK"})),
+            node(json!({"_srv_cc": "US"})),
+            node(json!({"_srv_cc": "SG"})),
+            node(json!({"_srv_cc": 7})),
+            node(json!({"_srv_cc": 0})),
+            node(json!({"_srv_cc": false})),
+            node(json!({"_srv_cc": 7})),
+        ];
+        assert_eq!(
+            country_distribution(&pool),
+            vec![
+                ("?".to_string(), 5),
+                ("SG".to_string(), 2),
+                ("HK".to_string(), 2),
+                ("7".to_string(), 2),
+                ("US".to_string(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn geo_run_annotates_cached_ips_domains_and_missing_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            data: config::defaults(),
+            source: None,
+            root: dir.path().to_path_buf(),
+        };
+        let run = Run {
+            path: dir.path().join("run"),
+        };
+        std::fs::create_dir_all(&run.path).unwrap();
+
+        let pool = json!([
+            {"name": "ip4", "server": "1.1.1.1"},
+            {"name": "ip6", "server": "2001:db8::1"},
+            {"name": "dom-hk", "server": "hk.example.test"},
+            {"name": "dom-empty", "server": "empty.example.test"},
+            {"name": "dom-null-geo", "server": "nullgeo.example.test"},
+            {"name": "missing"},
+            {"name": "num", "server": 12345}
+        ]);
+        let dns_cache = json!({
+            "hk.example.test": "2.2.2.2",
+            "empty.example.test": "",
+            "nullgeo.example.test": "4.4.4.4",
+            "12345": "3.3.3.3"
+        });
+        let ip_geo = json!({
+            "1.1.1.1": "US",
+            "2001:db8::1": "JP",
+            "2.2.2.2": "HK",
+            "3.3.3.3": "HK",
+            "4.4.4.4": null
+        });
+        util::write_json(&run.file("pool.json"), &pool).unwrap();
+        util::write_json(&run.file("dns-cache.json"), &dns_cache).unwrap();
+        util::write_json(&run.file("ip-geo.json"), &ip_geo).unwrap();
+
+        let info = super::run(
+            &cfg,
+            &run,
+            &GeoArgs {
+                country: Some("hk".to_string()),
+                ..GeoArgs::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(info.country, "HK");
+        assert_eq!(info.geo.get("HK"), Some(&2));
+        assert_eq!(info.geo.get("US"), Some(&1));
+        assert_eq!(info.geo.get("JP"), Some(&1));
+        assert_eq!(info.geo.get("?"), Some(&3));
+
+        let annotated: Value = util::read_json(&run.file("pool-geo.json"), Value::Null).unwrap();
+        let ccs: Vec<(&str, Value)> = annotated
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| (n["name"].as_str().unwrap(), n["_srv_cc"].clone()))
+            .collect();
+        assert_eq!(
+            ccs,
+            vec![
+                ("ip4", json!("US")),
+                ("ip6", json!("JP")),
+                ("dom-hk", json!("HK")),
+                ("dom-empty", json!(null)),
+                ("dom-null-geo", json!(null)),
+                ("missing", json!(null)),
+                ("num", json!("HK")),
+            ]
+        );
     }
 }

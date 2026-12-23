@@ -41,7 +41,7 @@ pub fn build(cfg: &Config, run: &Run, args: &BuildPhoneArgs) -> Result<Vec<Phone
             run.name()
         );
     }
-    let nodes = parse_verified(&verified)?;
+    let nodes = parse_verified(verified)?;
     build_checked(cfg, run, args, &nodes, &|| Ok(()))
 }
 
@@ -73,9 +73,10 @@ pub(crate) fn build_checked(
     let staging = crate::phone_output::stage(&out)?;
     let directory = staging.path();
 
+    let mut item_pngs: Vec<Vec<u8>> = Vec::with_capacity(items.len());
     for (index, item) in items.iter_mut().enumerate() {
         let path = directory.join(format!("{:02}-{}.png", index + 1, item.kind));
-        render_qr_png(&item.uri, &path)?;
+        item_pngs.push(render_qr_png(&item.uri, &path)?);
         item.png = Some(path);
     }
 
@@ -88,12 +89,12 @@ pub(crate) fn build_checked(
     let token = crate::phone_output::resolve_phone_token_in(cfg, &out, true)?;
     let url = sub_url_with_token(cfg, token.as_deref());
     let clash_url = clash_sub_url_with_token(cfg, token.as_deref());
-    render_qr_png(&url, &directory.join("00-subscription.png"))?;
+    let sub_png = render_qr_png(&url, &directory.join("00-subscription.png"))?;
 
-    let html = index_html(cfg, run, directory, &url, &clash_url, &items)?;
+    let html = index_html(cfg, run, &url, &clash_url, &items, &sub_png, &item_pngs)?;
     util::write_text(&directory.join("index.html"), &html)?;
 
-    write_zip(directory, &items)?;
+    write_zip(directory, &items, &sub_png, &item_pngs)?;
     let encoded = std::fs::read_to_string(directory.join("shadowrocket-sub.txt"))?;
     if STANDARD.decode(encoded.trim())? != uris.join("\n").as_bytes() {
         bail!("手机订阅回读校验失败")
@@ -546,7 +547,7 @@ fn missing_required(node: &Node, kind: &str) -> Option<&'static str> {
     fields.iter().copied().find(|key| !node.contains_key(*key))
 }
 
-fn parse_verified(value: &Value) -> Result<Vec<Node>> {
+fn parse_verified(value: Value) -> Result<Vec<Node>> {
     let Value::Array(items) = value else {
         bail!("verified.json 格式错误：应为节点数组");
     };
@@ -555,7 +556,7 @@ fn parse_verified(value: &Value) -> Result<Vec<Node>> {
         let Value::Object(node) = item else {
             bail!("verified.json 格式错误：节点应为对象");
         };
-        nodes.push(node.clone());
+        nodes.push(node);
     }
     Ok(nodes)
 }
@@ -677,9 +678,10 @@ fn hostname() -> Option<String> {
     None
 }
 
-fn render_qr_png(text: &str, path: &Path) -> Result<()> {
-    std::fs::write(path, qr_png(text)?)?;
-    Ok(())
+fn render_qr_png(text: &str, path: &Path) -> Result<Vec<u8>> {
+    let bytes = qr_png(text)?;
+    std::fs::write(path, &bytes)?;
+    Ok(bytes)
 }
 
 fn write_subscription_files(out: &Path, uris: &[String]) -> Result<()> {
@@ -721,18 +723,22 @@ fn escape_html(raw: &str) -> String {
 fn index_html(
     cfg: &Config,
     run: &Run,
-    out: &Path,
     url: &str,
     clash_url: &str,
     items: &[PhoneItem],
+    sub_png: &[u8],
+    item_pngs: &[Vec<u8>],
 ) -> Result<String> {
+    if items.len() != item_pngs.len() {
+        bail!("二维码数量与节点条目不一致");
+    }
     let title = escape_html(&cfg.get_str("phone.title", "None"));
     let date = escape_html(&html_date(&run.name()));
     let url = escape_html(url);
     let clash_url = escape_html(clash_url);
     let count = items.len();
 
-    let subscription = STANDARD.encode(std::fs::read(out.join("00-subscription.png"))?);
+    let subscription = STANDARD.encode(sub_png);
     let mut cards = format!(
         "<div class=\"card sub-card\"><div class=\"hd\">📲 一键订阅（{count} 条）</div>\n      \
          <div class=\"ty\">{url}</div>\n      \
@@ -740,12 +746,8 @@ fn index_html(
          <div class=\"st\">手机与电脑需同一 Wi-Fi</div>\n      \
          <img src=\"data:image/png;base64,{subscription}\" alt=\"subscription\"></div>"
     );
-    for item in items {
-        let png = item
-            .png
-            .as_ref()
-            .ok_or_else(|| anyhow!("条目缺少二维码路径：{}", item.label))?;
-        let encoded = STANDARD.encode(std::fs::read(png)?);
+    for (item, png_bytes) in items.iter().zip(item_pngs.iter()) {
+        let encoded = STANDARD.encode(png_bytes);
         let label = escape_html(&item.label);
         let desc = escape_html(&item.desc);
         cards.push_str(&format!(
@@ -777,26 +779,34 @@ img{{width:100%;max-width:260px;height:auto;image-rendering:pixelated}}
     ))
 }
 
-fn write_zip(out: &Path, items: &[PhoneItem]) -> Result<()> {
+fn write_zip(out: &Path, items: &[PhoneItem], sub_png: &[u8], item_pngs: &[Vec<u8>]) -> Result<()> {
     use std::io::Write;
+
+    if items.len() != item_pngs.len() {
+        bail!("二维码数量与节点条目不一致");
+    }
 
     let mut writer = zip::ZipWriter::new(std::fs::File::create(out.join("shadowrocket-qr.zip"))?);
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
 
-    let mut paths: Vec<PathBuf> = items.iter().filter_map(|item| item.png.clone()).collect();
-    paths.push(out.join("00-subscription.png"));
-    paths.push(out.join("shadowrocket-nodes.txt"));
-    paths.push(out.join("shadowrocket-sub.txt"));
+    for (item, png_bytes) in items.iter().zip(item_pngs.iter()) {
+        if let Some(path) = item.png.as_ref() {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_string();
+            writer.start_file(name, options)?;
+            writer.write_all(png_bytes)?;
+        }
+    }
+    writer.start_file("00-subscription.png", options)?;
+    writer.write_all(sub_png)?;
 
-    for path in paths {
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .to_string();
+    for name in ["shadowrocket-nodes.txt", "shadowrocket-sub.txt"] {
         writer.start_file(name, options)?;
-        writer.write_all(&std::fs::read(&path)?)?;
+        writer.write_all(&std::fs::read(out.join(name))?)?;
     }
     writer.finish()?;
     Ok(())
@@ -895,12 +905,13 @@ mod tests {
     #[test]
     fn index_html_renders_cards_and_unescaped_css() {
         let dir = tempfile::tempdir().expect("临时目录");
-        render_qr_png(
+        let sub_png = render_qr_png(
             "http://192.168.77.5:59192/shadowrocket-sub.txt",
             &dir.path().join("00-subscription.png"),
         )
         .expect("订阅二维码");
-        render_qr_png("vless://example", &dir.path().join("01-vless.png")).expect("节点二维码");
+        let item_png =
+            render_qr_png("vless://example", &dir.path().join("01-vless.png")).expect("节点二维码");
 
         let cfg = Config {
             data: crate::config::defaults(),
@@ -919,8 +930,16 @@ mod tests {
         }];
         let url = "http://192.168.77.5:59192/shadowrocket-sub.txt";
         let clash_url = "http://192.168.77.5:59192/clash.yaml";
-        let html =
-            index_html(&cfg, &run, dir.path(), url, clash_url, &items).expect("生成 index.html");
+        let html = index_html(
+            &cfg,
+            &run,
+            url,
+            clash_url,
+            &items,
+            &sub_png,
+            std::slice::from_ref(&item_png),
+        )
+        .expect("生成 index.html");
 
         assert!(html.starts_with("<!doctype html><html lang=\"zh\">"));
         assert!(html.ends_with("</body></html>"));
@@ -933,7 +952,14 @@ mod tests {
         assert!(html.contains(clash_url));
         assert!(html.contains("alt=\"🇭🇰 HK 01 vless 0.3s\""));
         assert_eq!(html.matches("<div class=\"card").count(), 2);
-        assert!(html.contains("data:image/png;base64,"));
+        assert!(html.contains(&format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(&sub_png)
+        )));
+        assert!(html.contains(&format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(&item_png)
+        )));
     }
 
     #[test]
@@ -941,9 +967,9 @@ mod tests {
         use std::io::Read;
 
         let dir = tempfile::tempdir().expect("临时目录");
-        let item_png = dir.path().join("01-vless.png");
-        render_qr_png("vless://example", &item_png).expect("节点二维码");
-        render_qr_png(
+        let item_png_path = dir.path().join("01-vless.png");
+        let item_png = render_qr_png("vless://example", &item_png_path).expect("节点二维码");
+        let sub_png = render_qr_png(
             "http://192.168.77.5:59192/shadowrocket-sub.txt",
             &dir.path().join("00-subscription.png"),
         )
@@ -954,10 +980,16 @@ mod tests {
             kind: "vless".to_string(),
             uri: "vless://example".to_string(),
             desc: "vless · hk1.example.com:443".to_string(),
-            png: Some(item_png),
+            png: Some(item_png_path),
         }];
 
-        write_zip(dir.path(), &items).expect("生成 zip");
+        write_zip(
+            dir.path(),
+            &items,
+            &sub_png,
+            std::slice::from_ref(&item_png),
+        )
+        .expect("生成 zip");
 
         let mut archive = zip::ZipArchive::new(
             std::fs::File::open(dir.path().join("shadowrocket-qr.zip")).expect("打开 zip"),
@@ -983,6 +1015,28 @@ mod tests {
                 "shadowrocket-sub.txt",
             ]
         );
+        let mut zipped_sub = Vec::new();
+        archive
+            .by_name("00-subscription.png")
+            .expect("订阅二维码条目")
+            .read_to_end(&mut zipped_sub)
+            .expect("读取订阅二维码");
+        assert_eq!(zipped_sub, sub_png);
+        assert_eq!(
+            zipped_sub,
+            std::fs::read(dir.path().join("00-subscription.png")).expect("磁盘订阅二维码")
+        );
+        let mut zipped_item = Vec::new();
+        archive
+            .by_name("01-vless.png")
+            .expect("节点二维码条目")
+            .read_to_end(&mut zipped_item)
+            .expect("读取节点二维码");
+        assert_eq!(zipped_item, item_png);
+        assert_eq!(
+            zipped_item,
+            std::fs::read(dir.path().join("01-vless.png")).expect("磁盘节点二维码")
+        );
         let mut text = String::new();
         archive
             .by_name("shadowrocket-nodes.txt")
@@ -991,6 +1045,15 @@ mod tests {
             .expect("读取 nodes");
         let nl = if cfg!(windows) { "\r\n" } else { "\n" };
         assert_eq!(text, format!("vless://example{nl}"));
+    }
+
+    #[test]
+    fn parse_verified_moves_objects_and_validates_shape() {
+        let nodes = parse_verified(json!([{"type": "vless", "server": "a.example"}])).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["server"], "a.example");
+        assert!(parse_verified(json!({})).is_err());
+        assert!(parse_verified(json!(["bad"])).is_err());
     }
 
     #[test]

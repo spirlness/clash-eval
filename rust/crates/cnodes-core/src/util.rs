@@ -143,8 +143,8 @@ pub fn read_json(path: &Path, default: Value) -> Result<Value> {
     if !path.exists() {
         return Ok(default);
     }
-    let text = std::fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&text)?)
+    let bytes = std::fs::read(path)?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 /// 原子写入 JSON（先写 `.tmp` 再替换）。
@@ -270,6 +270,9 @@ pub fn dump_yaml(path: &Path, obj: &Value) -> Result<PathBuf> {
 /// 1. 先把会歧义的字符串换成唯一占位符（布尔/数字等非字符串标量不受影响）；
 /// 2. 序列化后再把占位符替换成单引号标量。
 pub fn yaml_text(obj: &Value) -> Result<String> {
+    if !has_yaml11_ambiguous(obj) {
+        return Ok(serde_yaml_ng::to_string(obj)?);
+    }
     let mut prepared = obj.clone();
     let nonce = format!(
         "cnodesq{}{:x}",
@@ -287,6 +290,18 @@ pub fn yaml_text(obj: &Value) -> Result<String> {
         return Ok(text);
     }
     restore_quotes(&text, &nonce, quotes)
+}
+
+/// 只读零分配检查 JSON 树中是否存在 YAML 1.1 会误解析的字符串值或键。
+fn has_yaml11_ambiguous(value: &Value) -> bool {
+    match value {
+        Value::String(text) => yaml11_ambiguous(text),
+        Value::Array(items) => items.iter().any(has_yaml11_ambiguous),
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, item)| yaml11_ambiguous(key) || has_yaml11_ambiguous(item)),
+        _ => false,
+    }
 }
 
 fn restore_quotes(text: &str, nonce: &str, mut quotes: Vec<(String, String)>) -> Result<String> {
@@ -330,15 +345,21 @@ fn quote_ambiguous_strings(value: &mut Value, nonce: &str, quotes: &mut Vec<(Str
             }
         }
         Value::Object(map) => {
-            let old = std::mem::take(map);
-            for (key, mut item) in old {
-                quote_ambiguous_strings(&mut item, nonce, quotes);
-                let key = if yaml11_ambiguous(&key) {
-                    push_quote(nonce, quotes, &key)
-                } else {
-                    key
-                };
-                map.insert(key, item);
+            if map.keys().any(|k| yaml11_ambiguous(k)) {
+                let old = std::mem::take(map);
+                for (key, mut item) in old {
+                    quote_ambiguous_strings(&mut item, nonce, quotes);
+                    let key = if yaml11_ambiguous(&key) {
+                        push_quote(nonce, quotes, &key)
+                    } else {
+                        key
+                    };
+                    map.insert(key, item);
+                }
+            } else {
+                for item in map.values_mut() {
+                    quote_ambiguous_strings(item, nonce, quotes);
+                }
             }
         }
         _ => {}
@@ -361,15 +382,50 @@ fn yaml11_ambiguous(text: &str) -> bool {
     static FLOAT_RE: OnceLock<Regex> = OnceLock::new();
     static DATE_RE: OnceLock<Regex> = OnceLock::new();
 
-    let lower = text.to_ascii_lowercase();
     if text.chars().any(char::is_control) {
         return false;
     }
-    if matches!(
-        lower.as_str(),
-        "" | "y" | "yes" | "n" | "no" | "true" | "false" | "on" | "off" | "~" | "null"
+    match text.len() {
+        0 => return true,
+        1 => {
+            if matches!(text.as_bytes()[0], b'y' | b'Y' | b'n' | b'N' | b'~') {
+                return true;
+            }
+        }
+        2 => {
+            if text.eq_ignore_ascii_case("no") || text.eq_ignore_ascii_case("on") {
+                return true;
+            }
+        }
+        3 => {
+            if text.eq_ignore_ascii_case("yes") || text.eq_ignore_ascii_case("off") {
+                return true;
+            }
+        }
+        4 => {
+            if text.eq_ignore_ascii_case("true")
+                || text.eq_ignore_ascii_case("null")
+                || text.eq_ignore_ascii_case(".inf")
+                || text.eq_ignore_ascii_case(".nan")
+            {
+                return true;
+            }
+        }
+        5 => {
+            if text.eq_ignore_ascii_case("false")
+                || text.eq_ignore_ascii_case("+.inf")
+                || text.eq_ignore_ascii_case("-.inf")
+            {
+                return true;
+            }
+        }
+        _ => {}
+    }
+    if !matches!(
+        text.as_bytes().first(),
+        Some(b'0'..=b'9' | b'+' | b'-' | b'.')
     ) {
-        return true;
+        return false;
     }
     let int_re = INT_RE.get_or_init(|| {
         Regex::new(
@@ -383,7 +439,6 @@ fn yaml11_ambiguous(text: &str) -> bool {
         )
         .expect("内置浮点正则必须合法")
     });
-    let special_float = matches!(lower.as_str(), ".inf" | "+.inf" | "-.inf" | ".nan");
     // PyYAML 的时间戳：2001-12-15 或 2001-12-15 2:59:43.10 -5（排除控制字符）。
     let date_re = DATE_RE.get_or_init(|| {
         Regex::new(
@@ -391,7 +446,7 @@ fn yaml11_ambiguous(text: &str) -> bool {
         )
         .expect("内置日期正则必须合法")
     });
-    special_float || int_re.is_match(text) || float_re.is_match(text) || date_re.is_match(text)
+    int_re.is_match(text) || float_re.is_match(text) || date_re.is_match(text)
 }
 
 fn yaml_to_json(value: serde_yaml_ng::Value) -> Result<Value> {
@@ -450,18 +505,27 @@ pub fn endpoint_key(node: &Node) -> (String, i64) {
 /// 连接身份包含全部凭据与协议配置，忽略显示名称、字段顺序和流水线元数据。
 /// 仅在内存中比较，禁止记录到日志。
 pub fn identity_key(node: &Node) -> String {
-    let mut comparable = strip_meta(node);
-    comparable.remove("name");
+    let drop_tcp_network = matches!(nstr(node, "type"), Some("vless" | "vmess" | "trojan"))
+        && nstr(node, "network") == Some("tcp");
+    let lower_uuid = nstr(node, "uuid").map(str::to_ascii_lowercase);
+    let mut comparable = Map::with_capacity(node.len());
+    for (key, value) in node {
+        if key.starts_with('_')
+            || key == "name"
+            || key == "server"
+            || key == "port"
+            || (key == "uuid" && lower_uuid.is_some())
+            || (key == "network" && drop_tcp_network)
+        {
+            continue;
+        }
+        comparable.insert(key.clone(), value.clone());
+    }
     let (server, port) = endpoint_key(node);
     comparable.insert("server".into(), Value::from(server));
     comparable.insert("port".into(), Value::from(port));
-    if let Some(uuid) = nstr(node, "uuid") {
-        comparable.insert("uuid".into(), Value::from(uuid.to_ascii_lowercase()));
-    }
-    if matches!(nstr(node, "type"), Some("vless" | "vmess" | "trojan"))
-        && nstr(node, "network") == Some("tcp")
-    {
-        comparable.remove("network");
+    if let Some(uuid) = lower_uuid {
+        comparable.insert("uuid".into(), Value::from(uuid));
     }
     let mut value = Value::Object(comparable);
     value.sort_all_objects();
@@ -684,4 +748,135 @@ fn yaml_text_handles_control_chars_in_date_prefix_safely() {
     let text = yaml_text(&value).expect("控制字符日期字符串应安全序列化");
     let decoded: Value = serde_yaml_ng::from_str(&text).expect("应能无损回读");
     assert_eq!(decoded, value);
+}
+
+#[test]
+fn yaml11_ambiguous_matches_keywords_special_floats_and_literals() {
+    for kw in [
+        "", "y", "Y", "yes", "YES", "n", "N", "no", "No", "true", "TRUE", "false", "False", "on",
+        "ON", "off", "Off", "~", "null", "NULL", ".inf", "+.INF", "-.Inf", ".nan", ".NaN",
+    ] {
+        assert!(yaml11_ambiguous(kw), "expected ambiguous: {kw:?}");
+    }
+    for lit in [
+        "0",
+        "42",
+        "-1_000",
+        "0x1f",
+        "0b101",
+        "0777",
+        "1.5",
+        ".5",
+        "1.0e3",
+        "2026-12-23",
+    ] {
+        assert!(yaml11_ambiguous(lit), "expected ambiguous literal: {lit:?}");
+    }
+    for plain in [
+        "plain",
+        "example.com",
+        "vless",
+        "proxy-node",
+        "y\n",
+        "true\t",
+        "2026-12-23\n",
+    ] {
+        assert!(!yaml11_ambiguous(plain), "expected unambiguous: {plain:?}");
+    }
+}
+
+#[test]
+fn yaml_text_fast_path_without_ambiguous_strings_roundtrips() {
+    let value = serde_json::json!({
+        "type": "vless",
+        "server": "example.com",
+        "port": 443,
+        "tls": true,
+        "nested": {"flow": "xtls-rprx-vision", "list": ["alpha", "beta"]}
+    });
+    assert!(!has_yaml11_ambiguous(&value));
+    let text = yaml_text(&value).expect("无歧义树应走零克隆快速路径");
+    assert_eq!(serde_yaml_ng::from_str::<Value>(&text).unwrap(), value);
+}
+
+#[test]
+fn identity_key_preserves_non_string_uuid_and_normalizes_string_uuid() {
+    let with_str: Node = serde_json::json!({
+        "_src": "s1",
+        "name": "n1",
+        "type": "vless",
+        "server": "EXAMPLE.COM",
+        "port": "443",
+        "uuid": "550E8400-E29B-41D4-A716-446655440000",
+        "network": "tcp"
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let with_str_norm: Node = serde_json::json!({
+        "name": "n2",
+        "type": "vless",
+        "server": "example.com",
+        "port": 443,
+        "uuid": "550e8400-e29b-41d4-a716-446655440000"
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    assert_eq!(identity_key(&with_str), identity_key(&with_str_norm));
+
+    let num_uuid: Node = serde_json::json!({
+        "name": "n1",
+        "type": "vless",
+        "server": "example.com",
+        "port": 443,
+        "uuid": 12345
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let null_uuid: Node = serde_json::json!({
+        "name": "n1",
+        "type": "vless",
+        "server": "example.com",
+        "port": 443,
+        "uuid": null
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let missing_uuid: Node = serde_json::json!({
+        "name": "n1",
+        "type": "vless",
+        "server": "example.com",
+        "port": 443
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let num_key: Value = serde_json::from_str(&identity_key(&num_uuid)).unwrap();
+    let null_key: Value = serde_json::from_str(&identity_key(&null_uuid)).unwrap();
+    let missing_key: Value = serde_json::from_str(&identity_key(&missing_uuid)).unwrap();
+    assert_eq!(num_key.get("uuid"), Some(&serde_json::json!(12345)));
+    assert_eq!(null_key.get("uuid"), Some(&Value::Null));
+    assert!(missing_key.get("uuid").is_none());
+}
+
+#[test]
+fn read_json_returns_default_when_missing_and_parses_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.json");
+    assert_eq!(
+        read_json(&missing, serde_json::json!({"ok": false})).unwrap(),
+        serde_json::json!({"ok": false})
+    );
+    let present = dir.path().join("present.json");
+    std::fs::write(&present, r#"{"k":"中文","n":42}"#).unwrap();
+    assert_eq!(
+        read_json(&present, Value::Null).unwrap(),
+        serde_json::json!({"k": "中文", "n": 42})
+    );
+    let bad = dir.path().join("bad.json");
+    std::fs::write(&bad, b"\xff\xfe").unwrap();
+    assert!(read_json(&bad, Value::Null).is_err());
 }

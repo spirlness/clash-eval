@@ -4,20 +4,24 @@
 //! 布尔判定复用 `util::nbool`，网络白名单与 base64 解码复用 `parsing` 中的实现，
 //! 避免两份规则漂移。
 
-use std::sync::OnceLock;
-
-use regex::Regex;
 use serde_json::Value;
 
 use crate::parsing::{b64decode_binascii, network_ok, py_int};
 use crate::types::Node;
 use crate::util::{nbool, truthy, value_string};
 
-fn uuid_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-            .expect("内置 UUID 正则必须合法")
+/// 零分配纯字节校验标准 UUID（`8-4-4-4-12` 十六进制）。
+fn is_uuid_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, &b)| {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            b == b'-'
+        } else {
+            b.is_ascii_hexdigit()
+        }
     })
 }
 
@@ -34,6 +38,14 @@ pub(crate) fn is_stripped_proxy_key(key: &str) -> bool {
 
 /// 返回清洗后的副本；无法修复则返回 `None`。
 pub fn clean_node(node: &Node) -> Option<Node> {
+    let kind = node.get("type").and_then(Value::as_str)?;
+    if !matches!(
+        kind,
+        "vless" | "vmess" | "trojan" | "ss" | "hysteria2" | "tuic"
+    ) {
+        return None;
+    }
+
     let mut clean = Node::new();
     for (key, value) in node {
         if is_stripped_proxy_key(key) {
@@ -42,13 +54,7 @@ pub fn clean_node(node: &Node) -> Option<Node> {
         clean.insert(key.clone(), value.clone());
     }
 
-    let kind = clean
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-
-    match kind.as_str() {
+    match kind {
         "vless" => {
             if !uuid_ok(&clean) {
                 return None;
@@ -130,11 +136,9 @@ pub fn clean_node(node: &Node) -> Option<Node> {
 
 /// Python `UUID_RE.match(str(node.get("uuid", "")))` 的完全匹配版本。
 fn uuid_ok(node: &Node) -> bool {
-    let raw = match node.get("uuid") {
-        Some(value) => value_string(value),
-        None => String::new(),
-    };
-    uuid_re().is_match(&raw)
+    node.get("uuid")
+        .and_then(Value::as_str)
+        .is_some_and(is_uuid_str)
 }
 
 /// 读取并规范化 `reality-opts` 的 `public-key`/`short-id` 原始值。
@@ -215,5 +219,37 @@ mod tests {
         ] {
             assert!(!cleaned.contains_key(forbidden), "should strip {forbidden}");
         }
+    }
+
+    #[test]
+    fn is_uuid_str_and_unsupported_type_boundaries() {
+        assert!(is_uuid_str("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(is_uuid_str("550E8400-E29B-41D4-A716-446655440000"));
+        assert!(!is_uuid_str("550e8400-e29b-41d4-a716-44665544000"));
+        assert!(!is_uuid_str("550e8400-e29b-41d4-a716-4466554400000"));
+        assert!(!is_uuid_str("550e8400_e29b-41d4-a716-446655440000"));
+        assert!(!is_uuid_str("550e8400-e29b-41d4-a716-44665544000g"));
+        assert!(!is_uuid_str("550e8400-e29b-41d4-a716-44665544000é"));
+
+        let vless_num_uuid: Node = json!({
+            "type": "vless",
+            "server": "example.com",
+            "port": 443,
+            "uuid": 12345
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(clean_node(&vless_num_uuid).is_none());
+
+        let unknown_type: Node = json!({
+            "type": "wireguard",
+            "server": "example.com",
+            "port": 51820
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(clean_node(&unknown_type).is_none());
     }
 }

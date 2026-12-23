@@ -807,18 +807,22 @@ fn p_tuic(uri: &str) -> Option<Node> {
 
 /// 解析单条 URI；不支持的 scheme 或非法内容返回 `None`。
 pub fn parse_uri(uri: &str) -> Option<Node> {
-    let scheme = match uri.split_once("://") {
-        Some((scheme, _)) => scheme.to_lowercase(),
-        None => uri.to_lowercase(),
-    };
-    let parser: fn(&str) -> Option<Node> = match scheme.as_str() {
-        "vmess" => p_vmess,
-        "vless" => p_vless,
-        "trojan" => p_trojan,
-        "ss" => p_ss,
-        "hysteria2" | "hy2" => p_hy2,
-        "tuic" => p_tuic,
-        _ => return None,
+    let raw_scheme = uri.split_once("://").map_or(uri, |(scheme, _)| scheme);
+    let parser: fn(&str) -> Option<Node> = if raw_scheme.eq_ignore_ascii_case("vmess") {
+        p_vmess
+    } else if raw_scheme.eq_ignore_ascii_case("vless") {
+        p_vless
+    } else if raw_scheme.eq_ignore_ascii_case("trojan") {
+        p_trojan
+    } else if raw_scheme.eq_ignore_ascii_case("ss") {
+        p_ss
+    } else if raw_scheme.eq_ignore_ascii_case("hysteria2") || raw_scheme.eq_ignore_ascii_case("hy2")
+    {
+        p_hy2
+    } else if raw_scheme.eq_ignore_ascii_case("tuic") {
+        p_tuic
+    } else {
+        return None;
     };
     parser(uri.trim())
 }
@@ -1038,7 +1042,10 @@ pub fn parse_text(text: &str, src: &str) -> Vec<Node> {
         return out;
     }
 
-    let head: String = text.chars().take(5000).collect();
+    let head = match text.char_indices().nth(5000) {
+        Some((i, _)) => &text[..i],
+        None => text,
+    };
     let stripped = text.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
     if head.contains("proxies:") || stripped.starts_with("proxies") {
         if let Some(nodes) = yaml_nodes(text, src) {
@@ -1047,7 +1054,10 @@ pub fn parse_text(text: &str, src: &str) -> Vec<Node> {
     }
 
     let decoded;
-    let head300: String = text.chars().take(300).collect();
+    let head300 = match text.char_indices().nth(300) {
+        Some((i, _)) => &text[..i],
+        None => text,
+    };
     let body = if head300.contains("://") {
         text
     } else {
@@ -1075,20 +1085,146 @@ pub fn parse_text(text: &str, src: &str) -> Vec<Node> {
 }
 
 /// YAML 分支：解析成功且顶层是 mapping 时返回 `Some(节点列表)`（可能为空）。
+///
+/// 仅将顶层 `"proxies"` 转换为 `Vec<Node>`，避免将上万条无关 `rules:` 等配置转为 JSON 再丢弃。
 fn yaml_nodes(text: &str, src: &str) -> Option<Vec<Node>> {
-    let Value::Object(mut object) = load_yaml_json(text)? else {
+    if !check_yaml_budget(text) {
         return None;
-    };
-    let mut nodes = Vec::new();
-    if let Some(Value::Array(items)) = object.remove("proxies") {
-        for item in items {
-            if let Value::Object(mut node) = item {
-                node.insert("_src".into(), Value::String(src.to_string()));
-                nodes.push(node);
+    }
+    match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) {
+        Ok(mut value) => {
+            let _ = value.apply_merge();
+            let mut budget = YamlBudget::default();
+            if !check_merged_yaml_budget(&value, &mut budget) {
+                return None;
             }
+            let serde_yaml_ng::Value::Mapping(mut map) = unwrap_yaml_tagged(value) else {
+                return None;
+            };
+            let mut nodes = Vec::new();
+            if let Some(proxies_raw) = map.remove(serde_yaml_ng::Value::String("proxies".into())) {
+                if let serde_yaml_ng::Value::Sequence(items) = unwrap_yaml_tagged(proxies_raw) {
+                    nodes.reserve(items.len());
+                    let mut proxy_budget = YamlBudget::default();
+                    for item in items {
+                        if let Value::Object(mut node) =
+                            yaml_to_json_bounded(item, &mut proxy_budget)?
+                        {
+                            node.insert("_src".into(), Value::String(src.to_string()));
+                            nodes.push(node);
+                        }
+                    }
+                }
+            }
+            Some(nodes)
+        }
+        Err(err) if err.to_string().contains("duplicate entry") => {
+            let proxies = extract_proxies_only_json(text)?;
+            let mut nodes = Vec::new();
+            if let Some(Value::Array(items)) = proxies {
+                nodes.reserve(items.len());
+                for item in items {
+                    if let Value::Object(mut node) = item {
+                        node.insert("_src".into(), Value::String(src.to_string()));
+                        nodes.push(node);
+                    }
+                }
+            }
+            Some(nodes)
+        }
+        Err(_) => None,
+    }
+}
+
+fn unwrap_yaml_tagged(mut value: serde_yaml_ng::Value) -> serde_yaml_ng::Value {
+    while let serde_yaml_ng::Value::Tagged(tagged) = value {
+        value = tagged.value;
+    }
+    value
+}
+
+/// 重复键回退路径：仅反序列化顶层 `"proxies"`，其余顶层键（如 `rules:`）直接跳过。
+/// 顶层非 mapping 时返回 `None`；存在重复顶层 `"proxies"` 键时保留后值。
+fn extract_proxies_only_json(text: &str) -> Option<Option<Value>> {
+    struct TopLevelVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for TopLevelVisitor {
+        type Value = Option<Value>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a YAML mapping at top level")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut proxies: Option<Value> = None;
+            while let Some(key) = map.next_key::<serde_yaml_ng::Value>()? {
+                if key.as_str() == Some("proxies") {
+                    proxies = Some(map.next_value::<Value>()?);
+                } else {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(proxies)
         }
     }
-    Some(nodes)
+
+    let deserializer = serde_yaml_ng::Deserializer::from_str(text);
+    serde::Deserializer::deserialize_map(deserializer, TopLevelVisitor).ok()
+}
+
+/// 零分配预算复核：校验 `apply_merge()` 后的完整 YAML 树仍在节点数与字符串字节数预算内。
+fn check_merged_yaml_budget(value: &serde_yaml_ng::Value, budget: &mut YamlBudget) -> bool {
+    use serde_yaml_ng::Value as Yaml;
+    match value {
+        Yaml::Null | Yaml::Bool(_) | Yaml::Number(_) => budget.charge_node(),
+        Yaml::String(text) => budget.charge_str(text.len()),
+        Yaml::Sequence(items) => {
+            budget.charge_node()
+                && items
+                    .iter()
+                    .all(|item| check_merged_yaml_budget(item, budget))
+        }
+        Yaml::Mapping(mapping) => {
+            budget.charge_node()
+                && mapping.iter().all(|(key, item)| {
+                    budget.charge_str(yaml_key_len(key)) && check_merged_yaml_budget(item, budget)
+                })
+        }
+        Yaml::Tagged(tagged) => check_merged_yaml_budget(&tagged.value, budget),
+    }
+}
+
+fn yaml_key_len(key: &serde_yaml_ng::Value) -> usize {
+    use serde_yaml_ng::Value as Yaml;
+    use std::fmt::{self, Write};
+
+    struct Count(usize);
+    impl Write for Count {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0 = self.0.saturating_add(s.len());
+            Ok(())
+        }
+    }
+
+    match key {
+        Yaml::String(text) => text.len(),
+        Yaml::Bool(true) => 4,
+        Yaml::Bool(false) => 5,
+        Yaml::Null => 4,
+        Yaml::Number(number) => {
+            let mut count = Count(0);
+            let _ = write!(&mut count, "{number}");
+            count.0
+        }
+        other => {
+            let mut count = Count(0);
+            let _ = write!(&mut count, "{other:?}");
+            count.0
+        }
+    }
 }
 
 const YAML_MAX_NODES: usize = 200_000;
@@ -1287,6 +1423,7 @@ fn check_yaml_budget(text: &str) -> bool {
 /// 先用零大对象分配的预算预扫描拦截 alias 乘数放大 DoS，再用
 /// `serde_yaml_ng::Value`（支持 tagged/merge 键）；仅当报错原因明确为重复键时
 /// 才回退到同样受预算约束的 `serde_json::Value` 宽松反序列化。
+#[cfg(test)]
 fn load_yaml_json(text: &str) -> Option<Value> {
     if !check_yaml_budget(text) {
         return None;
@@ -1520,6 +1657,71 @@ mod tests {
         assert!(
             load_yaml_json(&bomb).is_none(),
             "oversized alias expansion must be rejected"
+        );
+    }
+
+    #[test]
+    fn yaml_nodes_handles_many_rules_merge_anchor_and_duplicate_keys() {
+        let mut yaml = String::from(
+            "base: &base\n  type: trojan\n  port: 443\n  password: pw\nproxies:\n  - <<: *base\n    name: n1\n    server: example.com\nrules:\n",
+        );
+        for i in 0..5000 {
+            yaml.push_str(&format!("  - DOMAIN-SUFFIX,r{i}.example.com,DIRECT\n"));
+        }
+        let nodes = yaml_nodes(&yaml, "src:clash").expect("clash yaml should parse");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["name"], "n1");
+        assert_eq!(nodes[0]["port"], 443);
+        assert_eq!(nodes[0]["_src"], "src:clash");
+
+        // 重复键回退分支同样只提取 proxies 并忽略 rules。
+        let dup_yaml = "proxies:\n  - name: a\n    name: b\n    type: ss\n    server: s.example.com\n    port: 8388\nrules:\n  - MATCH,DIRECT\n";
+        let dup_nodes = yaml_nodes(dup_yaml, "src:dup").expect("duplicate key yaml should parse");
+        assert_eq!(dup_nodes.len(), 1);
+        assert_eq!(dup_nodes[0]["name"], "b");
+        assert_eq!(dup_nodes[0]["_src"], "src:dup");
+
+        // 顶层非 mapping 必须返回 None（包括重复键回退外）。
+        assert!(yaml_nodes("- just\n- a\n- list\n", "src:list").is_none());
+    }
+
+    #[test]
+    fn check_merged_yaml_budget_rejects_oversized_tree() {
+        let mut budget = YamlBudget {
+            nodes: YAML_MAX_NODES,
+            string_bytes: 0,
+        };
+        let node = serde_yaml_ng::Value::String("a".into());
+        assert!(!check_merged_yaml_budget(&node, &mut budget));
+
+        let mut str_budget = YamlBudget {
+            nodes: 0,
+            string_bytes: YAML_MAX_STRING_BYTES - 2,
+        };
+        let long = serde_yaml_ng::Value::String("abc".into());
+        assert!(!check_merged_yaml_budget(&long, &mut str_budget));
+
+        let mut ok_budget = YamlBudget::default();
+        let small: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str("base: &b\n  k: v\nitems:\n  - <<: *b\n").unwrap();
+        assert!(check_merged_yaml_budget(&small, &mut ok_budget));
+    }
+
+    #[test]
+    fn parse_uri_and_parse_text_handle_uppercase_scheme_and_utf8_boundaries() {
+        let uri = "TROJAN://secret@example.com:443#node";
+        let node = parse_uri(uri).expect("uppercase scheme should parse");
+        assert_eq!(node["type"], "trojan");
+        assert_eq!(node["server"], "example.com");
+        assert_eq!(node["port"], 443);
+
+        // 含多字节 UTF-8 字符跨越 300/5000 字符边界不 panic。
+        let mut text = "中".repeat(320);
+        text.push_str("\ntrojan://secret@example.com:443#node\n");
+        let parsed = parse_text(&text, "src:utf8");
+        assert!(
+            parsed.is_empty(),
+            "300 字符后才出现 :// 应走 base64 分支并返回空"
         );
     }
 }

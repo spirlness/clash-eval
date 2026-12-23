@@ -202,7 +202,7 @@ fn reload_recovered_runtime(
 pub fn build(cfg: &Config, run: &Run, args: &BuildPcArgs) -> Result<PcInfo> {
     recover_pending(cfg)?;
     let raw = read_json(&run.file("verified.json"), Value::Null)?;
-    let verified = verified_nodes(&raw, run)?;
+    let verified = verified_nodes(raw, run)?;
     build_checked(cfg, run, args, &verified, &|| Ok(()))
 }
 
@@ -275,13 +275,13 @@ pub(crate) fn build_checked(
 // verified.json
 // ---------------------------------------------------------------------------
 
-/// 把 `verified.json` 的数组转成节点列表；缺失或顶层不是数组时报错。
-fn verified_nodes(raw: &Value, run: &Run) -> Result<Vec<Node>> {
+/// 把 `verified.json` 的数组按值移入节点列表；缺失或顶层不是数组时报错。
+fn verified_nodes(raw: Value, run: &Run) -> Result<Vec<Node>> {
     match raw {
         Value::Array(items) => items
-            .iter()
+            .into_iter()
             .map(|item| match item {
-                Value::Object(obj) => Ok(obj.clone()),
+                Value::Object(obj) => Ok(obj),
                 _ => bail!("verified.json 的节点必须是对象"),
             })
             .collect(),
@@ -367,21 +367,27 @@ fn recheck_node(
 fn _prune_empty_groups(data: &mut Value) -> bool {
     let mut changed = false;
     loop {
-        let groups = clone_array(data, "proxy-groups");
-        let empty: BTreeSet<String> = groups
-            .iter()
-            .filter(|group| !group.get("proxies").is_some_and(truthy))
-            .filter_map(node_name)
-            .collect();
+        let empty: BTreeSet<String> = match data.get("proxy-groups").and_then(Value::as_array) {
+            Some(groups) => {
+                // 常见无变更路径：先不可变检查，零克隆、零集合分配直接返回。
+                if !groups.iter().any(|group| {
+                    !group.get("proxies").is_some_and(truthy) && node_name_str(group).is_some()
+                }) {
+                    return changed;
+                }
+                groups
+                    .iter()
+                    .filter(|group| !group.get("proxies").is_some_and(truthy))
+                    .filter_map(node_name)
+                    .collect()
+            }
+            None => return changed,
+        };
         if empty.is_empty() {
             return changed;
         }
-        let kept: Vec<Value> = groups
-            .into_iter()
-            .filter(|group| node_name(group).is_none_or(|name| !empty.contains(&name)))
-            .collect();
-        if let Some(obj) = data.as_object_mut() {
-            obj.insert("proxy-groups".to_string(), Value::Array(kept));
+        if let Some(groups) = data.get_mut("proxy-groups").and_then(Value::as_array_mut) {
+            groups.retain(|group| node_name_str(group).is_none_or(|name| !empty.contains(name)));
         }
         remove_group_members(data, &empty);
         changed = true;
@@ -392,36 +398,52 @@ fn _prune_empty_groups(data: &mut Value) -> bool {
 /// 变空则继续清理。最多 20 轮（与 Python 一致）。
 fn _ensure_groups(data: &mut Value) {
     for _ in 0..20 {
-        let groups: BTreeSet<String> = clone_array(data, "proxy-groups")
-            .iter()
-            .filter_map(node_name)
-            .collect();
-        let names: BTreeSet<String> = clone_array(data, "proxies")
-            .iter()
-            .filter_map(node_name)
-            .collect();
+        let (dropped, drop_flags): (BTreeSet<String>, Vec<bool>) = {
+            let Some(proxies) = data.get("proxies").and_then(Value::as_array) else {
+                return;
+            };
+            // 无任何非空 dialer-proxy 时零克隆、零分配直接返回。
+            if !proxies
+                .iter()
+                .any(|proxy| proxy.get("dialer-proxy").is_some_and(truthy))
+            {
+                return;
+            }
+            let groups: BTreeSet<&str> = data
+                .get("proxy-groups")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().filter_map(node_name_str).collect())
+                .unwrap_or_default();
+            let names: BTreeSet<&str> = proxies.iter().filter_map(node_name_str).collect();
 
-        let mut dropped: BTreeSet<String> = BTreeSet::new();
-        let mut keep: Vec<Value> = Vec::new();
-        for proxy in clone_array(data, "proxies") {
-            if let Some(reference) = proxy.get("dialer-proxy").filter(|value| truthy(value)) {
-                let reference = value_string(reference);
-                if !groups.contains(&reference) && !names.contains(&reference) {
-                    let name = node_name(&proxy).unwrap_or_default();
-                    log(format!(
-                        "  丢弃链路节点 {name}（依赖的 {reference} 不存在）"
-                    ));
-                    dropped.insert(name);
-                    continue;
+            let mut dropped = BTreeSet::new();
+            let mut drop_flags = Vec::new();
+            for (idx, proxy) in proxies.iter().enumerate() {
+                if let Some(reference) = proxy.get("dialer-proxy").filter(|value| truthy(value)) {
+                    let ref_str = value_string(reference);
+                    if !groups.contains(ref_str.as_str()) && !names.contains(ref_str.as_str()) {
+                        let name = node_name(proxy).unwrap_or_default();
+                        log(format!("  丢弃链路节点 {name}（依赖的 {ref_str} 不存在）"));
+                        dropped.insert(name);
+                        if drop_flags.is_empty() {
+                            drop_flags.resize(proxies.len(), false);
+                        }
+                        drop_flags[idx] = true;
+                    }
                 }
             }
-            keep.push(proxy);
-        }
+            (dropped, drop_flags)
+        };
         if dropped.is_empty() {
             return;
         }
-        if let Some(obj) = data.as_object_mut() {
-            obj.insert("proxies".to_string(), Value::Array(keep));
+        if let Some(proxies) = data.get_mut("proxies").and_then(Value::as_array_mut) {
+            let mut idx = 0usize;
+            proxies.retain(|_| {
+                let keep = !drop_flags[idx];
+                idx += 1;
+                keep
+            });
         }
         remove_group_members(data, &dropped);
         _prune_empty_groups(data);
@@ -912,8 +934,12 @@ fn array_len(data: &Value, key: &str) -> usize {
         .unwrap_or(0)
 }
 
+fn node_name_str(node: &Value) -> Option<&str> {
+    node.get("name").and_then(Value::as_str)
+}
+
 fn node_name(node: &Value) -> Option<String> {
-    node.get("name").and_then(Value::as_str).map(str::to_string)
+    node_name_str(node).map(str::to_string)
 }
 
 /// Python `str(list[str])` 风格：`['a', 'b']`。
@@ -1399,5 +1425,47 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(err.to_string().contains("未达到目标"), "{err}");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn ensure_groups_handles_noop_chain_and_unnamed_dangling_node() {
+        let mut clean = json!({
+            "proxies": [node("P1", None)],
+            "proxy-groups": [group("Main", &["P1"])],
+        });
+        let snapshot = clean.clone();
+        _ensure_groups(&mut clean);
+        assert_eq!(clean, snapshot);
+
+        let mut cascaded = json!({
+            "proxies": [
+                {"type": "vless", "server": "x.example", "port": 443, "dialer-proxy": "NO_SUCH"},
+                node("A", Some("NO_SUCH")),
+                node("B", Some("A")),
+                node("C", None),
+            ],
+            "proxy-groups": [
+                group("OnlyA", &["A"]),
+                group("OnlyB", &["B", "OnlyA"]),
+                group("Main", &["OnlyB", "C"]),
+            ],
+        });
+        _ensure_groups(&mut cascaded);
+        assert_eq!(proxy_names(&cascaded), vec!["C"]);
+        assert_eq!(group_names(&cascaded), vec!["Main"]);
+        assert_eq!(cascaded["proxy-groups"][0]["proxies"], json!(["C"]));
+    }
+
+    #[test]
+    fn verified_nodes_moves_objects_and_validates_shape() {
+        let run = Run {
+            path: PathBuf::from("data/runs/test"),
+        };
+        let nodes = verified_nodes(json!([{"name": "n1", "port": 443}]), &run).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["name"], "n1");
+        assert!(verified_nodes(Value::Null, &run).is_err());
+        assert!(verified_nodes(json!({}), &run).is_err());
+        assert!(verified_nodes(json!(["bad"]), &run).is_err());
     }
 }
