@@ -250,11 +250,23 @@ fn execute(
             check()?;
             util::log("[4/6] 真实流量验证");
             boundary = "direct_prepare";
+            summary.current_stage = None;
             let verify_started = std::time::Instant::now();
-            verify::run_for_maintain(cfg, &run, |step| match step {
-                verify::MaintainStep::Prepared => boundary = "verify",
-                verify::MaintainStep::Verified(verified) => {
-                    record_verified(&mut summary, verified);
+            let result = verify::run_for_maintain(cfg, &run, |step| match step {
+                verify::MaintainStep::Prepared => {
+                    boundary = "verify";
+                    summary.current_stage = Some("verify".into());
+                    let _ = summary.write(&run);
+                }
+                verify::MaintainStep::Verified => {
+                    boundary = "direct_restore";
+                    summary.current_stage = None;
+                    let _ = summary.write(&run);
+                }
+            });
+            match result {
+                Ok(verified) => {
+                    record_verified(&mut summary, &verified);
                     summary.stages.push(ops::StageRecord {
                         attempt: summary.attempt,
                         name: "verify".into(),
@@ -262,9 +274,19 @@ fn execute(
                         duration_ms: verify_started.elapsed().as_millis() as u64,
                         error: None,
                     });
-                    boundary = "direct_restore";
+                    verified
                 }
-            })?
+                Err(err) => {
+                    summary.stages.push(ops::StageRecord {
+                        attempt: summary.attempt,
+                        name: boundary.into(),
+                        status: "failed".into(),
+                        duration_ms: verify_started.elapsed().as_millis() as u64,
+                        error: Some(format!("{err:#}")),
+                    });
+                    return Err(err);
+                }
+            }
         };
         boundary = "publish";
 

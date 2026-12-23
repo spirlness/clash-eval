@@ -342,10 +342,12 @@ pub fn run_with_env(
                     backup_path.display()
                 )
             })?;
+            restrict_private_file(&backup_path);
             log(format!("已备份原配置至 {}", backup_path.display()));
         }
         dump_yaml(&target_cfg, &cfg.data)
             .with_context(|| format!("写入配置文件失败：{}", target_cfg.display()))?;
+        restrict_private_file(&target_cfg);
         true
     } else {
         false
@@ -475,6 +477,28 @@ fn resolve_active_profile(
     ProfileMatch::None
 }
 
+fn same_existing_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn restrict_private_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 fn prepare_mmdb(
     args: &InitArgs,
     clash_exe: Option<&Path>,
@@ -487,7 +511,7 @@ fn prepare_mmdb(
     if let Some(ref explicit) = args.mmdb {
         CountryDb::open(explicit)
             .with_context(|| format!("指定的 Country.mmdb 无效或不存在：{}", explicit.display()))?;
-        if !dry_run && explicit != target_mmdb {
+        if !dry_run && !same_existing_file(explicit, target_mmdb) {
             if let Some(parent) = target_mmdb.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -780,5 +804,17 @@ mod tests {
         .unwrap();
         assert!(report.profile.is_none());
         assert!(report.warnings.iter().any(|w| w.contains("AirportSub")));
+    }
+
+    #[test]
+    fn same_existing_file_detects_equivalent_paths_without_truncating() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("Country.mmdb");
+        std::fs::write(&file, b"mmdb-bytes").unwrap();
+        let nested = tmp.path().join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let equiv = nested.join("..").join("Country.mmdb");
+        assert!(same_existing_file(&file, &equiv));
+        assert_eq!(std::fs::read(&file).unwrap(), b"mmdb-bytes");
     }
 }

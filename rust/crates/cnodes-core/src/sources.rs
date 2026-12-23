@@ -672,7 +672,11 @@ fn history(cfg: &Config) -> HashMap<String, Health> {
             crate::util::read_json(&run.file("verified.json"), Value::Null)
         {
             for n in nodes {
-                if let Some(h) = n["_src"].as_str().and_then(|key| stats.get_mut(key)) {
+                if let Some(h) = n["_src"]
+                    .as_str()
+                    .map(|key| key.strip_prefix("src:").unwrap_or(key))
+                    .and_then(|key| stats.get_mut(key))
+                {
                     h.verified += 1;
                     h.passed += usize::from(n["_https_ok"] == true)
                 }
@@ -737,6 +741,36 @@ mod scheduling_tests {
                 serde_json::from_slice(&std::fs::read(run.file("sources.index.json"))?)?;
             assert_eq!(rows.as_array().unwrap().last().unwrap()["input_index"], 2);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn history_strips_src_prefix_when_counting_verified_nodes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cfg = Config {
+            root: temp.path().to_owned(),
+            source: None,
+            data: crate::config::defaults(),
+        };
+        let run = crate::state::new_run(&cfg, Some("hist-run"))?;
+        crate::util::write_json(
+            &run.file("sources.index.json"),
+            &serde_json::json!([
+                {"file": "peasoft", "ok": true, "elapsed_ms": 120}
+            ]),
+        )?;
+        crate::util::write_json(
+            &run.file("verified.json"),
+            &serde_json::json!([
+                {"_src": "src:peasoft", "_https_ok": true},
+                {"_src": "src:peasoft", "_https_ok": false},
+                {"_src": "peasoft", "_https_ok": true}
+            ]),
+        )?;
+        let stats = history(&cfg);
+        let entry = stats.get("peasoft").expect("should have peasoft stats");
+        assert_eq!(entry.verified, 3);
+        assert_eq!(entry.passed, 2);
         Ok(())
     }
 }

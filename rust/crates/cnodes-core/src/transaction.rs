@@ -65,7 +65,9 @@ pub(crate) fn recover_checked(
             journals.push(journal);
         }
     }
+    // 若异常残留多笔 pending 事务，按逆序恢复（最新 -> 最旧）以保留最早基线备份。
     journals.sort();
+    journals.reverse();
     for journal in journals {
         restore_journal(&journal, check, on_restored)?;
     }
@@ -450,5 +452,23 @@ mod tests {
         let err = Transaction::begin(&tmp.path().join("backups"), &[target.clone(), target])
             .expect_err("重复目标必须拒绝");
         assert!(err.to_string().contains("重复"), "{err}");
+    }
+
+    #[test]
+    fn recover_pending_restores_multiple_journals_in_reverse_order() {
+        let tmp = tempfile::tempdir().expect("临时目录");
+        let parent = tmp.path().join("backups");
+        let target = tmp.path().join("sub.yaml");
+        std::fs::write(&target, b"v0").unwrap();
+        let tx1 = Transaction::begin(&parent, std::slice::from_ref(&target)).unwrap();
+        tx1.replace(&target, b"v1").unwrap();
+        // 保持 tx1 处于 pending，再构造一笔更晚的 pending 事务 tx2。
+        let tx2 = Transaction::begin(&parent, std::slice::from_ref(&target)).unwrap();
+        tx2.replace(&target, b"v2").unwrap();
+        drop(tx1);
+        drop(tx2);
+
+        recover_pending(&parent, &mut |_, _| Ok(())).expect("应逆序恢复全部事务");
+        assert_eq!(std::fs::read(&target).unwrap(), b"v0");
     }
 }

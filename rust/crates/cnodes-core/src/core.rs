@@ -204,18 +204,30 @@ impl RoutingMode {
     }
 }
 
-/// 判断节点名称是否满足 `IN-USER,<user>,<name>` 规则格式要求：非空、唯一且无逗号/换行/空字符。
+/// 判断节点名称是否满足 `IN-USER,<user>,<name>` 规则格式要求：非空、唯一、
+/// 无逗号/换行/空字符，且不与 mihomo 内置保留策略名冲突。
 fn can_direct_route(nodes: &[Node]) -> bool {
     let mut seen = HashSet::with_capacity(nodes.len());
     for node in nodes {
         let Some(name) = node.get("name").and_then(Value::as_str) else {
             return false;
         };
-        if name.is_empty() || name.contains([',', '\r', '\n', '\0']) || !seen.insert(name) {
+        if name.is_empty()
+            || name.contains([',', '\r', '\n', '\0'])
+            || is_reserved_policy_name(name)
+            || !seen.insert(name)
+        {
             return false;
         }
     }
     true
+}
+
+fn is_reserved_policy_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE" | "GLOBAL"
+    )
 }
 
 /// 连接失败只能说明端口现在不可连接；成功绑定仍可能与其他监听器竞争。
@@ -266,10 +278,30 @@ pub fn run_config_test(
 /// `run_config_test` 的可失败版本：启动失败、等待失败与超时都返回 `Err`，
 /// 与 Python 版抛出 `FileNotFoundError` / `TimeoutExpired` 的行为一致，
 /// 避免把超时输出误当成 `proxy N:` 校验错误而误删节点。
+/// 展开环境变量并解析 `clash.exe` 路径；含路径分隔符或相对仓库根存在时返回绝对路径，
+/// 否则保留裸命令名以兼容 `PATH` 查找。
+pub(crate) fn resolve_exe_path(cfg: &Config) -> Option<PathBuf> {
+    let raw = cfg.get_str("clash.exe", "");
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = crate::config::expand_vars(trimmed);
+    let candidate = PathBuf::from(&expanded);
+    if candidate.is_absolute() {
+        return Some(candidate);
+    }
+    if expanded.contains(['/', '\\']) || cfg.root.join(&candidate).is_file() {
+        return Some(cfg.root.join(candidate));
+    }
+    Some(candidate)
+}
+
 fn resolve_core_exe(cfg: &Config) -> String {
     crate::bypass::active_core_exe()
+        .or_else(|| resolve_exe_path(cfg))
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| cfg.get_str("clash.exe", ""))
+        .unwrap_or_default()
 }
 
 fn config_test(
@@ -278,6 +310,17 @@ fn config_test(
     data_dir: Option<&Path>,
     timeout: Duration,
 ) -> Result<(bool, String)> {
+    config_test_while(cfg, path, data_dir, timeout, &|| Ok(()))
+}
+
+fn config_test_while(
+    cfg: &Config,
+    path: &Path,
+    data_dir: Option<&Path>,
+    timeout: Duration,
+    ensure_active: &dyn Fn() -> Result<()>,
+) -> Result<(bool, String)> {
+    ensure_active()?;
     let exe = resolve_core_exe(cfg);
     let workdir = match data_dir {
         Some(dir) => dir.to_path_buf(),
@@ -290,7 +333,8 @@ fn config_test(
     let mut output = tempfile::tempfile()?;
     let child = spawn_core(&exe, &workdir, path, true, &output)
         .with_context(|| format!("无法启动内核 {exe}"))?;
-    let timed_out = wait_for_test(child, timeout).context("等待内核 -t 失败")?;
+    let timed_out =
+        wait_for_test_while(child, timeout, ensure_active).context("等待内核 -t 失败")?;
     output.rewind()?;
     let mut bytes = Vec::new();
     output.read_to_end(&mut bytes)?;
@@ -302,9 +346,18 @@ fn config_test(
     Ok((ok, out))
 }
 
-fn wait_for_test(mut child: Child, timeout: Duration) -> std::io::Result<bool> {
+fn wait_for_test_while(
+    mut child: Child,
+    timeout: Duration,
+    ensure_active: &dyn Fn() -> Result<()>,
+) -> Result<bool> {
     let deadline = Instant::now() + timeout;
     loop {
+        if let Err(err) = ensure_active() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
         let state = child.try_wait();
         match state {
             Ok(Some(_)) => return Ok(false),
@@ -312,7 +365,7 @@ fn wait_for_test(mut child: Child, timeout: Duration) -> std::io::Result<bool> {
             _ => {
                 let _ = child.kill();
                 child.wait()?;
-                return state.map(|_| true);
+                return state.map(|_| true).map_err(Into::into);
             }
         }
     }
@@ -332,9 +385,9 @@ fn resolve_temp_secret(cfg: &Config) -> Result<String> {
 }
 
 /// 组装临时内核配置（键顺序固定，密钥未配置时使用随机一次性密钥）。
-pub fn build_config(cfg: &Config, nodes: &[Node]) -> Value {
-    let secret = resolve_temp_secret(cfg).unwrap_or_else(|_| "cnodes-fallback".to_string());
-    build_config_with_secret(cfg, nodes, &secret)
+pub fn build_config(cfg: &Config, nodes: &[Node]) -> Result<Value> {
+    let secret = resolve_temp_secret(cfg)?;
+    Ok(build_config_with_secret(cfg, nodes, &secret))
 }
 
 fn build_config_with_secret(cfg: &Config, nodes: &[Node], secret: &str) -> Value {
@@ -499,7 +552,7 @@ fn remove_proxy(data: &mut Value, idx: usize) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// 与 Python `_prune_groups` 一致：先剔除成员，再删除空分组并清掉对它们的引用。
+/// 与 Python `_prune_groups` 一致：先剔除成员，再级联删除所有空分组及对它们的引用。
 fn prune_groups(data: &mut Value, removed: &str) {
     let Some(groups) = data.get_mut("proxy-groups").and_then(Value::as_array_mut) else {
         return;
@@ -509,24 +562,26 @@ fn prune_groups(data: &mut Value, removed: &str) {
             members.retain(|member| member.as_str() != Some(removed));
         }
     }
-    let empty: Vec<String> = groups
-        .iter()
-        .filter(|group| !group.get("proxies").map(truthy).unwrap_or(false))
-        .map(|group| group.get("name").map(value_string).unwrap_or_default())
-        .collect();
-    if empty.is_empty() {
-        return;
-    }
-    groups.retain(|group| {
-        let name = group.get("name").map(value_string).unwrap_or_default();
-        !empty.contains(&name)
-    });
-    for group in groups.iter_mut() {
-        if let Some(members) = group.get_mut("proxies").and_then(Value::as_array_mut) {
-            members.retain(|member| match member.as_str() {
-                Some(name) => !empty.iter().any(|empty_name| empty_name == name),
-                None => true,
-            });
+    loop {
+        let empty: Vec<String> = groups
+            .iter()
+            .filter(|group| !group.get("proxies").map(truthy).unwrap_or(false))
+            .map(|group| group.get("name").map(value_string).unwrap_or_default())
+            .collect();
+        if empty.is_empty() {
+            break;
+        }
+        groups.retain(|group| {
+            let name = group.get("name").map(value_string).unwrap_or_default();
+            !empty.contains(&name)
+        });
+        for group in groups.iter_mut() {
+            if let Some(members) = group.get_mut("proxies").and_then(Value::as_array_mut) {
+                members.retain(|member| match member.as_str() {
+                    Some(name) => !empty.iter().any(|empty_name| empty_name == name),
+                    None => true,
+                });
+            }
         }
     }
 }
@@ -830,14 +885,39 @@ impl TempCore {
                 if !key.is_empty() && node[key].as_str().is_none_or(str::is_empty) {
                     node[key] = json!(host);
                 }
-                if node["network"] == "ws"
-                    && node["ws-opts"]["headers"]["Host"].is_null()
-                    && node["ws-opts"]["headers"]["host"].is_null()
-                    && (node["ws-opts"].is_null() || node["ws-opts"].is_object())
-                    && (node["ws-opts"]["headers"].is_null()
-                        || node["ws-opts"]["headers"].is_object())
-                {
-                    node["ws-opts"]["headers"]["Host"] = json!(host);
+                match node["network"].as_str() {
+                    Some("ws" | "httpupgrade") => {
+                        if node["ws-opts"]["headers"]["Host"].is_null()
+                            && node["ws-opts"]["headers"]["host"].is_null()
+                            && (node["ws-opts"].is_null() || node["ws-opts"].is_object())
+                            && (node["ws-opts"]["headers"].is_null()
+                                || node["ws-opts"]["headers"].is_object())
+                        {
+                            node["ws-opts"]["headers"]["Host"] = json!(host);
+                        }
+                    }
+                    Some("http") => {
+                        if node["http-opts"]["headers"]["Host"].is_null()
+                            && node["http-opts"]["headers"]["host"].is_null()
+                            && (node["http-opts"].is_null() || node["http-opts"].is_object())
+                            && (node["http-opts"]["headers"].is_null()
+                                || node["http-opts"]["headers"].is_object())
+                        {
+                            node["http-opts"]["headers"]["Host"] = json!([host]);
+                        }
+                    }
+                    Some("h2") => {
+                        let missing_h2_host = match node["h2-opts"]["host"].as_array() {
+                            Some(arr) => arr.is_empty(),
+                            None => node["h2-opts"]["host"].is_null(),
+                        };
+                        if missing_h2_host
+                            && (node["h2-opts"].is_null() || node["h2-opts"].is_object())
+                        {
+                            node["h2-opts"]["host"] = json!([host]);
+                        }
+                    }
+                    _ => {}
                 }
                 node["server"] = json!(ip);
             }
@@ -871,11 +951,12 @@ impl TempCore {
                 bail!("没有可用的候选节点");
             }
             dump_yaml(&self.path, &self.runtime_config())?;
-            let (ok, msg) = config_test(
+            let (ok, msg) = config_test_while(
                 &self.cfg,
                 &self.path,
                 data_dir.as_deref(),
                 CONFIG_TEST_TIMEOUT,
+                &ensure_active,
             )?;
             if ok {
                 self.rebuild_route_users();
@@ -908,6 +989,11 @@ impl TempCore {
 
     /// 启动内核并轮询 `/version`。
     pub fn start(&mut self) -> Result<()> {
+        self.start_while(|| Ok(()))
+    }
+
+    pub(crate) fn start_while(&mut self, ensure_active: impl Fn() -> Result<()>) -> Result<()> {
+        ensure_active()?;
         let mixed_port = self.cfg.get_i64("temp_core.mixed_port", 7893);
         let reserved = self.port_reservations.take();
         if let Some(ports) = reserved.as_ref() {
@@ -936,7 +1022,15 @@ impl TempCore {
         self.control.proc = Some(Arc::new(Mutex::new(child)));
 
         for _ in 0..START_POLLS {
+            if let Err(err) = ensure_active() {
+                self.close();
+                return Err(err);
+            }
             std::thread::sleep(START_POLL_INTERVAL);
+            if let Err(err) = ensure_active() {
+                self.close();
+                return Err(err);
+            }
             let exited = match self.control.proc.as_ref() {
                 Some(proc) => matches!(
                     proc.lock()
@@ -950,16 +1044,13 @@ impl TempCore {
                 break;
             }
             if self
-                .api("/version", "GET", None, Some(Duration::from_secs(2)))
+                .api("/version", "GET", None, Some(Duration::from_millis(500)))
                 .is_ok()
             {
                 let log = std::fs::read(&self.log_path)
                     .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                     .unwrap_or_default();
-                if log.contains("Start Mixed(http+socks) server error")
-                    || ((log.contains("Start HTTP") || log.contains("Start listener"))
-                        && log.contains("error"))
-                {
+                if listener_start_failed(&log) {
                     self.close();
                     bail!("临时内核代理监听启动失败：\n{}", tail_chars(&log, 800));
                 }
@@ -1193,6 +1284,14 @@ fn wait_briefly(child: &mut Child, timeout: Duration) -> bool {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn listener_start_failed(log: &str) -> bool {
+    log.lines().any(|line| {
+        line.contains("Start Mixed(http+socks) server error")
+            || ((line.contains("Start HTTP") || line.contains("Start listener"))
+                && line.contains("error"))
+    })
 }
 
 #[cfg(test)]
@@ -1554,5 +1653,152 @@ mod tests {
         let _ = proc.lock().unwrap().kill();
         let _ = proc.lock().unwrap().wait();
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn can_direct_route_rejects_reserved_policy_names() {
+        for reserved in [
+            "DIRECT",
+            "direct",
+            "REJECT",
+            "REJECT-DROP",
+            "PASS",
+            "COMPATIBLE",
+            "GLOBAL",
+        ] {
+            let nodes = vec![json!({"name": reserved}).as_object().unwrap().clone()];
+            assert!(
+                !can_direct_route(&nodes),
+                "should reject reserved policy {reserved}"
+            );
+        }
+        let ok = vec![json!({"name": "m0000"}).as_object().unwrap().clone()];
+        assert!(can_direct_route(&ok));
+    }
+
+    #[test]
+    fn listener_start_failed_checks_per_line() {
+        assert!(!listener_start_failed(
+            "level=info msg=\"Start HTTP server listening at 127.0.0.1:7893\"\nlevel=warning msg=\"other error\""
+        ));
+        assert!(listener_start_failed(
+            "level=error msg=\"Start HTTP server error: address already in use\""
+        ));
+        assert!(listener_start_failed(
+            "level=error msg=\"Start listener[probe-http] error: bind failed\""
+        ));
+        assert!(listener_start_failed(
+            "level=error msg=\"Start Mixed(http+socks) server error: bind failed\""
+        ));
+    }
+
+    #[test]
+    fn prune_groups_cascades_nested_empty_parents() {
+        let mut data = json!({
+            "proxy-groups": [
+                {"name": "leaf", "type": "select", "proxies": ["victim"]},
+                {"name": "parent", "type": "select", "proxies": ["leaf"]},
+                {"name": "root", "type": "select", "proxies": ["parent", "keep"]},
+                {"name": "keep", "type": "select", "proxies": ["alive"]}
+            ]
+        });
+        prune_groups(&mut data, "victim");
+        let groups = data["proxy-groups"].as_array().unwrap();
+        let names: Vec<&str> = groups.iter().map(|g| g["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["root", "keep"]);
+        assert_eq!(groups[0]["proxies"], json!(["keep"]));
+    }
+
+    #[test]
+    fn runtime_config_pins_host_headers_for_http_h2_and_httpupgrade() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            data: crate::config::defaults(),
+            root: tmp.path().to_path_buf(),
+            source: None,
+        };
+        cfg.data["temp_core"]["port"] = json!(19091);
+        cfg.data["temp_core"]["mixed_port"] = json!(19092);
+        let uuid = "11111111-1111-4111-8111-111111111111";
+        let nodes = vec![
+            json!({"name": "n0", "type": "vless", "uuid": uuid, "server": "cdn.example", "port": 443, "network": "httpupgrade"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            json!({"name": "n1", "type": "vmess", "uuid": uuid, "alterId": 0, "cipher": "auto", "server": "cdn.example", "port": 443, "network": "http"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            json!({"name": "n2", "type": "vless", "uuid": uuid, "server": "cdn.example", "port": 443, "network": "h2"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        ];
+        let mut core = TempCore::for_probe(
+            &cfg,
+            nodes,
+            "pin-http",
+            tmp.path(),
+            &tmp.path().join("c.log"),
+            false,
+        )
+        .unwrap();
+        core.pins
+            .insert("cdn.example".into(), "203.0.113.10".into());
+        let rc = core.runtime_config();
+        let proxies = rc["proxies"].as_array().unwrap();
+        assert_eq!(proxies.len(), 3);
+        assert_eq!(
+            proxies[0]["ws-opts"]["headers"]["Host"],
+            json!("cdn.example")
+        );
+        assert_eq!(
+            proxies[1]["http-opts"]["headers"]["Host"],
+            json!(["cdn.example"])
+        );
+        assert_eq!(proxies[2]["h2-opts"]["host"], json!(["cdn.example"]));
+        for p in proxies {
+            assert_eq!(p["server"], json!("203.0.113.10"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wait_for_test_while_cancels_long_child_promptly() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        let output = tempfile::tempfile().unwrap();
+        let child = job::spawn_for_test(
+            &[
+                std::ffi::OsStr::new("cmd.exe"),
+                std::ffi::OsStr::new("/c"),
+                std::ffi::OsStr::new("ping"),
+                std::ffi::OsStr::new("-n"),
+                std::ffi::OsStr::new("20"),
+                std::ffi::OsStr::new("127.0.0.1"),
+            ],
+            &output,
+        )
+        .unwrap();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            flag.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = wait_for_test_while(child, Duration::from_secs(15), &|| {
+            if cancelled.load(Ordering::Acquire) {
+                bail!("cancelled");
+            }
+            Ok(())
+        })
+        .expect_err("取消后应立即中止等待");
+        trigger.join().unwrap();
+        assert!(err.to_string().contains("cancelled"), "{err:#}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "取消响应过慢：{:?}",
+            started.elapsed()
+        );
     }
 }

@@ -186,7 +186,8 @@ fn lenient_object(path: &Path) -> Map<String, Value> {
 
 /// 读取订阅文件，返回（路径、节点数、分组摘要）。
 fn subscription_summary(cfg: &Config) -> Result<(PathBuf, usize, String)> {
-    let path = PathBuf::from(cfg.require("clash.subscription")?);
+    cfg.require("clash.subscription")?;
+    let path = cfg.path("clash.subscription", None)?;
     let data = util::load_yaml(&path).with_context(|| path.display().to_string())?;
     let Value::Object(sub) = data else {
         bail!("订阅文件不是 YAML 映射：{}", path.display());

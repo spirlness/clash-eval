@@ -59,14 +59,21 @@ pub struct MaintenanceLock {
 impl MaintenanceLock {
     pub fn acquire() -> Result<Self> {
         use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
 
         let uid = unsafe { libc::geteuid() };
-        let path = std::env::temp_dir().join(format!("clash-eval-cnodes-{uid}.lock"));
+        let base_dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|dir| dir.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        let path = base_dir.join(format!("clash-eval-cnodes-{uid}.lock"));
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)
             .context("无法打开 cnodes 维护锁文件")?;
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {

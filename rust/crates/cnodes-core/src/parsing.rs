@@ -219,12 +219,12 @@ pub(crate) fn py_splitlines(text: &str) -> Vec<&str> {
         );
         if is_break {
             out.push(&text[start..i]);
-            if ch == '\r' {
-                if let Some((_, '\n')) = chars.peek() {
-                    chars.next();
-                }
+            if ch == '\r' && matches!(chars.peek(), Some((_, '\n'))) {
+                chars.next();
+                start = i + 2;
+            } else {
+                start = i + ch.len_utf8();
             }
-            start = i + ch.len_utf8();
         }
     }
     if start < text.len() {
@@ -867,12 +867,12 @@ pub fn is_valid(node: &Node, allow_insecure: bool) -> bool {
     }
 }
 
-/// Python `node.get("skip-cert-verify") in (True, "true")`。
+/// Python `node.get("skip-cert-verify") in (True, "true")`（字符串忽略大小写）。
 fn insecure_flag(node: &Node) -> bool {
     match node.get("skip-cert-verify") {
         Some(Value::Bool(true)) => true,
         Some(Value::Number(number)) => number.as_f64() == Some(1.0),
-        Some(Value::String(text)) => text == "true",
+        Some(Value::String(text)) => text.eq_ignore_ascii_case("true"),
         _ => false,
     }
 }
@@ -1089,46 +1089,267 @@ fn yaml_nodes(text: &str, src: &str) -> Option<Vec<Node>> {
     Some(nodes)
 }
 
-/// 解析 YAML 为 JSON 值。
-///
-/// 先用 `serde_yaml_ng::Value`（支持 tagged/merge 键）；PyYAML 允许同一 mapping
-/// 内重复键（后者覆盖前者），而该路径会报错，故失败时退回 `serde_json::Value`
-/// 的宽松反序列化（重复键保留最后值）。
-fn load_yaml_json(text: &str) -> Option<Value> {
-    if let Ok(mut value) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) {
-        let _ = value.apply_merge();
-        return Some(yaml_to_json(&value));
-    }
-    serde_yaml_ng::from_str::<Value>(text).ok()
+const YAML_MAX_NODES: usize = 200_000;
+const YAML_MAX_STRING_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct YamlBudget {
+    nodes: usize,
+    string_bytes: usize,
 }
 
-/// `serde_yaml_ng::Value` → `serde_json::Value`（保留 mapping 插入顺序）。
-fn yaml_to_json(value: &serde_yaml_ng::Value) -> Value {
+impl YamlBudget {
+    fn charge_node(&mut self) -> bool {
+        self.nodes = self.nodes.saturating_add(1);
+        self.nodes <= YAML_MAX_NODES
+    }
+
+    fn charge_str(&mut self, len: usize) -> bool {
+        self.string_bytes = self.string_bytes.saturating_add(len);
+        self.string_bytes <= YAML_MAX_STRING_BYTES && self.charge_node()
+    }
+}
+
+/// 零大对象分配的 YAML 展开预算预扫描种子，兼容全部 YAML 语法（含 alias/tag）。
+struct BudgetCheckSeed<'a> {
+    budget: &'a mut YamlBudget,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for BudgetCheckSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(BudgetCheckVisitor {
+            budget: self.budget,
+        })
+    }
+}
+
+struct BudgetCheckVisitor<'a> {
+    budget: &'a mut YamlBudget,
+}
+
+impl<'de> serde::de::Visitor<'de> for BudgetCheckVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any valid YAML value within expansion budget")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> std::result::Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        if !self.budget.charge_node() {
+            return Err(E::custom("yaml expansion budget exceeded"));
+        }
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _v: i64) -> std::result::Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        self.visit_bool(false)
+    }
+
+    fn visit_u64<E>(self, _v: u64) -> std::result::Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        self.visit_bool(false)
+    }
+
+    fn visit_f64<E>(self, _v: f64) -> std::result::Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        self.visit_bool(false)
+    }
+
+    fn visit_str<E>(self, v: &str) -> std::result::Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        if !self.budget.charge_str(v.len()) {
+            return Err(E::custom("yaml expansion budget exceeded"));
+        }
+        Ok(())
+    }
+
+    fn visit_string<E>(self, v: String) -> std::result::Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        self.visit_str(&v)
+    }
+
+    fn visit_bytes<E>(self, v: &[u8]) -> std::result::Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        if !self.budget.charge_str(v.len()) {
+            return Err(E::custom("yaml expansion budget exceeded"));
+        }
+        Ok(())
+    }
+
+    fn visit_none<E>(self) -> std::result::Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        self.visit_bool(false)
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<(), E>
+    where
+        E: serde::de::Error,
+    {
+        self.visit_bool(false)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> std::result::Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<(), A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        if !self.budget.charge_node() {
+            return Err(serde::de::Error::custom("yaml expansion budget exceeded"));
+        }
+        while seq
+            .next_element_seed(BudgetCheckSeed {
+                budget: self.budget,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<(), A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        if !self.budget.charge_node() {
+            return Err(serde::de::Error::custom("yaml expansion budget exceeded"));
+        }
+        while map
+            .next_key_seed(BudgetCheckSeed {
+                budget: self.budget,
+            })?
+            .is_some()
+        {
+            map.next_value_seed(BudgetCheckSeed {
+                budget: self.budget,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn visit_enum<A>(self, data: A) -> std::result::Result<(), A::Error>
+    where
+        A: serde::de::EnumAccess<'de>,
+    {
+        use serde::de::VariantAccess;
+        let ((), variant) = data.variant_seed(BudgetCheckSeed {
+            budget: self.budget,
+        })?;
+        variant.newtype_variant_seed(BudgetCheckSeed {
+            budget: self.budget,
+        })
+    }
+}
+
+fn check_yaml_budget(text: &str) -> bool {
+    let mut budget = YamlBudget::default();
+    let deserializer = serde_yaml_ng::Deserializer::from_str(text);
+    serde::de::DeserializeSeed::deserialize(
+        BudgetCheckSeed {
+            budget: &mut budget,
+        },
+        deserializer,
+    )
+    .is_ok()
+}
+
+/// 解析 YAML 为 JSON 值。
+///
+/// 先用零大对象分配的预算预扫描拦截 alias 乘数放大 DoS，再用
+/// `serde_yaml_ng::Value`（支持 tagged/merge 键）；仅当报错原因明确为重复键时
+/// 才回退到同样受预算约束的 `serde_json::Value` 宽松反序列化。
+fn load_yaml_json(text: &str) -> Option<Value> {
+    if !check_yaml_budget(text) {
+        return None;
+    }
+    match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) {
+        Ok(mut value) => {
+            let _ = value.apply_merge();
+            let mut budget = YamlBudget::default();
+            yaml_to_json_bounded(&value, &mut budget)
+        }
+        Err(err) if err.to_string().contains("duplicate entry") => {
+            serde_yaml_ng::from_str::<Value>(text).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+/// `serde_yaml_ng::Value` → `serde_json::Value`（保留 mapping 插入顺序并复查展开预算）。
+fn yaml_to_json_bounded(value: &serde_yaml_ng::Value, budget: &mut YamlBudget) -> Option<Value> {
     use serde_yaml_ng::Value as Yaml;
     match value {
-        Yaml::Null => Value::Null,
-        Yaml::Bool(flag) => Value::Bool(*flag),
+        Yaml::Null => budget.charge_node().then_some(Value::Null),
+        Yaml::Bool(flag) => budget.charge_node().then_some(Value::Bool(*flag)),
         Yaml::Number(number) => {
+            if !budget.charge_node() {
+                return None;
+            }
             if let Some(value) = number.as_i64() {
-                Value::from(value)
+                Some(Value::from(value))
             } else if let Some(value) = number.as_u64() {
-                Value::from(value)
+                Some(Value::from(value))
             } else if let Some(value) = number.as_f64() {
-                Value::from(value)
+                Some(Value::from(value))
             } else {
-                Value::Null
+                Some(Value::Null)
             }
         }
-        Yaml::String(text) => Value::String(text.clone()),
-        Yaml::Sequence(items) => Value::Array(items.iter().map(yaml_to_json).collect()),
+        Yaml::String(text) => budget
+            .charge_str(text.len())
+            .then(|| Value::String(text.clone())),
+        Yaml::Sequence(items) => {
+            if !budget.charge_node() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(yaml_to_json_bounded(item, budget)?);
+            }
+            Some(Value::Array(out))
+        }
         Yaml::Mapping(mapping) => {
+            if !budget.charge_node() {
+                return None;
+            }
             let mut object = Map::new();
             for (key, item) in mapping {
-                object.insert(yaml_key(key), yaml_to_json(item));
+                let k = yaml_key(key);
+                if !budget.charge_str(k.len()) {
+                    return None;
+                }
+                object.insert(k, yaml_to_json_bounded(item, budget)?);
             }
-            Value::Object(object)
+            Some(Value::Object(object))
         }
-        Yaml::Tagged(tagged) => yaml_to_json(&tagged.value),
+        Yaml::Tagged(tagged) => yaml_to_json_bounded(&tagged.value, budget),
     }
 }
 
@@ -1226,4 +1447,55 @@ pub fn merge_unique(nodes: Vec<Node>) -> (Vec<Node>, usize) {
     }
     let duplicates = total - out.len();
     (out, duplicates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn py_splitlines_handles_crlf_cr_and_lf() {
+        assert_eq!(py_splitlines("a\r\nb\r\n"), vec!["a", "b"]);
+        assert_eq!(py_splitlines("a\r\nb\rc\nd"), vec!["a", "b", "c", "d"]);
+        assert_eq!(py_splitlines("a\r\n\r\nb"), vec!["a", "", "b"]);
+    }
+
+    #[test]
+    fn insecure_flag_matches_case_insensitively() {
+        let make = |v: Value| -> Node {
+            serde_json::json!({ "skip-cert-verify": v })
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        assert!(insecure_flag(&make(Value::Bool(true))));
+        assert!(insecure_flag(&make(Value::String("true".into()))));
+        assert!(insecure_flag(&make(Value::String("TRUE".into()))));
+        assert!(insecure_flag(&make(Value::String("True".into()))));
+        assert!(!insecure_flag(&make(Value::String("false".into()))));
+    }
+
+    #[test]
+    fn load_yaml_json_rejects_alias_amplification_and_keeps_valid_duplicate_keys() {
+        // 合法含重复键的 YAML 仍正常解析。
+        let dup = "proxies:\n  - name: a\n    name: b\n    type: ss\n";
+        let parsed = load_yaml_json(dup).expect("duplicate key yaml should still parse");
+        assert_eq!(parsed["proxies"][0]["name"], "b");
+
+        // 合法含 merge 键的 YAML 仍正常解析。
+        let merged = "base: &b\n  port: 443\nproxies:\n  - <<: *b\n    name: n1\n";
+        let parsed_merge = load_yaml_json(merged).expect("merge yaml should still parse");
+        assert_eq!(parsed_merge["proxies"][0]["port"], 443);
+
+        // 锚点放大超过字节预算（~40 KiB * 1000 ≈ 40 MiB > 32 MiB）必须被预扫描拦截。
+        let big = "a".repeat(40 * 1024);
+        let mut bomb = format!("anchor: &x \"{big}\"\nitems:\n");
+        for _ in 0..1000 {
+            bomb.push_str("  - *x\n");
+        }
+        assert!(
+            load_yaml_json(&bomb).is_none(),
+            "oversized alias expansion must be rejected"
+        );
+    }
 }

@@ -85,9 +85,9 @@ fn load_subscription(cfg: &Config, skip: bool) -> Result<Vec<Node>> {
     if skip {
         return Ok(Vec::new());
     }
-    let path = cfg.require("clash.subscription")?;
-    let path = Path::new(&path);
-    let value = util::load_yaml(path)
+    cfg.require("clash.subscription")?;
+    let path = cfg.path("clash.subscription", None)?;
+    let value = util::load_yaml(&path)
         .map_err(|err| anyhow!("读取订阅失败（{}）：{err}", path.display()))?;
     let mapping = value
         .as_object()

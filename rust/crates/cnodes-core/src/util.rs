@@ -243,14 +243,19 @@ pub fn load_yaml(path: &Path) -> Result<Value> {
     yaml_to_json(value)
 }
 
-/// 原子写入 YAML。
+/// 原子写入 YAML（使用唯一同目录临时文件 + Windows 替换重试）。
 pub fn dump_yaml(path: &Path, obj: &Value) -> Result<PathBuf> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = tmp_path(path);
-    std::fs::write(&tmp, yaml_text(obj)?)?;
-    std::fs::rename(&tmp, path)?;
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(yaml_text(obj)?.as_bytes())?;
+    temporary.flush()?;
+    persist_sibling(temporary, path)?;
     Ok(path.to_path_buf())
 }
 
@@ -357,6 +362,9 @@ fn yaml11_ambiguous(text: &str) -> bool {
     static DATE_RE: OnceLock<Regex> = OnceLock::new();
 
     let lower = text.to_ascii_lowercase();
+    if text.chars().any(char::is_control) {
+        return false;
+    }
     if matches!(
         lower.as_str(),
         "" | "y" | "yes" | "n" | "no" | "true" | "false" | "on" | "off" | "~" | "null"
@@ -376,18 +384,14 @@ fn yaml11_ambiguous(text: &str) -> bool {
         .expect("内置浮点正则必须合法")
     });
     let special_float = matches!(lower.as_str(), ".inf" | "+.inf" | "-.inf" | ".nan");
-    // PyYAML 的时间戳：2001-12-15 或 2001-12-15 2:59:43.10 -5
+    // PyYAML 的时间戳：2001-12-15 或 2001-12-15 2:59:43.10 -5（排除控制字符）。
     let date_re = DATE_RE.get_or_init(|| {
         Regex::new(
-            r"^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(([Tt]|[ \t]+)[0-9]{1,2}:[0-9]{2}:[0-9]{2}.*)?$",
+            r"^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(([Tt]|[ \t]+)[0-9]{1,2}:[0-9]{2}:[0-9]{2}[0-9.:+\-TtZz \t]*)?$",
         )
         .expect("内置日期正则必须合法")
     });
     special_float || int_re.is_match(text) || float_re.is_match(text) || date_re.is_match(text)
-}
-
-fn tmp_path(path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.tmp", path.display()))
 }
 
 fn yaml_to_json(value: serde_yaml_ng::Value) -> Result<Value> {
@@ -672,4 +676,12 @@ fn yaml_quotes_are_single_use_and_preserve_types() {
     let text = yaml_text(&value).unwrap();
     assert_eq!(text.matches("'off'").count(), 3);
     assert_eq!(serde_yaml_ng::from_str::<Value>(&text).unwrap(), value);
+}
+
+#[test]
+fn yaml_text_handles_control_chars_in_date_prefix_safely() {
+    let value = serde_json::json!({"note": "2026-12-23 12:00:00\nnext-line: true"});
+    let text = yaml_text(&value).expect("控制字符日期字符串应安全序列化");
+    let decoded: Value = serde_yaml_ng::from_str(&text).expect("应能无损回读");
+    assert_eq!(decoded, value);
 }

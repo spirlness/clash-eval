@@ -246,7 +246,7 @@ pub(super) fn measure(
             progress.tick();
             let mut first = (best > 0).then_some(first);
             if best > 0 && rounds == 0 {
-                finished.lock().unwrap().push((
+                finished.lock().unwrap_or_else(|e| e.into_inner()).push((
                     index,
                     DelaySample {
                         node: node.clone(),
@@ -341,7 +341,10 @@ pub(super) fn measure(
                 // Never block a refinement worker behind slow exit probes.
                 let _ = tx.try_send(sample_name);
             }
-            finished.lock().unwrap().push((index, sample));
+            finished
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((index, sample));
         }
     };
     pool.install(|| {
@@ -355,7 +358,7 @@ pub(super) fn measure(
             })
     })?;
     tun.ensure_active()?;
-    let final_state = refine_state.into_inner().unwrap();
+    let final_state = refine_state.into_inner().unwrap_or_else(|e| e.into_inner());
     anyhow::ensure!(
         final_state.queue.is_empty()
             && final_state.first_remaining == 0
@@ -371,7 +374,7 @@ pub(super) fn measure(
     drop(lease);
     let handshake_ms = last_first.into_inner() as u128;
     let refine_ms = started.elapsed().as_millis().saturating_sub(handshake_ms);
-    let mut ordered = finished.into_inner().unwrap();
+    let mut ordered = finished.into_inner().unwrap_or_else(|e| e.into_inner());
     ordered.sort_unstable_by_key(|(index, sample)| (sample.best, *index));
     let res: Vec<_> = ordered.into_iter().map(|(_, sample)| sample).collect();
     let retried = retries.into_inner();

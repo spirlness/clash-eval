@@ -78,6 +78,15 @@ pub(crate) fn pending(cfg: &Config) -> Result<bool> {
     }
     Ok(false)
 }
+fn normalize_path_key(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        text.to_ascii_lowercase()
+    } else {
+        text.into_owned()
+    }
+}
+
 fn validate_recovery(
     cfg: &Config,
     files: &[transaction::FileBackup],
@@ -92,21 +101,23 @@ fn validate_recovery(
         if prior.is_none() && cfg.get_str(key, "").trim().is_empty() {
             continue;
         }
-        if !expected.insert(required_cfg_path(cfg, key)?) {
+        if !expected.insert(normalize_path_key(&required_cfg_path(cfg, key)?)) {
             bail!("当前下发目标重复");
         }
     }
     if files.is_empty()
         || files.len() != expected.len()
-        || files.iter().any(|f| !expected.remove(&f.target))
+        || files
+            .iter()
+            .any(|f| !expected.remove(&normalize_path_key(&f.target)))
     {
         bail!("事务目标与当前配置不一致，请用原配置恢复");
     }
     if !cfg.get_str("clash.runtime", "").trim().is_empty() {
-        let runtime = required_cfg_path(cfg, "clash.runtime")?;
+        let runtime_key = normalize_path_key(&required_cfg_path(cfg, "clash.runtime")?);
         let f = files
             .iter()
-            .find(|f| f.target == runtime && f.existed)
+            .find(|f| normalize_path_key(&f.target) == runtime_key && f.existed)
             .context("缺少 runtime 备份")?;
         if !load_yaml(&f.backup)?.is_object() {
             bail!("runtime 备份格式异常");
@@ -118,9 +129,9 @@ fn validate_recovery(
 fn backup_parents(cfg: &Config) -> Result<Vec<std::path::PathBuf>> {
     let data = cfg.path("paths.data", Some("data"))?;
     let mut parents = vec![data.join("backups")];
-    // 兼容旧版嵌套运行目录。跳过链接，避免遍历到其他数据目录。
-    let mut dirs = vec![state::runs_root(cfg)];
-    while let Some(root) = dirs.pop() {
+    // 兼容旧版嵌套运行目录（最多扫描 2 层 runs/<run>/backup），跳过链接与无关深层目录。
+    let mut dirs = vec![(state::runs_root(cfg), 0usize)];
+    while let Some((root, depth)) = dirs.pop() {
         let entries = match std::fs::read_dir(&root) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -141,9 +152,8 @@ fn backup_parents(cfg: &Config) -> Result<Vec<std::path::PathBuf>> {
             let path = entry.path();
             if entry.file_name() == "backup" {
                 parents.push(path.clone());
-            }
-            if !path.join(transaction::JOURNAL_NAME).try_exists()? {
-                dirs.push(path);
+            } else if depth < 2 && !path.join(transaction::JOURNAL_NAME).try_exists()? {
+                dirs.push((path, depth + 1));
             }
         }
     }
@@ -761,11 +771,14 @@ fn restore_runtime(cfg: &Config, runtime: &Value, prior: Option<&ControllerState
             Some(&json!({"name": prior.global})),
             None,
         )?;
-        let current = controller_state(cfg)?;
-        if current.mode != prior.mode || current.tun != prior.tun || current.global != prior.global
-        {
-            bail!("Clash 控制器尚未恢复原 mode、TUN 或 GLOBAL");
-        }
+        wait_for_controller_state(
+            cfg,
+            &prior.mode,
+            prior.tun,
+            &prior.global,
+            "回滚后控制器状态读回失败",
+            "Clash 控制器尚未恢复原 mode、TUN 或 GLOBAL",
+        )?;
     }
     Ok(())
 }
@@ -795,7 +808,14 @@ fn set_global(cfg: &Config, data: &Value) -> Result<String> {
     Ok(target)
 }
 
-fn verify_target_state(cfg: &Config, expected: &TargetState, target: &str) -> Result<()> {
+fn wait_for_controller_state(
+    cfg: &Config,
+    expected_mode: &str,
+    expected_tun: bool,
+    expected_global: &str,
+    read_err_msg: &str,
+    mismatch_msg: &str,
+) -> Result<()> {
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let mut attempts = 0usize;
     let mut last_err: Option<anyhow::Error> = None;
@@ -809,9 +829,9 @@ fn verify_target_state(cfg: &Config, expected: &TargetState, target: &str) -> Re
         let timeout = Some(left.clamp(Duration::from_millis(50), Duration::from_secs(2)));
         match read_state(cfg, timeout) {
             Ok(current)
-                if current.mode == expected.mode
-                    && current.tun == expected.tun
-                    && current.global == target =>
+                if current.mode == expected_mode
+                    && current.tun == expected_tun
+                    && current.global == expected_global =>
             {
                 return Ok(());
             }
@@ -831,10 +851,21 @@ fn verify_target_state(cfg: &Config, expected: &TargetState, target: &str) -> Re
     }
     if !last_mismatch {
         if let Some(err) = last_err {
-            return Err(err.context("控制器目标状态读回失败，取消提交"));
+            return Err(err.context(read_err_msg.to_string()));
         }
     }
-    bail!("控制器 mode、TUN 或 GLOBAL 未达到目标，取消提交")
+    bail!("{mismatch_msg}")
+}
+
+fn verify_target_state(cfg: &Config, expected: &TargetState, target: &str) -> Result<()> {
+    wait_for_controller_state(
+        cfg,
+        &expected.mode,
+        expected.tun,
+        target,
+        "控制器目标状态读回失败，取消提交",
+        "控制器 mode、TUN 或 GLOBAL 未达到目标，取消提交",
+    )
 }
 
 fn apply_and_verify_target(cfg: &Config, data: &Value, expected: &TargetState) -> Result<()> {

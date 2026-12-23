@@ -194,7 +194,7 @@ fn build_config_matches_python_shape() {
     let mut cfg = test_config(tmp.path(), 9301, 9302);
     cfg.data["temp_core"]["secret"] = json!("x");
     let nodes = vec![socks_node("a", 1080), socks_node("b", 1081)];
-    let value = build_config(&cfg, &nodes);
+    let value = build_config(&cfg, &nodes).expect("build_config 应成功");
 
     assert_eq!(value["mixed-port"], json!(9302));
     assert_eq!(value["allow-lan"], json!(false));

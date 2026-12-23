@@ -10,6 +10,7 @@ const CURRENT: &str = ".cnodes-current";
 const GENERATIONS: &str = ".cnodes-generations";
 const GENERATION_PREFIX: &str = "generation-";
 const TOKEN_FILE: &str = ".cnodes-token";
+const MAX_KEPT_GENERATIONS: usize = 5;
 
 pub(crate) fn stage(root: &Path) -> Result<tempfile::TempDir> {
     let versions = root.join(GENERATIONS);
@@ -41,7 +42,44 @@ pub(crate) fn publish(root: &Path, staging: tempfile::TempDir) -> Result<PathBuf
         .context("手机发布目录缺少版本名")?;
     crate::util::write_synced(&root.join(CURRENT), name.as_bytes())
         .context("更新手机发布指针失败")?;
+    prune_old_generations(root, name, MAX_KEPT_GENERATIONS);
     Ok(directory)
+}
+
+/// 原子切换指针成功后按修改时间清理过期世代，绝不删除当前活动世代。
+fn prune_old_generations(root: &Path, active_name: &str, keep: usize) {
+    let versions = root.join(GENERATIONS);
+    let Ok(entries) = fs::read_dir(&versions) else {
+        return;
+    };
+    let mut old_dirs: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(GENERATION_PREFIX) || name == active_name {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        old_dirs.push((mtime, name, entry.path()));
+    }
+    old_dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let keep_others = keep.saturating_sub(1);
+    for (_, _, path) in old_dirs.into_iter().skip(keep_others) {
+        if let Err(err) = fs::remove_dir_all(&path) {
+            crate::util::log(format!(
+                "清理过期手机发布世代失败（{}）：{err}",
+                path.display()
+            ));
+        }
+    }
 }
 
 /// Resolve once per HTTP request. Repositories with the old flat layout keep working.
@@ -269,5 +307,26 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn publish_prunes_old_generations_and_keeps_active() {
+        let root = tempfile::tempdir().unwrap();
+        let mut last = PathBuf::new();
+        for i in 0..7 {
+            let staging = stage(root.path()).unwrap();
+            fs::write(staging.path().join("index.html"), format!("v{i}")).unwrap();
+            last = publish(root.path(), staging).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let active = active_dir(root.path()).unwrap();
+        assert_eq!(active, last);
+        assert_eq!(fs::read_to_string(active.join("index.html")).unwrap(), "v6");
+        let count = fs::read_dir(root.path().join(GENERATIONS))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .count();
+        assert_eq!(count, MAX_KEPT_GENERATIONS);
     }
 }

@@ -332,8 +332,8 @@ pub fn bind_socket_v4(sock: &Socket, target: SocketAddrV4, bind: &OutboundBind) 
 
 /// 为进程规则旁路准备独立命名的临时内核可执行文件（例如 `coretest/cnodes-mihomo.exe`）。
 pub fn stage_distinct_core_binary(cfg: &Config) -> Result<PathBuf> {
-    let exe_str = cfg.get_str("clash.exe", "");
-    let source = PathBuf::from(&exe_str);
+    let source =
+        crate::core::resolve_exe_path(cfg).ok_or_else(|| anyhow::anyhow!("未配置 clash.exe"))?;
     if !source.is_file() {
         bail!("未找到内核可执行文件：{}", source.display());
     }

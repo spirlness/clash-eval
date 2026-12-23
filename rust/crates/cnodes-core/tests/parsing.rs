@@ -324,8 +324,14 @@ fn is_valid_domain_and_protocol_rules() {
     let bad_network = json!({"type": "trojan", "server": "1.1.1.1", "port": 443, "password": "x", "network": "quic"});
     assert!(!is_valid(&node(bad_network), false));
 
-    // skip-cert-verify：true / "true" / 1 视为不安全；allow_insecure 放行。
-    for value in [json!(true), json!("true"), json!(1)] {
+    // skip-cert-verify：true / "true"（忽略大小写） / 1 视为不安全；allow_insecure 放行。
+    for value in [
+        json!(true),
+        json!("true"),
+        json!("True"),
+        json!("TRUE"),
+        json!(1),
+    ] {
         let candidate = json!({
             "type": "trojan", "server": "1.1.1.1", "port": 443, "password": "x",
             "skip-cert-verify": value
@@ -333,7 +339,7 @@ fn is_valid_domain_and_protocol_rules() {
         assert!(!is_valid(&node(candidate.clone()), false));
         assert!(is_valid(&node(candidate), true));
     }
-    for value in [json!(false), json!("True"), json!("yes")] {
+    for value in [json!(false), json!("false"), json!("yes")] {
         let candidate = json!({
             "type": "trojan", "server": "1.1.1.1", "port": 443, "password": "x",
             "skip-cert-verify": value

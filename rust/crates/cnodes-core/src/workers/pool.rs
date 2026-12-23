@@ -182,8 +182,10 @@ impl ProbeStats {
         self.planned.store(planned, Ordering::Relaxed);
     }
     pub(crate) fn mark_direct_worker(&self, index: usize) {
-        self.direct_working
-            .fetch_or(1u64 << index, Ordering::Relaxed);
+        if index < 64 {
+            self.direct_working
+                .fetch_or(1u64 << index, Ordering::Relaxed);
+        }
     }
     pub(crate) fn wait(&self, duration: Duration) {
         let at = Instant::now();
@@ -513,12 +515,18 @@ impl CorePool {
         tun.ensure_active()?;
         let mut core = create()?;
         core.restrict_endpoints(&self.dns, tun)?;
+        // 不持有槽位锁跨越长达 60s–180s 的校验与启动，防止 Ctrl-C 清理线程死锁等待。
+        core.prepare_while(|| tun.ensure_active())?;
+        tun.ensure_active()?;
+        core.start_while(|| tun.ensure_active())?;
         let mut slot = self.cores[lane]
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        core.prepare_while(|| tun.ensure_active())?;
-        tun.ensure_active()?;
-        core.start()?;
+        if let Err(err) = tun.ensure_active() {
+            drop(slot);
+            core.close();
+            return Err(err);
+        }
         if lane == 0 {
             self.clear_direct_clients();
         }

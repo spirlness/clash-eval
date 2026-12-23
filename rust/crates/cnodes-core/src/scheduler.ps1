@@ -213,6 +213,19 @@ function Stop-ProcessTreeResiduals($snapshot) {
     throw ('停止服务残留子进程超时（PID: ' + (($alive | ForEach-Object { $_.ProcessId }) -join ', ') + '）')
 }
 
+function Stop-RunningServiceTask($item, $task) {
+    $rootPids = @(Get-TaskEnginePids $item.name)
+    $tree = @(Get-ProcessTreeSnapshot $rootPids)
+    Stop-ScheduledTask -InputObject $task
+    for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Milliseconds 250
+        $task = Get-OwnedTask $item
+        if (!$task -or $task.State -notin 'Running','Queued') { break }
+    }
+    if (!$task -or $task.State -in 'Running','Queued') { throw '停止服务任务超时或任务已消失' }
+    Stop-ProcessTreeResiduals $tree
+}
+
 $vbsOld = $null
 if (Test-Path -LiteralPath $plan.vbs_path -ErrorAction Stop) {
     $vbsFile = Get-Item -LiteralPath $plan.vbs_path -Force
@@ -255,16 +268,7 @@ foreach ($item in $plan.items) {
             throw '静默脚本缺失，请先重新安装'
         }
         if ($task.State -in 'Running','Queued') {
-            $rootPids = @(Get-TaskEnginePids $item.name)
-            $tree = @(Get-ProcessTreeSnapshot $rootPids)
-            Stop-ScheduledTask -InputObject $task
-            for ($i=0; $i -lt 20; $i++) {
-                Start-Sleep -Milliseconds 250
-                $task = Get-OwnedTask $item
-                if ($task.State -notin 'Running','Queued') { break }
-            }
-            if (!$task -or $task.State -in 'Running','Queued') { throw '停止服务任务超时或任务已消失' }
-            Stop-ProcessTreeResiduals $tree
+            Stop-RunningServiceTask $item $task
         }
         Start-ScheduledTask -InputObject $task
         'started'
@@ -361,5 +365,10 @@ try {
     throw $failure
 }
 if ($plan.mode -eq 'install') {
-    Start-ScheduledTask -TaskPath '\' -TaskName $plan.items[0].name
+    $serveItem = $plan.items[0]
+    $serveTask = Get-OwnedTask $serveItem
+    if ($serveTask -and $serveTask.State -in 'Running','Queued') {
+        Stop-RunningServiceTask $serveItem $serveTask
+    }
+    Start-ScheduledTask -TaskPath '\' -TaskName $serveItem.name
 }

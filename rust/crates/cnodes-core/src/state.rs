@@ -57,15 +57,31 @@ pub fn list_runs(cfg: &Config) -> Vec<Run> {
     runs.into_iter().map(|(_, run)| run).collect()
 }
 
+/// 校验显式运行目录标签必须为单个普通路径组件，禁止路径穿越或绝对路径。
+fn validate_run_tag(tag: &str) -> Result<()> {
+    use std::path::{Component, Path};
+    if tag.is_empty() || tag.contains(['/', '\\', '\0']) {
+        bail!("无效运行目录标签：{tag}");
+    }
+    let mut comps = Path::new(tag).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => bail!("无效运行目录标签：{tag}"),
+    }
+}
+
 /// 新建运行目录；同名时追加 `-2`、`-3`……
 pub fn new_run(cfg: &Config, tag: Option<&str>) -> Result<Run> {
     let root = runs_root(cfg);
     std::fs::create_dir_all(&root)?;
-    let name = tag.map(|s| s.to_string()).unwrap_or_else(now_tag);
+    let name = match tag {
+        Some(raw) => {
+            validate_run_tag(raw)?;
+            raw.to_string()
+        }
+        None => now_tag(),
+    };
     let mut path = root.join(&name);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let mut n = 2;
     loop {
         match std::fs::create_dir(&path) {
@@ -142,5 +158,21 @@ mod tests {
             get_run(&cfg, Some("manual-check")).unwrap().path,
             manual.path
         );
+    }
+
+    #[test]
+    fn new_run_rejects_traversal_and_nested_tags() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            data: crate::config::defaults(),
+            source: None,
+            root: root.path().to_path_buf(),
+        };
+        for bad in ["", ".", "..", "../escape", "a/b", "a\\b", "a\0b"] {
+            assert!(new_run(&cfg, Some(bad)).is_err(), "should reject {bad:?}");
+        }
+        if cfg!(windows) {
+            assert!(new_run(&cfg, Some("C:\\temp")).is_err());
+        }
     }
 }

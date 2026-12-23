@@ -92,6 +92,24 @@ sh.Environment(\"Process\")(\"CNODES_SILENT\") = \"1\"\n\
 rc = sh.Run(cmdLine, 0, True)\n\
 WScript.Quit rc\n";
 
+fn cmd_escape(path: &Path) -> Result<String> {
+    let raw = path.display().to_string();
+    if raw.contains(['\r', '\n', '"']) {
+        bail!("路径包含无法安全写入计划任务脚本的字符：{raw}");
+    }
+    Ok(raw.replace('%', "%%"))
+}
+
+fn normalize_task_config_path(root: &Path, config: Option<&Path>) -> Option<PathBuf> {
+    config.map(|path| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::path::absolute(path).unwrap_or_else(|_| root.join(path))
+        }
+    })
+}
+
 fn task_plan(
     cfg: &Config,
     mode: &str,
@@ -101,24 +119,46 @@ fn task_plan(
 ) -> Result<String> {
     let prefix = task_prefix(cfg)?;
     let dir = cfg.path("paths.data", Some("data"))?.join("ops");
+    let abs_config = normalize_task_config_path(&cfg.root, config);
+    let escaped_root = cmd_escape(&cfg.root)?;
+    let escaped_cmd = cmd_escape(&cfg.root.join("cnodes.cmd"))?;
+    let escaped_cfg = abs_config.as_deref().map(cmd_escape).transpose()?;
     let mut items = Vec::new();
     for kind in ["serve", "maintain"] {
         let log = dir.join(format!("{kind}-task.log"));
+        let escaped_log = cmd_escape(&log)?;
         let script = |flag| {
-            task_script(&cfg.root, kind, kind == "maintain" && flag, config, &log)
-                .replace('\n', "\r\n")
+            task_script_escaped(
+                &escaped_root,
+                &escaped_cmd,
+                kind,
+                kind == "maintain" && flag,
+                escaped_cfg.as_deref(),
+                &escaped_log,
+            )
+            .replace('\n', "\r\n")
         };
-        let legacy_guard = |flag| {
-            silent_guard_task_script(&cfg.root, kind, kind == "maintain" && flag, config, &log)
-                .replace('\n', "\r\n")
-        };
+        let mut legacy_texts = Vec::new();
+        for flag in [apply, !apply] {
+            let legacy_guard =
+                silent_guard_task_script(&cfg.root, kind, kind == "maintain" && flag, config, &log)
+                    .replace('\n', "\r\n");
+            legacy_texts.push(legacy_guard);
+            // 若旧脚本使用未转义路径或相对 --config，保留在 legacy_texts 中兼容卸载/升级。
+            let legacy_sync =
+                task_script(&cfg.root, kind, kind == "maintain" && flag, config, &log)
+                    .replace('\n', "\r\n");
+            if legacy_sync != script(flag) && !legacy_texts.contains(&legacy_sync) {
+                legacy_texts.push(legacy_sync);
+            }
+        }
         items.push(serde_json::json!({
             "name": format!("{prefix}-{kind}"),
             "kind": kind,
             "path": dir.join(format!("{kind}-task.cmd")),
             "text": script(apply),
             "alternate": script(!apply),
-            "legacy_texts": [legacy_guard(apply), legacy_guard(!apply)],
+            "legacy_texts": legacy_texts,
         }));
         if mode == "restart" {
             break;
@@ -202,15 +242,15 @@ fn task_prefix(cfg: &Config) -> Result<String> {
     Ok(prefix)
 }
 
-fn format_command_line(
-    root: &Path,
+fn format_command_line_raw(
+    cmd: &str,
     command: &str,
     apply: bool,
-    config_path: Option<&Path>,
+    config_path: Option<&str>,
 ) -> String {
-    let mut command_line = format!("\"{}\"", root.join("cnodes.cmd").display());
+    let mut command_line = format!("\"{cmd}\"");
     if let Some(config) = config_path {
-        command_line.push_str(&format!(" --config \"{}\"", config.display()));
+        command_line.push_str(&format!(" --config \"{config}\""));
     }
     command_line.push(' ');
     command_line.push_str(command);
@@ -218,6 +258,39 @@ fn format_command_line(
         command_line.push_str(" --apply");
     }
     command_line
+}
+
+fn format_command_line(
+    root: &Path,
+    command: &str,
+    apply: bool,
+    config_path: Option<&Path>,
+) -> String {
+    let cmd = root.join("cnodes.cmd").display().to_string();
+    let cfg = config_path.map(|c| c.display().to_string());
+    format_command_line_raw(&cmd, command, apply, cfg.as_deref())
+}
+
+fn task_script_escaped(
+    root: &str,
+    cmd: &str,
+    command: &str,
+    apply: bool,
+    config_path: Option<&str>,
+    log: &str,
+) -> String {
+    let command_line = format_command_line_raw(cmd, command, apply, config_path);
+    format!(
+        "@echo off\n\
+         setlocal\n\
+         cd /d \"{root}\"\n\
+         if not exist \"{cmd}\" exit /b 2\n\
+         set \"LOG={log}\"\n\
+         if exist \"%LOG%\" for %%I in (\"%LOG%\") do if %%~zI GTR {limit} del \"%LOG%\"\n\
+         call {command_line} >>\"%LOG%\" 2>&1\n\
+         exit /b %ERRORLEVEL%\n",
+        limit = TASK_LOG_LIMIT,
+    )
 }
 
 /// 新版同步任务脚本：无窗口静默由外层 `wscript.exe + cnodes-silent.vbs` 负责，
@@ -229,22 +302,11 @@ fn task_script(
     config_path: Option<&Path>,
     log: &Path,
 ) -> String {
-    let command_line = format_command_line(root, command, apply, config_path);
-    format!(
-        "@echo off\n\
-         setlocal\n\
-         cd /d \"{root}\"\n\
-         if not exist \"{cmd}\" exit /b 2\n\
-         set \"LOG={log}\"\n\
-         if exist \"%LOG%\" for %%I in (\"%LOG%\") do if %%~zI GTR {limit} del \"%LOG%\"\n\
-         call {command_line} >>\"%LOG%\" 2>&1\n\
-         exit /b %ERRORLEVEL%\n",
-        root = root.display(),
-        cmd = root.join("cnodes.cmd").display(),
-        log = log.display(),
-        limit = TASK_LOG_LIMIT,
-        command_line = command_line,
-    )
+    let root_s = root.display().to_string();
+    let cmd_s = root.join("cnodes.cmd").display().to_string();
+    let cfg_s = config_path.map(|c| c.display().to_string());
+    let log_s = log.display().to_string();
+    task_script_escaped(&root_s, &cmd_s, command, apply, cfg_s.as_deref(), &log_s)
 }
 
 /// 兼容历史本机安装的带 silent guard `.cmd` 脚本（将在下次 `ops install` 时升级为新版同步脚本）。
@@ -381,7 +443,7 @@ mod tests {
         for item in plan["items"].as_array().unwrap() {
             assert!(!item["text"].as_str().unwrap().contains("CNODES_SILENT"));
             let legacy = item["legacy_texts"].as_array().unwrap();
-            assert_eq!(legacy.len(), 2);
+            assert!(legacy.len() >= 2);
             assert!(legacy[0]
                 .as_str()
                 .unwrap()
@@ -411,6 +473,17 @@ mod tests {
         assert_eq!(task_prefix(&cfg).unwrap(), "cnodes");
         cfg.data["ops"]["task_prefix"] = serde_json::json!("bad name");
         assert!(task_prefix(&cfg).is_err());
+    }
+
+    #[test]
+    fn cmd_escape_escapes_percent_and_rejects_quotes_or_newlines() {
+        assert_eq!(
+            cmd_escape(Path::new(r"F:\100%repo\cnodes.cmd")).unwrap(),
+            r"F:\100%%repo\cnodes.cmd"
+        );
+        assert!(cmd_escape(Path::new("bad\"path")).is_err());
+        assert!(cmd_escape(Path::new("bad\npath")).is_err());
+        assert!(cmd_escape(Path::new("bad\rpath")).is_err());
     }
 
     #[cfg(windows)]

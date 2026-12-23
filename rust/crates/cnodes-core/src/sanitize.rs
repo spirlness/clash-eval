@@ -21,11 +21,22 @@ fn uuid_re() -> &'static Regex {
     })
 }
 
+/// 外部订阅节点必须剥离的内部元数据与节点级出站路由控制字段。
+///
+/// 防止恶意订阅注入 `dialer-proxy`、`interface-name`、`routing-mark`
+/// 覆盖临时内核直连隔离设置或污染最终 PC/手机订阅。
+pub(crate) fn is_stripped_proxy_key(key: &str) -> bool {
+    key.starts_with('_')
+        || key.eq_ignore_ascii_case("dialer-proxy")
+        || key.eq_ignore_ascii_case("interface-name")
+        || key.eq_ignore_ascii_case("routing-mark")
+}
+
 /// 返回清洗后的副本；无法修复则返回 `None`。
 pub fn clean_node(node: &Node) -> Option<Node> {
     let mut clean = Node::new();
     for (key, value) in node {
-        if key.starts_with('_') || key == "dialer-proxy" {
+        if is_stripped_proxy_key(key) {
             continue;
         }
         clean.insert(key.clone(), value.clone());
@@ -166,4 +177,43 @@ fn b64_urlsafe_len(text: &str) -> Option<usize> {
         (4 - padded.chars().count() % 4) % 4,
     ));
     b64decode_binascii(&padded).ok().map(|bytes| bytes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn clean_node_strips_routing_control_and_meta_keys() {
+        let node: Node = json!({
+            "name": "n1",
+            "type": "trojan",
+            "server": "example.com",
+            "port": 443,
+            "password": "pw",
+            "_src": "src:test",
+            "dialer-proxy": "other",
+            "Dialer-Proxy": "other2",
+            "interface-name": "Meta",
+            "Interface-Name": "utun3",
+            "routing-mark": 1234,
+            "Routing-Mark": 5678
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let cleaned = clean_node(&node).expect("valid trojan node");
+        for forbidden in [
+            "_src",
+            "dialer-proxy",
+            "Dialer-Proxy",
+            "interface-name",
+            "Interface-Name",
+            "routing-mark",
+            "Routing-Mark",
+        ] {
+            assert!(!cleaned.contains_key(forbidden), "should strip {forbidden}");
+        }
+    }
 }

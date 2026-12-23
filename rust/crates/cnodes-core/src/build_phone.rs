@@ -82,7 +82,7 @@ pub(crate) fn build_checked(
     let uris: Vec<String> = items.iter().map(|item| item.uri.clone()).collect();
     write_subscription_files(directory, &uris)?;
     let clash_val = build_clash_yaml(cfg, nodes)?;
-    let clash_yaml = serde_yaml_ng::to_string(&clash_val)?;
+    let clash_yaml = util::yaml_text(&clash_val)?;
     util::write_text(&directory.join("clash.yaml"), &clash_yaml)?;
 
     let token = crate::phone_output::resolve_phone_token_in(cfg, &out, true)?;
@@ -128,6 +128,15 @@ pub fn q(s: &str) -> String {
     out
 }
 
+/// 统一格式化 `host:port`，自动为裸 IPv6 地址补上 `[...]`。
+pub(crate) fn format_host_port(host: &str, port: &str) -> String {
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 /// 局域网 IP（`phone.host=auto` 时探测）。
 pub fn lan_ip(cfg: &Config) -> String {
     let host = match cfg.get("phone.host") {
@@ -143,13 +152,20 @@ pub fn lan_ip(cfg: &Config) -> String {
         if let Ok(addresses) = (name.as_str(), 0u16).to_socket_addrs() {
             for address in addresses {
                 if let SocketAddr::V4(v4) = address {
-                    let ip = v4.ip().to_string();
-                    // 与 Python 一致：只收集私有网段候选，否则回退 127.0.0.1。
-                    if ["192.168.", "10.", "172."]
-                        .iter()
-                        .any(|prefix| ip.starts_with(prefix))
-                    {
-                        ips.insert(ip);
+                    if v4.ip().is_private() {
+                        ips.insert(v4.ip().to_string());
+                    }
+                }
+            }
+        }
+    }
+    if ips.is_empty() {
+        // 无发包路由表回退探测，解决 Linux/macOS hostname 解析为 127.0.0.1 的问题。
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect("1.1.1.1:80").is_ok() {
+                if let Ok(SocketAddr::V4(local)) = sock.local_addr() {
+                    if local.ip().is_private() {
+                        ips.insert(local.ip().to_string());
                     }
                 }
             }
@@ -178,9 +194,10 @@ pub fn sub_url(cfg: &Config) -> String {
 pub fn sub_url_with_token(cfg: &Config, token: Option<&str>) -> String {
     let ip = lan_ip(cfg);
     let port = cfg.get_i64("phone.port", 59192);
+    let host_port = format_host_port(&ip, &port.to_string());
     match token.map(str::trim).filter(|t| !t.is_empty()) {
-        Some(tok) => format!("http://{ip}:{port}/{tok}/shadowrocket-sub.txt"),
-        None => format!("http://{ip}:{port}/shadowrocket-sub.txt"),
+        Some(tok) => format!("http://{host_port}/{tok}/shadowrocket-sub.txt"),
+        None => format!("http://{host_port}/shadowrocket-sub.txt"),
     }
 }
 
@@ -196,9 +213,10 @@ pub fn clash_sub_url(cfg: &Config) -> String {
 pub fn clash_sub_url_with_token(cfg: &Config, token: Option<&str>) -> String {
     let ip = lan_ip(cfg);
     let port = cfg.get_i64("phone.port", 59192);
+    let host_port = format_host_port(&ip, &port.to_string());
     match token.map(str::trim).filter(|t| !t.is_empty()) {
-        Some(tok) => format!("http://{ip}:{port}/{tok}/clash.yaml"),
-        None => format!("http://{ip}:{port}/clash.yaml"),
+        Some(tok) => format!("http://{host_port}/{tok}/clash.yaml"),
+        None => format!("http://{host_port}/clash.yaml"),
     }
 }
 
@@ -315,11 +333,11 @@ pub fn vless_uri(node: &Node, label: &str) -> String {
         params.push(("serviceName", qv(&grpc_name(node))));
     }
 
+    let host_port = format_host_port(&required_text(node, "server"), &required_text(node, "port"));
     format!(
-        "vless://{}@{}:{}?{}#{}",
+        "vless://{}@{}?{}#{}",
         required_text(node, "uuid"),
-        required_text(node, "server"),
-        required_text(node, "port"),
+        host_port,
         join_params(&params),
         q(label)
     )
@@ -407,11 +425,11 @@ pub fn trojan_uri(node: &Node, label: &str) -> String {
     } else {
         format!("?{}", join_params(&params))
     };
+    let host_port = format_host_port(&required_text(node, "server"), &required_text(node, "port"));
     format!(
-        "trojan://{}@{}:{}{}#{}",
+        "trojan://{}@{}{}#{}",
         q(&required_text(node, "password")),
-        required_text(node, "server"),
-        required_text(node, "port"),
+        host_port,
         query,
         q(label)
     )
@@ -425,13 +443,8 @@ pub fn ss_uri(node: &Node, label: &str) -> String {
         required_text(node, "password")
     );
     let encoded = URL_SAFE_NO_PAD.encode(credential.as_bytes());
-    format!(
-        "ss://{}@{}:{}#{}",
-        encoded,
-        required_text(node, "server"),
-        required_text(node, "port"),
-        q(label)
-    )
+    let host_port = format_host_port(&required_text(node, "server"), &required_text(node, "port"));
+    format!("ss://{}@{}#{}", encoded, host_port, q(label))
 }
 
 /// Hysteria2 URI。
@@ -448,11 +461,11 @@ pub fn hy2_uri(node: &Node, label: &str) -> String {
             .unwrap_or_else(|| Value::String(String::new()));
         extra = format!("&obfs={}&obfs-password={}", qv(obfs), qv(&obfs_password));
     }
+    let host_port = format_host_port(&required_text(node, "server"), &required_text(node, "port"));
     format!(
-        "hysteria2://{}@{}:{}?sni={}&insecure=0{}#{}",
+        "hysteria2://{}@{}?sni={}&insecure=0{}#{}",
         q(&required_text(node, "password")),
-        required_text(node, "server"),
-        required_text(node, "port"),
+        host_port,
         qv(&sni),
         extra,
         q(label)
@@ -690,6 +703,21 @@ fn html_date(run_name: &str) -> String {
     }
 }
 
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn index_html(
     cfg: &Config,
     run: &Run,
@@ -698,8 +726,10 @@ fn index_html(
     clash_url: &str,
     items: &[PhoneItem],
 ) -> Result<String> {
-    let title = cfg.get_str("phone.title", "None");
-    let date = html_date(&run.name());
+    let title = escape_html(&cfg.get_str("phone.title", "None"));
+    let date = escape_html(&html_date(&run.name()));
+    let url = escape_html(url);
+    let clash_url = escape_html(clash_url);
     let count = items.len();
 
     let subscription = STANDARD.encode(std::fs::read(out.join("00-subscription.png"))?);
@@ -716,11 +746,12 @@ fn index_html(
             .as_ref()
             .ok_or_else(|| anyhow!("条目缺少二维码路径：{}", item.label))?;
         let encoded = STANDARD.encode(std::fs::read(png)?);
+        let label = escape_html(&item.label);
+        let desc = escape_html(&item.desc);
         cards.push_str(&format!(
-            "<div class=\"card\"><div class=\"hd\">{}</div>\n      \
-             <div class=\"ty\">{}</div>\n      \
-             <img src=\"data:image/png;base64,{}\" alt=\"{}\"></div>",
-            item.label, item.desc, encoded, item.label
+            "<div class=\"card\"><div class=\"hd\">{label}</div>\n      \
+             <div class=\"ty\">{desc}</div>\n      \
+             <img src=\"data:image/png;base64,{encoded}\" alt=\"{label}\"></div>"
         ));
     }
 
@@ -960,5 +991,30 @@ mod tests {
             .expect("读取 nodes");
         let nl = if cfg!(windows) { "\r\n" } else { "\n" };
         assert_eq!(text, format!("vless://example{nl}"));
+    }
+
+    #[test]
+    fn ipv6_hosts_are_bracketed_and_html_is_escaped() {
+        assert_eq!(format_host_port("2001:db8::1", "443"), "[2001:db8::1]:443");
+        assert_eq!(
+            format_host_port("[2001:db8::1]", "443"),
+            "[2001:db8::1]:443"
+        );
+        assert_eq!(format_host_port("1.2.3.4", "443"), "1.2.3.4:443");
+        let node: Node = serde_json::json!({
+            "type": "ss",
+            "cipher": "aes-256-gcm",
+            "password": "pw",
+            "server": "2001:db8::1",
+            "port": 443
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(ss_uri(&node, "v6").contains("@[2001:db8::1]:443#"));
+        assert_eq!(
+            escape_html("<script>\"'&"),
+            "&lt;script&gt;&quot;&#39;&amp;"
+        );
     }
 }

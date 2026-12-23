@@ -119,7 +119,10 @@ pub(super) fn overlap(
             let Ok(name) = job else { return Ok(()) };
             tun.ensure_active()?;
             let result = direct_probe(cores, &route, &clients[index], index, &name)?;
-            results.lock().unwrap().insert(name, result);
+            results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(name, result);
         }
     };
     let results_ref = &results;
@@ -130,17 +133,34 @@ pub(super) fn overlap(
         let report = measure(Some(&tx));
         drop(tx);
         let end = Instant::now();
-        let completed = results_ref.lock().unwrap().len();
+        let completed = results_ref.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let mut worker_err: Option<anyhow::Error> = None;
         for h in handles {
-            h.join().map_err(|_| anyhow!("出口探测线程异常"))??;
+            match h.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if worker_err.is_none() {
+                        worker_err = Some(err);
+                    }
+                }
+                Err(_) => {
+                    if worker_err.is_none() {
+                        worker_err = Some(anyhow!("出口探测线程异常"));
+                    }
+                }
+            }
         }
-        Ok((report?, end, completed))
+        let report = report?;
+        if let Some(err) = worker_err {
+            return Err(err);
+        }
+        Ok((report, end, completed))
     })?;
     Ok((
         report,
         EarlyExits {
             clients,
-            results: results.into_inner().unwrap(),
+            results: results.into_inner().unwrap_or_else(|e| e.into_inner()),
             drain_ms: end.elapsed().as_millis(),
             completed,
         },

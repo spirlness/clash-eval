@@ -82,5 +82,5 @@ jobs:
           workspaces: "rust -> target"
       - name: Check Rust workspace compilation on Linux
         run: cargo check --locked --workspace --all-targets --manifest-path rust/Cargo.toml
-      - name: Test offline acceptance and sample selection
-        run: cargo test --locked -p cnodes-test-support --manifest-path rust/Cargo.toml
+      - name: Test Rust workspace on Linux
+        run: cargo test --locked --workspace --manifest-path rust/Cargo.toml

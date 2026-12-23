@@ -5,7 +5,7 @@
 //! 所有请求须携带 `/<token>/` 路径前缀并通过恒定时间校验。
 
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -14,7 +14,7 @@ use anyhow::Result;
 use subtle::ConstantTimeEq;
 use tiny_http::{Header, Request, Response, Server, StatusCode};
 
-use crate::build_phone::{clash_sub_url_with_token, lan_ip, sub_url_with_token};
+use crate::build_phone::{clash_sub_url_with_token, format_host_port, lan_ip, sub_url_with_token};
 use crate::interrupt;
 use crate::types::{Config, ServeArgs};
 use crate::util::log;
@@ -64,9 +64,10 @@ impl RunningServer {
             .map(i64::from)
             .unwrap_or_else(|| cfg.get_i64("phone.port", 59192));
         let bind = args.bind.as_deref().unwrap_or("0.0.0.0");
+        let listen_target = format_host_port(bind, &configured_port.to_string());
         let server = Arc::new(
-            Server::http(format!("{bind}:{configured_port}"))
-                .map_err(|err| anyhow::anyhow!("无法监听 {bind}:{configured_port}：{err}"))?,
+            Server::http(&listen_target)
+                .map_err(|err| anyhow::anyhow!("无法监听 {listen_target}：{err}"))?,
         );
 
         let actual_port = server
@@ -82,11 +83,12 @@ impl RunningServer {
 
         effective.data["phone"]["port"] = actual_port.into();
         let ip = lan_ip(&effective);
+        let host_port = format_host_port(&ip, &actual_port.to_string());
         let sub_url = sub_url_with_token(&effective, token.as_deref());
         let clash_url = clash_sub_url_with_token(&effective, token.as_deref());
         let page_url = match token.as_deref() {
-            Some(tok) => format!("http://{ip}:{actual_port}/{tok}/index.html"),
-            None => format!("http://{ip}:{actual_port}/index.html"),
+            Some(tok) => format!("http://{host_port}/{tok}/index.html"),
+            None => format!("http://{host_port}/index.html"),
         };
 
         log(format!("服务目录：{}", directory.display()));
@@ -168,6 +170,7 @@ impl Drop for RunningServer {
 /// 启动静态服务并阻塞，直到进程被中断。
 pub fn serve(cfg: &Config, args: &ServeArgs) -> Result<()> {
     let running = RunningServer::spawn(cfg, args)?;
+    let _clear = interrupt::ClearGuard;
     install_ctrlc_handler(&running.server, &running.stopped);
     log("Ctrl-C 停止");
     running.join();
@@ -251,18 +254,54 @@ fn authorize_and_strip<'a>(
     }
 }
 
+/// 严格校验并拆解解码后的请求路径，只允许普通相对路径组件。
+///
+/// 拒绝反斜杠、空字节、ASCII 控制字符、`.`、`..`、私有发布元数据名以及
+/// 任意 Windows 盘符/UNC/根路径前缀，避免 `Path::join` 丢弃服务根目录。
+fn resolve_safe_rel_path(decoded: &str) -> Option<Vec<String>> {
+    if decoded.bytes().any(|b| b == b'\\' || b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for seg in decoded.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." || crate::phone_output::is_private(seg) {
+            return None;
+        }
+        let mut comps = Path::new(seg).components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(_)), None) => segments.push(seg.to_string()),
+            _ => return None,
+        }
+    }
+    Some(segments)
+}
+
+fn normalized_dir_location(redirect_prefix: &str, segments: &[String]) -> String {
+    if segments.is_empty() {
+        format!("{redirect_prefix}/")
+    } else {
+        format!("{redirect_prefix}/{}/", segments.join("/"))
+    }
+}
+
+fn respond_redirect(request: Request, location: &str) -> u16 {
+    let Some(loc_header) = try_header("Location", location) else {
+        return respond_text(request, 400, "400 Bad Request");
+    };
+    let response = apply_security_headers(Response::empty(StatusCode(301)).with_header(loc_header));
+    let _ = request.respond(response);
+    301
+}
+
 /// 返回状态码，便于调用方记录访问日志。
 fn serve_file(request: Request, root: &Path, token: Option<&str>) -> u16 {
     let raw_path = request.url().split('?').next().unwrap_or("/").to_string();
     let (internal_path, redirect_prefix) = match authorize_and_strip(&raw_path, token) {
         Ok(parts) => parts,
-        Err(Some(location)) => {
-            let response = apply_security_headers(
-                Response::empty(StatusCode(301)).with_header(header("Location", &location)),
-            );
-            let _ = request.respond(response);
-            return 301;
-        }
+        Err(Some(location)) => return respond_redirect(request, &location),
         Err(None) => return respond_text(request, 401, "401 Unauthorized"),
     };
 
@@ -270,13 +309,10 @@ fn serve_file(request: Request, root: &Path, token: Option<&str>) -> u16 {
         .decode_utf8_lossy()
         .to_string();
 
-    // 目录与路径规范化：拒绝 `..` 和跳出服务根目录的请求。
-    if decoded
-        .split(['/', '\\'])
-        .any(|part| part == ".." || crate::phone_output::is_private(part))
-    {
+    // 在触碰文件系统或 canonicalize 之前完成严格路径组件白名单校验。
+    let Some(segments) = resolve_safe_rel_path(&decoded) else {
         return respond_text(request, 403, "403 Forbidden");
-    }
+    };
     let active =
         match crate::phone_output::active_dir(root).and_then(|path| Ok(path.canonicalize()?)) {
             Ok(active) => active,
@@ -285,13 +321,16 @@ fn serve_file(request: Request, root: &Path, token: Option<&str>) -> u16 {
                 return respond_text(request, 503, "503 Service Unavailable");
             }
         };
-    let clean_rel = decoded.trim_start_matches('/');
-    let target_rel = if clean_rel == "clash-meta.yaml" && !active.join(clean_rel).exists() {
-        "clash.yaml"
+    let is_clash_meta_alias = segments.len() == 1 && segments[0] == "clash-meta.yaml";
+    let mut candidate = active.clone();
+    if is_clash_meta_alias && !active.join("clash-meta.yaml").exists() {
+        candidate.push("clash.yaml");
     } else {
-        clean_rel
-    };
-    let mut path = match active.join(target_rel).canonicalize() {
+        for seg in &segments {
+            candidate.push(seg);
+        }
+    }
+    let mut path = match candidate.canonicalize() {
         Ok(path) => path,
         Err(_) => return respond_text(request, 404, "404 Not Found"),
     };
@@ -300,12 +339,8 @@ fn serve_file(request: Request, root: &Path, token: Option<&str>) -> u16 {
     }
     if path.is_dir() {
         if !decoded.ends_with('/') {
-            let location = format!("{redirect_prefix}{decoded}/");
-            let response = apply_security_headers(
-                Response::empty(StatusCode(301)).with_header(header("Location", &location)),
-            );
-            let _ = request.respond(response);
-            return 301;
+            let location = normalized_dir_location(&redirect_prefix, &segments);
+            return respond_redirect(request, &location);
         }
         path = match path.join("index.html").canonicalize() {
             Ok(path) => path,
@@ -323,8 +358,7 @@ fn serve_file(request: Request, root: &Path, token: Option<&str>) -> u16 {
     let mut response = Response::from_file(file)
         .with_chunked_threshold(usize::MAX)
         .with_header(header("Content-Type", content_type(&path)));
-    let is_clash_sub =
-        clean_rel == "clash-meta.yaml" || path.file_name() == Some(OsStr::new("clash.yaml"));
+    let is_clash_sub = is_clash_meta_alias || path.file_name() == Some(OsStr::new("clash.yaml"));
     if is_clash_sub {
         response = response
             .with_header(header("profile-update-interval", "24"))
@@ -357,6 +391,13 @@ fn respond_text(request: Request, code: u16, text: &str) -> u16 {
     );
     let _ = request.respond(response);
     code
+}
+
+fn try_header(name: &str, value: &str) -> Option<Header> {
+    if name.bytes().any(|b| b < 0x20 || b == 0x7f) || value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Header::from_bytes(name.as_bytes(), value.as_bytes()).ok()
 }
 
 fn header(name: &str, value: &str) -> Header {
@@ -429,5 +470,56 @@ mod tests {
             authorize_and_strip("/clash.yaml", None),
             Ok(("/clash.yaml", String::new()))
         );
+    }
+
+    #[test]
+    fn resolve_safe_rel_path_blocks_traversal_unc_and_controls() {
+        use super::{normalized_dir_location, resolve_safe_rel_path, try_header};
+        assert_eq!(resolve_safe_rel_path("/"), Some(vec![]));
+        assert_eq!(
+            resolve_safe_rel_path("/clash.yaml"),
+            Some(vec!["clash.yaml".to_string()])
+        );
+        assert_eq!(
+            resolve_safe_rel_path("/sub/dir"),
+            Some(vec!["sub".to_string(), "dir".to_string()])
+        );
+        assert_eq!(
+            normalized_dir_location("", &["sub".to_string()]),
+            "/sub/".to_string()
+        );
+        assert_eq!(
+            normalized_dir_location("/tok", &["sub".to_string()]),
+            "/tok/sub/".to_string()
+        );
+        assert_eq!(normalized_dir_location("", &[]), "/".to_string());
+
+        for bad in [
+            "/..",
+            "/a/../b",
+            "/.",
+            "//.",
+            "/\\windows\\win.ini",
+            "/\\\\127.0.0.1\\share",
+            "/.cnodes-token",
+            "/.cnodes-current",
+            "/.cnodes-generations/x",
+            "/a\0b",
+            "/a\rb",
+            "/a\nb",
+        ] {
+            assert_eq!(resolve_safe_rel_path(bad), None, "should reject {bad:?}");
+        }
+        if cfg!(windows) {
+            for win_bad in ["/C:/Windows/win.ini", "/C:", "/C:foo"] {
+                assert_eq!(
+                    resolve_safe_rel_path(win_bad),
+                    None,
+                    "should reject Windows prefix {win_bad:?}"
+                );
+            }
+        }
+        assert!(try_header("Location", "/ok/").is_some());
+        assert!(try_header("Location", "/bad\r\nX-Inject: 1").is_none());
     }
 }

@@ -442,10 +442,10 @@ fn next_seq(counter: &mut HashMap<String, usize>, key: &str) -> usize {
     *slot
 }
 
-/// 去掉流水线元数据、`dialer-proxy` 并返回协议类型，供底座/直连重命名复用。
+/// 去掉流水线元数据与出站路由控制字段，并返回协议类型，供底座/直连重命名复用。
 fn output_proxy(node: &Node) -> (Node, String) {
     let mut proxy = strip_meta(node);
-    proxy.remove("dialer-proxy");
+    proxy.retain(|key, _| !crate::sanitize::is_stripped_proxy_key(key));
     let kind = nstr(&proxy, "type").unwrap_or_default().to_string();
     (proxy, kind)
 }
@@ -553,4 +553,25 @@ fn direct_name_skips_occupied_sequence() {
     let (result, info) = compose_pc(&cfg, &verified, &json!({"proxies":[old]})).unwrap();
     assert_eq!(info.new_direct, ["US03-ss-direct-0.20s"]);
     assert_eq!(result["proxies"][1]["server"], "b.example");
+}
+
+#[test]
+fn output_proxy_strips_routing_control_fields() {
+    let node: Node = json!({
+        "name": "n1",
+        "type": "vless",
+        "_best": 100,
+        "dialer-proxy": "p",
+        "interface-name": "Meta",
+        "routing-mark": 42
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let (proxy, kind) = output_proxy(&node);
+    assert_eq!(kind, "vless");
+    assert!(!proxy.contains_key("_best"));
+    assert!(!proxy.contains_key("dialer-proxy"));
+    assert!(!proxy.contains_key("interface-name"));
+    assert!(!proxy.contains_key("routing-mark"));
 }

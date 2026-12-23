@@ -565,29 +565,26 @@ fn connect_batch(
     outbound: Option<&crate::bypass::OutboundBind>,
     on_done: &(impl Fn() + Sync),
 ) -> Vec<(Option<(String, i64)>, Duration)> {
-    let mut targets = vec![None; count];
-    for (idx, addr) in ready_targets {
-        targets[idx] = Some(addr);
-    }
-    let run = || {
-        targets
-            .par_iter()
-            .map(|target| {
-                let Some(target) = target else {
-                    return (None, Duration::ZERO);
-                };
+    use std::sync::Mutex;
+
+    let out = Mutex::new(vec![(None, Duration::ZERO); count]);
+    let rx = Mutex::new(ready_targets);
+    let max_workers = effective_tcp_workers(workers, count).max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..max_workers {
+            let rx_ref = &rx;
+            let out_ref = &out;
+            scope.spawn(move || loop {
+                let job = rx_ref.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let Ok((idx, addr)) = job else { break };
                 let started = Instant::now();
-                let res = connect_twice_with_bind(*target, timeout, outbound);
+                let res = connect_twice_with_bind(addr, timeout, outbound);
+                out_ref.lock().unwrap_or_else(|e| e.into_inner())[idx] = (res, started.elapsed());
                 on_done();
-                (res, started.elapsed())
-            })
-            .collect()
-    };
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(workers.max(1).min(targets.len().max(1)))
-        .build()
-        .map(|pool| pool.install(run))
-        .unwrap_or_else(|_| run())
+            });
+        }
+    });
+    out.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
 /// 实际节点域名可能被系统 DNS 映射为 TUN Fake-IP，而数字控制目标不会。
@@ -816,6 +813,80 @@ fn failure_kind(error: &reqwest::Error) -> String {
     }
 }
 
+fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || (a == 100 && (64..=127).contains(&b)) // CGNAT 100.64.0.0/10
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 192 && b == 0 && c == 2)
+                || (a == 198 && (b == 18 || b == 19)) // Fake-IP / benchmark
+                || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113)
+                || a >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_global_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+    }
+}
+
+fn is_disallowed_redirect_url(target: &url::Url, origin: Option<&url::Url>) -> bool {
+    if !matches!(target.scheme(), "http" | "https") {
+        return true;
+    }
+    let Some(host) = target.host_str() else {
+        return true;
+    };
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    let is_local_name =
+        lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local");
+    let target_ip = target.host().and_then(|h| match h {
+        url::Host::Ipv4(v4) => Some(std::net::IpAddr::V4(v4)),
+        url::Host::Ipv6(v6) => Some(std::net::IpAddr::V6(v6)),
+        url::Host::Domain(_) => None,
+    });
+    if !is_local_name && target_ip.is_none_or(|ip| !is_non_global_ip(ip)) {
+        return false;
+    }
+    // 仅允许本地回环测试场景下的同回环跳转，严禁公网源跳向内网/回环。
+    let origin_is_loopback = origin.is_some_and(|o| match o.host() {
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    });
+    let target_is_loopback = target_ip.is_some_and(|ip| ip.is_loopback()) || lower == "localhost";
+    !(origin_is_loopback && target_is_loopback)
+}
+
+fn fetch_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("重定向次数过多");
+        }
+        let origin = attempt.previous().first();
+        if is_disallowed_redirect_url(attempt.url(), origin) {
+            return attempt.error("拒绝不安全的跨内网或非 HTTP(S) 重定向");
+        }
+        attempt.follow()
+    })
+}
+
 fn build_fetch_client(proxy: Option<&str>, timeout: Duration) -> reqwest::Result<Client> {
     let builder = match proxy {
         // `.proxy()` 会自动关闭系统代理；显式代理优先且不叠加环境代理。
@@ -825,6 +896,7 @@ fn build_fetch_client(proxy: Option<&str>, timeout: Duration) -> reqwest::Result
     // 关闭自动 gzip：Python 的 fetch 返回服务器原始字节，由 sources 判断 magic。
     builder
         .gzip(false)
+        .redirect(fetch_redirect_policy())
         .connect_timeout(timeout.min(Duration::from_secs(8)))
         .timeout(timeout)
         .build()
@@ -1056,5 +1128,37 @@ mod tests {
         // 重复域名仅写入一次缓存，第二个端口不重复累计解析耗时。
         assert!(dns.lock().unwrap().contains_key("nonexistent-a.invalid"));
         assert_eq!(out[6].1.resolve_time, Duration::ZERO);
+    }
+
+    #[test]
+    fn redirect_policy_blocks_private_loopback_and_non_http_targets() {
+        let origin = url::Url::parse("https://public.example/sub").unwrap();
+        for bad in [
+            "http://127.0.0.1:9097/configs",
+            "http://[::1]:9097/configs",
+            "http://192.168.1.1/",
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://100.64.0.1/",
+            "http://localhost:8080/",
+            "http://printer.local/",
+            "file:///etc/passwd",
+        ] {
+            let target = url::Url::parse(bad).unwrap();
+            assert!(
+                is_disallowed_redirect_url(&target, Some(&origin)),
+                "should block redirect to {bad}"
+            );
+        }
+        let ok = url::Url::parse("https://cdn.example.net/list.yaml").unwrap();
+        assert!(!is_disallowed_redirect_url(&ok, Some(&origin)));
+        // 本地回环来源之间允许跳转（便于本地单元测试）。
+        let local_origin = url::Url::parse("http://127.0.0.1:18080/a").unwrap();
+        let local_target = url::Url::parse("http://127.0.0.1:18080/b").unwrap();
+        assert!(!is_disallowed_redirect_url(
+            &local_target,
+            Some(&local_origin)
+        ));
     }
 }

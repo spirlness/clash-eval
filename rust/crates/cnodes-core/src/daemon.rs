@@ -286,6 +286,21 @@ where
         daemon_log.display()
     ));
 
+    // 启动即自愈残留的 TUN 恢复日志与下发事务，避免 --no-initial-run 期间长时间滞留异常状态。
+    match acquire_lock() {
+        Ok(_lock) => {
+            if let Err(err) = crate::tun::recover_pending(&effective) {
+                log(format!("!! 守护启动恢复残留 TUN 失败：{err:#}"));
+            }
+            if let Err(err) = crate::build_pc::recover_pending(&effective) {
+                log(format!("!! 守护启动恢复残留 PC 下发事务失败：{err:#}"));
+            }
+        }
+        Err(err) => {
+            log(format!("!! 守护启动无法获取维护锁执行残留恢复：{err:#}"));
+        }
+    }
+
     let mut run_immediately =
         !args.no_initial_run && (args.run_on_start || !has_phone_output(&server.directory));
     let mut attempted_runs = 0usize;
