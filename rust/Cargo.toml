@@ -22,6 +22,7 @@ clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
+indexmap = "2"
 ipnet = "2"
 maxminddb = { version = "0.34", default-features = false }
 percent-encoding = "2"

@@ -222,6 +222,72 @@ fn rotated_credentials_reach_verification_and_do_not_retain_the_old_proxy() {
 }
 
 #[test]
+fn pool_counts_known_profiles_and_keeps_first_source_across_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data: config::defaults(),
+        source: None,
+        root: tmp.path().into(),
+    };
+    let run = Run {
+        path: tmp.path().join("run"),
+    };
+    let sources = run.file("sources");
+    std::fs::create_dir_all(sources.join("nested")).unwrap();
+    let base = tmp.path().join("base.json");
+    let existing = json!({
+        "name": "original", "server": "known.example", "type": "trojan",
+        "port": 443, "password": "old"
+    });
+    std::fs::write(&base, json!([existing]).to_string()).unwrap();
+    // 写入顺序与排序相反。已知连接仍计入本次唯一数，更新密码产生新连接。
+    std::fs::write(
+        sources.join("Z.txt"),
+        "trojan://fresh@known.example:443#later\n",
+    )
+    .unwrap();
+    // 同一连接还跨越多个解析批次，后来的来源不能替换第一条。
+    for i in 0..4 {
+        std::fs::write(
+            sources.join(format!("dup-{i}.txt")),
+            "trojan://fresh@known.example:443#duplicate\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        sources.join("nested/b.txt"),
+        "trojan://old@known.example:443#again\ntrojan://other@second.example:443#second\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sources.join("a.txt"),
+        "trojan://old@KNOWN.example:443#seen\n\
+         trojan://fresh@known.example:443#first\n\
+         trojan://bad@127.0.0.1:443#invalid\n",
+    )
+    .unwrap();
+    let args = PoolArgs {
+        base: Some("base.json".into()),
+        ..Default::default()
+    };
+    let info = pool::run(&cfg, &run, &args).unwrap();
+    assert_eq!(
+        (info.files, info.raw, info.valid, info.unique),
+        (7, 10, 9, 3)
+    );
+    assert_eq!((info.base, info.new, info.union), (1, 2, 3));
+    assert_eq!(info.types["trojan"], 3);
+    let added = read_json(&run.file("new.json"));
+    assert_eq!(added[0]["name"], "first");
+    assert_eq!(added[0]["_src"], "src:a.txt");
+    assert_eq!(added[1]["_src"], "src:nested/b.txt");
+    assert_eq!(
+        read_json(&run.file("pool.json")),
+        json!([existing, added[0], added[1]])
+    );
+}
+
+#[test]
 fn pool_run_resolves_relative_paths_and_missing_base() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

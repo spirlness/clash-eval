@@ -1034,7 +1034,7 @@ fn v6_private_exceptions() -> &'static Vec<Ipv6Net> {
 /// 解析一段订阅文本（自动识别 YAML / base64 / URI 列表）。
 pub fn parse_text(text: &str, src: &str) -> Vec<Node> {
     let mut out: Vec<Node> = Vec::new();
-    if text.chars().count() < 10 {
+    if text.chars().nth(9).is_none() {
         return out;
     }
 
@@ -1046,16 +1046,19 @@ pub fn parse_text(text: &str, src: &str) -> Vec<Node> {
         }
     }
 
-    let mut body = text.to_string();
+    let decoded;
     let head300: String = text.chars().take(300).collect();
-    if !head300.contains("://") {
-        match b64decode_any(text) {
-            Ok(bytes) => body = decode_utf8_ignore(&bytes),
-            Err(_) => return out,
-        }
-    }
+    let body = if head300.contains("://") {
+        text
+    } else {
+        let Ok(bytes) = b64decode_any(text) else {
+            return out;
+        };
+        decoded = decode_utf8_owned(bytes);
+        &decoded
+    };
 
-    for raw_line in py_splitlines(&body) {
+    for raw_line in py_splitlines(body) {
         let mut line = raw_line.trim().trim_matches(|c| c == '\'' || c == '"');
         if let Some(rest) = line.strip_prefix("- ") {
             line = rest.trim();
@@ -1073,14 +1076,13 @@ pub fn parse_text(text: &str, src: &str) -> Vec<Node> {
 
 /// YAML 分支：解析成功且顶层是 mapping 时返回 `Some(节点列表)`（可能为空）。
 fn yaml_nodes(text: &str, src: &str) -> Option<Vec<Node>> {
-    let Value::Object(object) = load_yaml_json(text)? else {
+    let Value::Object(mut object) = load_yaml_json(text)? else {
         return None;
     };
     let mut nodes = Vec::new();
-    if let Some(Value::Array(items)) = object.get("proxies") {
+    if let Some(Value::Array(items)) = object.remove("proxies") {
         for item in items {
-            if let Value::Object(map) = item {
-                let mut node = map.clone();
+            if let Value::Object(mut node) = item {
                 node.insert("_src".into(), Value::String(src.to_string()));
                 nodes.push(node);
             }
@@ -1293,7 +1295,7 @@ fn load_yaml_json(text: &str) -> Option<Value> {
         Ok(mut value) => {
             let _ = value.apply_merge();
             let mut budget = YamlBudget::default();
-            yaml_to_json_bounded(&value, &mut budget)
+            yaml_to_json_bounded(value, &mut budget)
         }
         Err(err) if err.to_string().contains("duplicate entry") => {
             serde_yaml_ng::from_str::<Value>(text).ok()
@@ -1303,11 +1305,11 @@ fn load_yaml_json(text: &str) -> Option<Value> {
 }
 
 /// `serde_yaml_ng::Value` → `serde_json::Value`（保留 mapping 插入顺序并复查展开预算）。
-fn yaml_to_json_bounded(value: &serde_yaml_ng::Value, budget: &mut YamlBudget) -> Option<Value> {
+fn yaml_to_json_bounded(value: serde_yaml_ng::Value, budget: &mut YamlBudget) -> Option<Value> {
     use serde_yaml_ng::Value as Yaml;
     match value {
         Yaml::Null => budget.charge_node().then_some(Value::Null),
-        Yaml::Bool(flag) => budget.charge_node().then_some(Value::Bool(*flag)),
+        Yaml::Bool(flag) => budget.charge_node().then_some(Value::Bool(flag)),
         Yaml::Number(number) => {
             if !budget.charge_node() {
                 return None;
@@ -1322,9 +1324,7 @@ fn yaml_to_json_bounded(value: &serde_yaml_ng::Value, budget: &mut YamlBudget) -
                 Some(Value::Null)
             }
         }
-        Yaml::String(text) => budget
-            .charge_str(text.len())
-            .then(|| Value::String(text.clone())),
+        Yaml::String(text) => budget.charge_str(text.len()).then_some(Value::String(text)),
         Yaml::Sequence(items) => {
             if !budget.charge_node() {
                 return None;
@@ -1339,7 +1339,7 @@ fn yaml_to_json_bounded(value: &serde_yaml_ng::Value, budget: &mut YamlBudget) -
             if !budget.charge_node() {
                 return None;
             }
-            let mut object = Map::new();
+            let mut object = Map::with_capacity(mapping.len());
             for (key, item) in mapping {
                 let k = yaml_key(key);
                 if !budget.charge_str(k.len()) {
@@ -1349,14 +1349,14 @@ fn yaml_to_json_bounded(value: &serde_yaml_ng::Value, budget: &mut YamlBudget) -
             }
             Some(Value::Object(object))
         }
-        Yaml::Tagged(tagged) => yaml_to_json_bounded(&tagged.value, budget),
+        Yaml::Tagged(tagged) => yaml_to_json_bounded(tagged.value, budget),
     }
 }
 
-fn yaml_key(key: &serde_yaml_ng::Value) -> String {
+fn yaml_key(key: serde_yaml_ng::Value) -> String {
     use serde_yaml_ng::Value as Yaml;
     match key {
-        Yaml::String(text) => text.clone(),
+        Yaml::String(text) => text,
         Yaml::Number(number) => number.to_string(),
         Yaml::Bool(flag) => flag.to_string(),
         Yaml::Null => "null".to_string(),
@@ -1364,12 +1364,16 @@ fn yaml_key(key: &serde_yaml_ng::Value) -> String {
     }
 }
 
+fn decode_utf8_owned(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|err| decode_utf8_ignore(err.as_bytes()))
+}
+
 /// 解析单个文件；读取失败返回空列表。
 pub fn parse_file(path: &Path, src: Option<&str>) -> Vec<Node> {
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
-    let text = decode_utf8_ignore(&bytes);
+    let text = decode_utf8_owned(bytes);
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -1384,9 +1388,19 @@ pub fn parse_file(path: &Path, src: Option<&str>) -> Vec<Node> {
 /// 解析目录下所有文本文件，返回（节点列表，统计）。
 pub fn parse_dir(directory: &Path, recursive: bool) -> (Vec<Node>, ParseStats) {
     let mut nodes = Vec::new();
+    let stats = visit_sources(directory, recursive, |batch| nodes.extend(batch));
+    (nodes, stats)
+}
+
+/// 按源文件顺序交付解析结果，允许调用方及时释放无效和重复的节点。
+pub(crate) fn visit_sources(
+    directory: &Path,
+    recursive: bool,
+    mut visit: impl FnMut(Vec<Node>),
+) -> ParseStats {
     let mut stats = ParseStats::default();
     if !directory.exists() {
-        return (nodes, stats);
+        return stats;
     }
 
     let mut files = Vec::new();
@@ -1394,29 +1408,39 @@ pub fn parse_dir(directory: &Path, recursive: bool) -> (Vec<Node>, ParseStats) {
     // Python `sorted(Path)` 在 Windows 上按大小写不敏感的字符串排序。
     files.sort_by_key(|path| path.to_string_lossy().to_lowercase());
 
-    for file in files {
-        if !file.is_file() {
-            continue;
+    files.retain(|file| {
+        let Ok(metadata) = file.metadata() else {
+            return false;
+        };
+        if !metadata.is_file() {
+            return false;
         }
         stats.files += 1;
-        let Ok(metadata) = std::fs::metadata(&file) else {
-            continue;
-        };
         if metadata.len() < 20 {
             stats.empty += 1;
-            continue;
+            return false;
         }
-        let relative = file.strip_prefix(directory).unwrap_or(&file);
+        true
+    });
+    let parse = |file: &PathBuf| {
+        let relative = file.strip_prefix(directory).unwrap_or(file);
         let posix = relative
             .components()
             .map(|component| component.as_os_str().to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join("/");
-        let got = parse_file(&file, Some(&format!("src:{posix}")));
-        stats.nodes += got.len();
-        nodes.extend(got);
+        parse_file(file, Some(&format!("src:{posix}")))
+    };
+    // 限制同批展开的 YAML 文件数。按排序后的下标收集，去重仍保留最早的来源。
+    use rayon::prelude::*;
+    for batch in files.chunks(4) {
+        let parsed: Vec<_> = batch.par_iter().map(parse).collect();
+        for nodes in parsed {
+            stats.nodes += nodes.len();
+            visit(nodes);
+        }
     }
-    (nodes, stats)
+    stats
 }
 
 fn collect_files(directory: &Path, recursive: bool, out: &mut Vec<PathBuf>) {

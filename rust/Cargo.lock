@@ -305,6 +305,7 @@ dependencies = [
  "ctrlc",
  "flate2",
  "image",
+ "indexmap",
  "ipnet",
  "maxminddb",
  "percent-encoding",

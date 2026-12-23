@@ -1,15 +1,15 @@
 //! 候选池：解析当天全部源，合并历史基础池，算出新增连接配置。
 //!
-//! 与 Python `cnodes/pool.py` 对齐：`parse_dir` → `is_valid` → `merge_unique`
-//! → 与 base 对比 → 写 `pool.json` / `new.json` / `pool-stats.json`。
+//! 按文件顺序校验和去重，与 base 对比后写 `pool.json` / `new.json` / `pool-stats.json`。
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
+use indexmap::IndexMap;
 use serde_json::{json, Value};
 
-use crate::parsing::{is_valid, merge_unique, parse_dir};
+use crate::parsing::{is_valid, visit_sources};
 use crate::types::{Config, PoolArgs, PoolInfo, Run};
 use crate::util::{identity_key, log, read_json, truthy, value_string, write_json};
 
@@ -18,34 +18,33 @@ pub fn run(cfg: &Config, run: &Run, args: &PoolArgs) -> Result<PoolInfo> {
         Some(dir) => resolve_path(cfg, dir),
         None => run.file("sources"),
     };
-    let (nodes, stats) = parse_dir(&source_dir, true);
-    let raw = nodes.len();
+    let mut valid_count = 0;
+    // 保留首个有效来源及其插入顺序，复用连接标识与历史池比较。
+    let mut merged = IndexMap::new();
+    let stats = visit_sources(&source_dir, true, |nodes| {
+        for node in nodes.into_iter().filter(|node| is_valid(node, false)) {
+            valid_count += 1;
+            merged.entry(identity_key(&node)).or_insert(node);
+        }
+    });
+    let raw = stats.nodes;
     log(format!("解析 {} 个文件，原始条目 {raw}", stats.files));
-
-    let valid: Vec<_> = nodes
-        .into_iter()
-        .filter(|node| is_valid(node, false))
-        .collect();
-    let valid_count = valid.len();
     log(format!(
         "基础校验通过 {}（拒绝 {}）",
         valid_count,
         raw - valid_count
     ));
-
-    let (merged, duplicates) = merge_unique(valid);
     let unique = merged.len();
     let mut types: BTreeMap<String, usize> = BTreeMap::new();
-    for node in &merged {
+    for node in merged.values() {
         let kind = node.get("type").map(value_string).unwrap_or_default();
         *types.entry(kind).or_insert(0) += 1;
     }
     log(format!(
         "凭据去重后 {}（重复 {}）",
-        merged.len(),
-        duplicates
+        unique,
+        valid_count - unique
     ));
-
     let base_path = match args.base.as_deref().filter(|value| !value.is_empty()) {
         Some(base) => resolve_path(cfg, base),
         None => cfg
@@ -62,8 +61,8 @@ pub fn run(cfg: &Config, run: &Run, args: &PoolArgs) -> Result<PoolInfo> {
             .collect();
         merged
             .into_iter()
-            .filter(|node| !base_identities.contains(&identity_key(node)))
-            .map(Value::Object)
+            .filter(|(key, _)| !base_identities.contains(key))
+            .map(|(_, node)| Value::Object(node))
             .collect()
     };
     let union: Vec<_> = base.iter().chain(&new_values).collect();
