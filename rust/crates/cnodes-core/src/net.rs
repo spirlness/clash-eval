@@ -690,8 +690,8 @@ pub(crate) fn download_limit(cfg: &Config) -> Result<u64> {
 }
 
 fn fetch_timeout(cfg: &Config) -> Duration {
-    Duration::try_from_secs_f64(cfg.get_f64("fetch.timeout", 30.0))
-        .unwrap_or(Duration::from_secs(30))
+    Duration::try_from_secs_f64(cfg.get_f64("fetch.timeout", 15.0))
+        .unwrap_or(Duration::from_secs(15))
         .max(Duration::from_nanos(1))
 }
 
@@ -702,7 +702,8 @@ fn fractional_fetch_timeout() {
         root: Default::default(),
         source: None,
     };
-    for (seconds, ms) in [(0.5, 500), (1.9, 1900), (30.0, 30000)] {
+    assert_eq!(fetch_timeout(&cfg), Duration::from_secs(15));
+    for (seconds, ms) in [(0.5, 500), (1.9, 1900), (15.0, 15000), (30.0, 30000)] {
         cfg.data["fetch"]["timeout"] = serde_json::json!(seconds);
         crate::config::validate(&cfg).unwrap();
         assert_eq!(fetch_timeout(&cfg), Duration::from_millis(ms));
@@ -710,6 +711,7 @@ fn fractional_fetch_timeout() {
 }
 
 pub(crate) struct FetchClients {
+    timeout: Duration,
     order: Vec<(&'static str, std::result::Result<Client, String>)>,
 }
 
@@ -739,7 +741,7 @@ impl FetchClients {
             // 与 Python 一致：没有代理时两种顺序都退化成（可能重复的）直连尝试。
             (_, None) => vec![("direct", direct.clone()), ("direct", direct)],
         };
-        Self { order }
+        Self { timeout, order }
     }
 
     pub(crate) fn fetch_file(
@@ -748,13 +750,25 @@ impl FetchClients {
         directory: &Path,
         limit: u64,
     ) -> Result<(tempfile::NamedTempFile, u64)> {
-        self.fetch_into(url, limit, || tempfile::NamedTempFile::new_in(directory))
+        self.fetch_into_with(url, limit, true, || {
+            tempfile::NamedTempFile::new_in(directory)
+        })
     }
 
     pub(crate) fn fetch_into<W: Write>(
         &self,
         url: &str,
         limit: u64,
+        sink: impl FnMut() -> io::Result<W>,
+    ) -> Result<(W, u64)> {
+        self.fetch_into_with(url, limit, false, sink)
+    }
+
+    fn fetch_into_with<W: Write>(
+        &self,
+        url: &str,
+        limit: u64,
+        accept_gzip: bool,
         mut sink: impl FnMut() -> io::Result<W>,
     ) -> Result<(W, u64)> {
         let mut errors = Vec::new();
@@ -766,10 +780,19 @@ impl FetchClients {
                     continue;
                 }
             };
-            let mut response = match fetch_with_client(client, url) {
+            let deadline = Instant::now() + self.timeout;
+            let mut response = match fetch_with_client(client, url, self.timeout, accept_gzip) {
                 Ok(response) => response,
                 Err(error) => {
+                    let terminal_not_found = *label == "proxy"
+                        && matches!(
+                            error.status(),
+                            Some(reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE)
+                        );
                     errors.push(format!("{label}:{}", failure_kind(&error)));
+                    if terminal_not_found {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -780,16 +803,20 @@ impl FetchClients {
                 bail!("下载响应超过 {limit} 字节（Content-Length）");
             }
             let mut output = sink().context("创建下载临时文件失败")?;
-            match copy_limited(&mut response, &mut output, limit) {
+            match copy_limited_until(&mut response, &mut output, limit, Some(deadline)) {
                 Ok(bytes) => return Ok((output, bytes)),
                 Err(CopyError::Limit) => bail!("下载响应超过 {limit} 字节"),
                 Err(CopyError::Write(err)) => return Err(err).context("写入下载临时文件失败"),
+                Err(CopyError::Timeout) => errors.push(format!("{label}:超时")),
                 Err(CopyError::Read(err)) => {
-                    let reason = err
-                        .get_ref()
-                        .and_then(|source| source.downcast_ref::<reqwest::Error>())
-                        .map(failure_kind)
-                        .unwrap_or_else(|| "读响应体失败".into());
+                    let reason = if err.kind() == io::ErrorKind::TimedOut {
+                        "超时".into()
+                    } else {
+                        err.get_ref()
+                            .and_then(|source| source.downcast_ref::<reqwest::Error>())
+                            .map(failure_kind)
+                            .unwrap_or_else(|| "读响应体失败".into())
+                    };
                     errors.push(format!("{label}:{reason}"));
                 }
             }
@@ -902,19 +929,28 @@ fn build_fetch_client(proxy: Option<&str>, timeout: Duration) -> reqwest::Result
         .build()
 }
 
-fn fetch_with_client(client: &Client, url: &str) -> reqwest::Result<Response> {
-    client
+fn fetch_with_client(
+    client: &Client,
+    url: &str,
+    timeout: Duration,
+    accept_gzip: bool,
+) -> reqwest::Result<Response> {
+    let mut request = client
         .get(url)
+        .timeout(timeout)
         .header("User-Agent", UA)
-        .header("Accept", "*/*")
-        .send()?
-        .error_for_status()
+        .header("Accept", "*/*");
+    if accept_gzip {
+        request = request.header(reqwest::header::ACCEPT_ENCODING, "gzip");
+    }
+    request.send()?.error_for_status()
 }
 
 pub(crate) enum CopyError {
     Read(io::Error),
     Write(io::Error),
     Limit,
+    Timeout,
 }
 
 /// Stream up to the cap and check one extra byte to distinguish an exact fit from overflow.
@@ -923,9 +959,22 @@ pub(crate) fn copy_limited(
     writer: &mut impl Write,
     limit: u64,
 ) -> std::result::Result<u64, CopyError> {
+    copy_limited_until(reader, writer, limit, None)
+}
+
+/// 带总截止时间校验的流式限长拷贝，避免慢速滴流无限重置单次读超时。
+pub(crate) fn copy_limited_until(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    limit: u64,
+    deadline: Option<Instant>,
+) -> std::result::Result<u64, CopyError> {
     let mut buffer = [0; 8192];
     let mut bytes = 0;
     loop {
+        if deadline.is_some_and(|limit_at| Instant::now() >= limit_at) {
+            return Err(CopyError::Timeout);
+        }
         let remaining = limit - bytes;
         let chunk = remaining.saturating_add(1).min(buffer.len() as u64) as usize;
         let size = match reader.read(&mut buffer[..chunk]) {
@@ -934,6 +983,9 @@ pub(crate) fn copy_limited(
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(CopyError::Read(err)),
         };
+        if deadline.is_some_and(|limit_at| Instant::now() >= limit_at) {
+            return Err(CopyError::Timeout);
+        }
         if size as u64 > remaining {
             return Err(CopyError::Limit);
         }

@@ -56,7 +56,7 @@ const DEFAULTS_JSON: &str = r#"{
   "fetch": {
     "backoff": false,
     "workers": 6,
-    "timeout": 30,
+    "timeout": 15,
     "max_download_bytes": 8388608,
     "max_decoded_bytes": 16777216
   },

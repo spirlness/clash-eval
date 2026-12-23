@@ -172,41 +172,56 @@ where
         _ => cfg.concurrency()?.fetch.workers.max(1),
     };
 
+    let indices: Vec<usize> = (0..sources.len())
+        .filter(|&index| skip == sources.len() || !deferred.contains(&filenames[index]))
+        .collect();
+    let weights = latest_source_weights(cfg);
+    let order = lpt_schedule_order(indices, &filenames, &weights);
+    let worker_count = workers.min(order.len().max(1));
+
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(workers.min(sources.len().max(1)))
+        .num_threads(worker_count)
         .build()
         .context("创建下载线程池失败")?;
-    let results: Vec<_> = pool.install(|| {
-        sources
-            .par_iter()
-            .zip(filenames.par_iter())
-            .enumerate()
-            .filter(|(_, (_, file))| skip == sources.len() || !deferred.contains(*file))
-            .map(|(index, ((name, url), file))| {
-                let start = std::time::Instant::now();
-                let mut row = SourceResult {
-                    elapsed_ms: 0,
-                    input_index: index + 1,
-                    name,
-                    file,
-                    downloaded_bytes: None,
-                    written_bytes: None,
-                    error: None,
-                };
-                let result = fetcher(url, staging.path(), max_download).and_then(|(raw, bytes)| {
-                    row.downloaded_bytes = Some(bytes);
-                    store_body(raw, bytes, &outdir.join(file), staging.path(), max_decoded)
-                });
-                match result {
-                    Ok(bytes) => row.written_bytes = Some(bytes),
-                    Err(error) => row.error = Some(format!("{error:#}")),
+    let cursor = std::sync::atomic::AtomicUsize::new(0);
+    let mut results: Vec<SourceResult<'_>> = pool.install(|| {
+        (0..worker_count)
+            .into_par_iter()
+            .flat_map_iter(|_| {
+                let mut local = Vec::new();
+                while let Some(&index) =
+                    order.get(cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    let (name, url) = &sources[index];
+                    let file = &filenames[index];
+                    let start = std::time::Instant::now();
+                    let mut row = SourceResult {
+                        elapsed_ms: 0,
+                        input_index: index + 1,
+                        name,
+                        file,
+                        downloaded_bytes: None,
+                        written_bytes: None,
+                        error: None,
+                    };
+                    let result =
+                        fetcher(url, staging.path(), max_download).and_then(|(raw, bytes)| {
+                            row.downloaded_bytes = Some(bytes);
+                            store_body(raw, bytes, &outdir.join(file), staging.path(), max_decoded)
+                        });
+                    match result {
+                        Ok(bytes) => row.written_bytes = Some(bytes),
+                        Err(error) => row.error = Some(format!("{error:#}")),
+                    }
+                    row.elapsed_ms = start.elapsed().as_millis() as u64;
+                    local.push(row);
                 }
-                row.elapsed_ms = start.elapsed().as_millis() as u64;
-                row
+                local
             })
             .collect()
     });
     drop(pool);
+    results.sort_unstable_by_key(|row| row.input_index);
     write_synced(
         &parent.join(index_name),
         serde_json::to_vec_pretty(&results)?.as_slice(),
@@ -276,6 +291,7 @@ fn store_body(
             Err(CopyError::Limit) => bail!("解压后内容超过 {limit} 字节"),
             Err(CopyError::Read(err)) => return Err(err).context("gzip 解压失败"),
             Err(CopyError::Write(err)) => return Err(err).context("写入解压临时文件失败"),
+            Err(CopyError::Timeout) => bail!("gzip 解压超时"),
         };
         (decoded, size)
     } else {
@@ -628,6 +644,47 @@ mod tests {
     }
 }
 
+/// 读取最近一次存在 `sources.index.json` 的运行，提取各源 `(字节数, 耗时)` 用于大源优先排程。
+fn latest_source_weights(cfg: &Config) -> HashMap<String, (u64, u64)> {
+    use serde_json::Value;
+
+    for run in crate::state::list_runs(cfg) {
+        let Ok(Value::Array(rows)) =
+            crate::util::read_json(&run.file("sources.index.json"), Value::Null)
+        else {
+            continue;
+        };
+        let mut weights = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let Some(file) = row["file"].as_str() else {
+                continue;
+            };
+            let bytes = row["written_bytes"]
+                .as_u64()
+                .or_else(|| row["downloaded_bytes"].as_u64())
+                .unwrap_or(0);
+            let elapsed = row["elapsed_ms"].as_u64().unwrap_or(0);
+            weights.insert(file.to_string(), (bytes, elapsed));
+        }
+        return weights;
+    }
+    HashMap::new()
+}
+
+/// 按历史大小与耗时降序排程（LPT），同权重按原清单下标升序保持确定性。
+fn lpt_schedule_order(
+    mut indices: Vec<usize>,
+    filenames: &[String],
+    weights: &HashMap<String, (u64, u64)>,
+) -> Vec<usize> {
+    indices.sort_by(|&a, &b| {
+        let wa = weights.get(&filenames[a]).copied().unwrap_or((0, 0));
+        let wb = weights.get(&filenames[b]).copied().unwrap_or((0, 0));
+        wb.cmp(&wa).then_with(|| a.cmp(&b))
+    });
+    indices
+}
+
 #[derive(Default)]
 struct Health {
     attempts: usize,
@@ -771,6 +828,60 @@ mod scheduling_tests {
         let entry = stats.get("peasoft").expect("should have peasoft stats");
         assert_eq!(entry.verified, 3);
         assert_eq!(entry.passed, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn lpt_order_schedules_largest_sources_first_and_preserves_manifest_index() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cfg = Config {
+            root: temp.path().to_owned(),
+            source: None,
+            data: crate::config::defaults(),
+        };
+        let prev = crate::state::new_run(&cfg, Some("prev-run"))?;
+        crate::util::write_json(
+            &prev.file("sources.index.json"),
+            &serde_json::json!([
+                {"file": "small", "written_bytes": 100, "elapsed_ms": 50},
+                {"file": "medium", "written_bytes": 2000, "elapsed_ms": 100},
+                {"file": "huge", "written_bytes": 500000, "elapsed_ms": 900},
+                {"file": "tied", "written_bytes": 2000, "elapsed_ms": 100}
+            ]),
+        )?;
+        let items = vec![
+            ("small".to_owned(), "u1".to_owned()),
+            ("medium".to_owned(), "u2".to_owned()),
+            ("huge".to_owned(), "u3".to_owned()),
+            ("tied".to_owned(), "u4".to_owned()),
+            ("fresh".to_owned(), "u5".to_owned()),
+        ];
+        let seen = std::sync::Mutex::new(Vec::new());
+        let run = crate::state::new_run(&cfg, Some("next-run"))?;
+        let stats = fetch_all_with(
+            &cfg,
+            &items,
+            &run.file("sources"),
+            Some(1),
+            |url, dir, _| {
+                seen.lock().unwrap().push(url.to_string());
+                Ok((tempfile::NamedTempFile::new_in(dir)?, 0))
+            },
+        )?;
+        assert_eq!(stats.ok, 5);
+        // 单线程下严格按 LPT 派发：huge -> medium -> tied（同权重按原下标）-> small -> fresh
+        assert_eq!(*seen.lock().unwrap(), vec!["u3", "u2", "u4", "u1", "u5"]);
+        // 落盘索引与 input_index 必须严格恢复原始清单顺序 1..=5。
+        let rows: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(run.file("sources.index.json"))?)?;
+        let rows = rows.as_array().unwrap();
+        let names: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
+        let indexes: Vec<u64> = rows
+            .iter()
+            .map(|r| r["input_index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(names, vec!["small", "medium", "huge", "tied", "fresh"]);
+        assert_eq!(indexes, vec![1, 2, 3, 4, 5]);
         Ok(())
     }
 }

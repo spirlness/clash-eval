@@ -20,10 +20,9 @@ proxypool 类项目即使已经做过测活，也只当作**预筛选建议**，
 | `ermaozi/get_subscribe` | `subscribe/clash.yml` | `ermaozi` | 聚合 YAML |
 | `ripaojiedian/freenode` | `clash` | `ripaojiedian` | 聚合 YAML |
 | `Barabama/FreeNodes` | `nodes/freeclashnode.yaml`、`nodes/clashnode.yaml` | `barabama1`、`barabama2` | 聚合 YAML |
-| `learnLi/free-nodes` | release 资产 `list.meta.yml`、`list.meta.us.yml` | `learnli`、`learnli_us` | 聚合 YAML |
+| `learnLi/free-nodes` | release 资产 `list.meta.yml` | `learnli` | 聚合 YAML |
 | `Leechuihui/FreeHarbor` | `sub/all.txt` | `freeharbor` | URI 列表 |
 | `735754647/Free-Nodes` | GitHub Pages 上的 `clash.yaml` | `free_nodes_735` | Mihomo 测速后的候选 YAML。[上游说明](https://github.com/735754647/Free-Nodes) |
-| `TelegaVPN/free-vpn-keys` | `sub/clash/all.yaml` | `telegavpn_all` | 多地区候选 YAML。[上游说明](https://github.com/TelegaVPN/free-vpn-keys) |
 | `noahclanman/free-xray-gcp` | `output/all/configs_base64.txt` | `xray_verified` | 每 30 分钟重建；经过真实 HTTP 代理请求的候选。[上游说明](https://github.com/noahclanman/free-xray-gcp) |
 | `0xRadikal/Free-v2ray-Configs` | `fast/clash.yaml` | `radikal_fast` | 多轮实测且上游延迟较低的候选。[上游说明](https://github.com/0xRadikal/Free-v2ray-Configs) |
 | `0xRadikal/Free-v2ray-Configs` | `google/clash.yaml` | `radikal_google` | 经过上游 Google 服务检查的候选，覆盖较低延迟集合以外的配置。 |

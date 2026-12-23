@@ -356,7 +356,7 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 | `verify.concurrency` | `16` | 直连路由模式下的验证并发节点数，1 到 48（`--throughput` 使用 24） |
 | `verify.retry_transport` | `true` | 必需站点仅出现传输故障时整组复试，单核路由下可额外复核一次单站传输故障 |
 | `pc.recheck_workers` | `4` | 下发复核并发数，1 到 16 |
-| `fetch.workers` / `fetch.timeout` | `6` / `30` | 源下载并发与超时（秒，允许正小数） |
+| `fetch.workers` / `fetch.timeout` | `6` / `15` | 源下载并发与超时（秒，允许正小数） |
 | `fetch.max_download_bytes` / `fetch.max_decoded_bytes` | `8388608` / `16777216` | 每源 HTTP 响应体和解码后内容的上限，单位为字节，须为正整数 |
 | `scan.max_profiles` / `scan.max_profiles_per_endpoint` | `6144` / `4` | 普通扫描总预算与每端点额外配置预算。有效的当前订阅候选始终保留。各项为 `0` 时对应预算不限，`--all` 同时跳过两项 |
 | `scan.tcp_workers` / `scan.tcp_timeout` | `200` / `2.2` | TCP 探测并发与超时 |

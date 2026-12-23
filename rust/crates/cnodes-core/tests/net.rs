@@ -521,3 +521,140 @@ fn fetch_all_reuses_clients_across_sources_and_fallbacks() {
         "trojan://b\n"
     );
 }
+
+#[test]
+fn fetch_all_requests_gzip_and_decompresses_within_limits() {
+    use std::io::Write;
+
+    let payload = "vmess://demo-node-line\n".repeat(200);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(payload.as_bytes()).unwrap();
+    let compressed = encoder.finish().unwrap();
+    assert!(compressed.len() < payload.len());
+
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", server.server_addr());
+    let saw_gzip = Arc::new(AtomicBool::new(false));
+    let saw_gzip_thread = Arc::clone(&saw_gzip);
+    let body_for_server = compressed.clone();
+    let handle = thread::spawn(move || {
+        let request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let accepted = header(&request, "Accept-Encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+        saw_gzip_thread.store(accepted, Ordering::SeqCst);
+        let response = Response::from_data(body_for_server)
+            .with_status_code(200)
+            .with_header(Header::from_bytes("Content-Encoding", "gzip").unwrap());
+        let _ = request.respond(response);
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(&closed_port_url(), "", false);
+    cfg.root = dir.path().to_path_buf();
+    let sources = vec![("gz".to_string(), format!("{base_url}/sub.txt"))];
+    let outdir = dir.path().join("sources");
+    let stats = cnodes_core::sources::fetch_all(&cfg, &sources, &outdir, Some(1)).unwrap();
+    handle.join().unwrap();
+
+    assert!(
+        saw_gzip.load(Ordering::SeqCst),
+        "fetch_file must send Accept-Encoding: gzip"
+    );
+    assert_eq!(stats.ok, 1);
+    assert_eq!(std::fs::read_to_string(outdir.join("gz")).unwrap(), payload);
+    let index: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("sources.index.json")).unwrap())
+            .unwrap();
+    let downloaded = index[0]["downloaded_bytes"].as_u64().unwrap();
+    let written = index[0]["written_bytes"].as_u64().unwrap();
+    assert_eq!(downloaded, compressed.len() as u64);
+    assert_eq!(written, payload.len() as u64);
+    assert!(downloaded < written);
+}
+
+#[test]
+fn fetch_enforces_total_timeout_on_slow_drip_response() {
+    use std::io::{Read, Write};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.read(&mut req_buf);
+            let head = b"HTTP/1.1 200 OK\r\nContent-Length: 320\r\nConnection: close\r\n\r\n";
+            if stream.write_all(head).is_ok() {
+                for _ in 0..40 {
+                    if stop_thread.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if stream.write_all(b"12345678").is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    });
+
+    // 直连优先指向慢速滴流服务器，代理指向关闭端口快速失败，验证总时长硬 deadline 生效。
+    let cfg = test_config(&closed_port_url(), &closed_port_url(), false);
+    let started = std::time::Instant::now();
+    let err = net::fetch(
+        &format!("http://{addr}/drip"),
+        &cfg,
+        Some(Duration::from_millis(250)),
+    )
+    .unwrap_err()
+    .to_string();
+    let elapsed = started.elapsed();
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+
+    assert!(err.contains("超时"), "expected timeout error, got: {err}");
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "slow drip should abort near 250ms total timeout, elapsed={elapsed:?}"
+    );
+}
+
+#[test]
+fn fetch_short_circuits_direct_fallback_on_proxy_404_and_410() {
+    for code in [404u16, 410u16] {
+        let proxy = MockServer::start(move |_| (code, "gone".to_string()));
+        let target = MockServer::start(|_| (200, "should-not-hit".to_string()));
+        let cfg = test_config(&closed_port_url(), &proxy.base_url, true);
+        let url = format!("{}/feed", target.base_url);
+        let err = net::fetch(&url, &cfg, Some(Duration::from_secs(5)))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("proxy:HTTP {code}")),
+            "unexpected error for {code}: {err}"
+        );
+        assert_eq!(proxy.requests().len(), 1);
+        assert!(
+            target.requests().is_empty(),
+            "proxy HTTP {code} must not fall back to direct"
+        );
+    }
+
+    // 代理返回 403 / 503 时仍必须回退直连。
+    for code in [403u16, 503u16] {
+        let proxy = MockServer::start(move |_| (code, "blocked".to_string()));
+        let target = MockServer::start(|_| (200, "ok-direct".to_string()));
+        let cfg = test_config(&closed_port_url(), &proxy.base_url, true);
+        let url = format!("{}/feed", target.base_url);
+        let body = net::fetch(&url, &cfg, Some(Duration::from_secs(5)))
+            .expect("proxy 403/503 should fall back to direct");
+        assert_eq!(body, b"ok-direct");
+        assert_eq!(proxy.requests().len(), 1);
+        assert_eq!(target.requests().len(), 1);
+    }
+}
