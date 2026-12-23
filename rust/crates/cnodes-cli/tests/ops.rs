@@ -689,28 +689,104 @@ fn scan_interface_bypass_leaves_online_tun_untouched_and_injects_interface_name(
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupt_reaps_core_during_validation_and_startup() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    let _serial = MAINTENANCE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    for phase in ["validate", "start"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let stub = root.join("mihomo-stub");
+        std::fs::write(
+            &stub,
+            r#"#!/bin/sh
+if [ "$1" = "-t" ] && [ "$PHASE" = "start" ]; then
+    echo 'test is successful'
+    exit 0
+fi
+echo $$ > "$CNODES_ROOT/core.pid"
+exec sleep 15
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let controller = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mixed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = root.join("settings.yaml");
+        std::fs::write(&config, format!(
+            "clash:\n  exe: '{}'\n  controller: http://{}\nnetwork:\n  bind_interface: lo\n  bind_ip: 127.0.0.1\n  control_target: {}\n  control_min_ms: 0\ntemp_core:\n  port: {}\n  mixed_port: {}\n",
+            stub.display(), probe.local_addr().unwrap(), probe.local_addr().unwrap(),
+            controller.local_addr().unwrap().port(), mixed.local_addr().unwrap().port()
+        )).unwrap();
+        std::fs::write(root.join("pool.json"),
+            r#"[{"name":"stub","type":"hysteria2","server":"8.8.4.4","port":4433,"password":"test"}]"#,
+        ).unwrap();
+        drop((controller, mixed));
+        let mut guard = ChildGuard(Some(
+            binary()
+                .env("CNODES_ROOT", root)
+                .env("PHASE", phase)
+                .arg("--config")
+                .arg(config)
+                .args(["scan", "--no-sub", "--bypass", "interface", "--run"])
+                .arg(root)
+                .spawn()
+                .unwrap(),
+        ));
+        let child = guard.0.as_mut().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(root.join("core.pid"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+            assert!(
+                child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "{phase}: 模拟内核未启动"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // SAFETY: 只向测试持有的 CLI 子进程发送 SIGINT，不向进程组或模拟内核发送。
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
+            0
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "{phase}: 中断超时");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !Path::new("/proc").join(pid.to_string()).exists(),
+            "{phase}: 内核未回收"
+        );
+    }
+}
+
 #[test]
 fn scan_auto_bypass_falls_back_to_disable_tun_when_bypass_probe_is_intercepted() {
     let _serial = MAINTENANCE_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempfile::tempdir().unwrap();
 
-    // 探测目标起初立即应答（模拟 TUN 拦截导致旁路探测“过快”），
-    // 模拟控制器收到 tun.enable=false 后关闭监听，探测恢复为真实的慢速直连。
+    // 第一次探测立即完成。Linux 关闭监听会立即返回 ECONNREFUSED，
+    // 用零 backlog 留住第一个未 accept 的连接，使第二次连接等待超时。
     let intercept_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let probe_addr = intercept_listener.local_addr().unwrap();
-    intercept_listener.set_nonblocking(true).unwrap();
-    let intercepting = Arc::new(AtomicBool::new(true));
-    let intercept_thread = {
-        let intercepting = Arc::clone(&intercepting);
-        std::thread::spawn(move || {
-            while intercepting.load(Ordering::SeqCst) {
-                match intercept_listener.accept() {
-                    Ok((stream, _)) => drop(stream),
-                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
-                }
-            }
-        })
-    };
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: 监听套接字在调用期间保持打开，只调整该测试的回环监听队列。
+        assert_eq!(
+            unsafe { libc::listen(intercept_listener.as_raw_fd(), 0) },
+            0
+        );
+    }
 
     let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
     let enabled = Arc::new(AtomicBool::new(true));
@@ -720,7 +796,7 @@ fn scan_auto_bypass_falls_back_to_disable_tun_when_bypass_probe_is_intercepted()
         let server = Arc::clone(&server);
         let enabled = Arc::clone(&enabled);
         let events = Arc::clone(&events);
-        let intercepting = Arc::clone(&intercepting);
+        let mut listener = Some(intercept_listener);
         std::thread::spawn(move || {
             while let Ok(mut req) = server.recv() {
                 if req.method() == &tiny_http::Method::Get && req.url() == "/configs" {
@@ -736,8 +812,8 @@ fn scan_auto_bypass_falls_back_to_disable_tun_when_bypass_probe_is_intercepted()
                     let on = body.contains("true");
                     events.lock().unwrap().push(on);
                     enabled.store(on, Ordering::SeqCst);
-                    if !on {
-                        intercepting.store(false, Ordering::SeqCst);
+                    if !on && !cfg!(target_os = "linux") {
+                        drop(listener.take());
                     }
                     let _ = req.respond(tiny_http::Response::empty(204));
                 }
@@ -772,9 +848,6 @@ fn scan_auto_bypass_falls_back_to_disable_tun_when_bypass_probe_is_intercepted()
         .arg(&run)
         .output()
         .unwrap();
-
-    intercepting.store(false, Ordering::SeqCst);
-    let _ = intercept_thread.join();
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);

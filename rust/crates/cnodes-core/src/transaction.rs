@@ -65,13 +65,36 @@ pub(crate) fn recover_checked(
             journals.push(journal);
         }
     }
-    // 若异常残留多笔 pending 事务，按逆序恢复（最新 -> 最旧）以保留最早基线备份。
-    journals.sort();
-    journals.reverse();
+    // 同一秒内的目录序号没有补零，按数值倒序恢复才能保留最早的基线。
+    journals.sort_by(|a, b| {
+        journal_order(b)
+            .cmp(&journal_order(a))
+            .then_with(|| b.cmp(a))
+    });
     for journal in journals {
         restore_journal(&journal, check, on_restored)?;
     }
     Ok(())
+}
+
+fn journal_order(path: &Path) -> (&str, u32) {
+    let name = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    // clash-verge-maint-YYYYMMDD-HHMMSS[-N]，旧格式保留原字典序。
+    if let Some((base, suffix)) = name.rsplit_once('-') {
+        if base
+            .strip_prefix("clash-verge-maint-")
+            .is_some_and(|time| time.len() == 15)
+        {
+            if let Ok(index) = suffix.parse() {
+                return (base, index);
+            }
+        }
+    }
+    (name, 0)
 }
 
 impl Transaction {
@@ -452,6 +475,33 @@ mod tests {
         let err = Transaction::begin(&tmp.path().join("backups"), &[target.clone(), target])
             .expect_err("重复目标必须拒绝");
         assert!(err.to_string().contains("重复"), "{err}");
+    }
+
+    #[test]
+    fn recovery_orders_same_second_suffixes_numerically() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let target = tmp.path().join("sub.yaml");
+        let parent = tmp.path().join("backups");
+        std::fs::write(&target, b"v2")?;
+        for (suffix, old) in [(9, "v0"), (10, "v1")] {
+            let dir = parent.join(format!("clash-verge-maint-20261223-123456-{suffix}"));
+            std::fs::create_dir_all(&dir)?;
+            let backup = dir.join("0-backup");
+            std::fs::write(&backup, old)?;
+            let file = FileBackup {
+                target: target.clone(),
+                backup,
+                existed: true,
+            };
+            write_journal(&dir.join(JOURNAL_NAME), "pending", &[file], None)?;
+        }
+        let mut states = Vec::new();
+        recover_pending(&parent, &mut |_, _| {
+            states.push(std::fs::read_to_string(&target)?);
+            Ok(())
+        })?;
+        assert_eq!(states, ["v1", "v0"]);
+        Ok(())
     }
 
     #[test]

@@ -414,7 +414,11 @@ mod tests {
         assert!(script.contains(r#"cd /d "F:\Documents\clash eval""#));
         assert!(!script.contains("start \"\" wscript.exe"));
         assert!(!script.contains("CNODES_SILENT"));
-        assert!(script.contains(r#""F:\Documents\clash eval\cnodes.cmd" --config "config/settings.yaml" maintain --apply"#));
+        let cmd = root.join("cnodes.cmd");
+        assert!(script.contains(&format!(
+            r#""{}" --config "config/settings.yaml" maintain --apply"#,
+            cmd.display()
+        )));
         assert!(script.contains("exit /b %ERRORLEVEL%"));
         assert!(script.contains("GTR 5242880"));
     }

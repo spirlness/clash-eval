@@ -59,23 +59,24 @@ pub struct MaintenanceLock {
 impl MaintenanceLock {
     pub fn acquire() -> Result<Self> {
         use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
         let uid = unsafe { libc::geteuid() };
-        let base_dir = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(std::path::PathBuf::from)
-            .filter(|dir| dir.is_dir())
-            .unwrap_or_else(std::env::temp_dir);
-        let path = base_dir.join(format!("clash-eval-cnodes-{uid}.lock"));
+        // 同一用户的交互终端与守护服务可能有不同的 XDG_RUNTIME_DIR 和 TMPDIR。
+        let path = std::path::Path::new("/tmp").join(format!("clash-eval-cnodes-{uid}.lock"));
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
             .context("无法打开 cnodes 维护锁文件")?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.uid() != uid {
+            bail!("维护锁必须是当前用户拥有的普通文件");
+        }
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let error = std::io::Error::last_os_error();
             if error.kind() == std::io::ErrorKind::WouldBlock {
@@ -85,4 +86,30 @@ impl MaintenanceLock {
         }
         Ok(Self { _file: file })
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn lock_is_shared_across_session_directories() {
+    const PROBE: &str = "CNODES_TEST_LOCK_CHILD";
+    if std::env::var_os(PROBE).is_some() {
+        let err = MaintenanceLock::acquire()
+            .err()
+            .expect("子进程不应取得维护锁");
+        assert_eq!(err.to_string(), BUSY);
+        return;
+    }
+    let _guard = MaintenanceLock::acquire().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "maintenance_lock::lock_is_shared_across_session_directories",
+        ])
+        .env(PROBE, "1")
+        .env("XDG_RUNTIME_DIR", other.path())
+        .env("TMPDIR", other.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
 }

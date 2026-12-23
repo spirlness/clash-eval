@@ -78,13 +78,24 @@ pub(crate) fn pending(cfg: &Config) -> Result<bool> {
     }
     Ok(false)
 }
-fn normalize_path_key(path: &Path) -> String {
-    let text = path.to_string_lossy();
+fn normalize_path_key(path: &Path) -> PathBuf {
+    let mut key = path.to_owned();
     if cfg!(windows) {
-        text.to_ascii_lowercase()
-    } else {
-        text.into_owned()
+        key.as_mut_os_str().make_ascii_lowercase();
     }
+    key
+}
+
+fn runtime_backup<'a>(
+    cfg: &Config,
+    files: &'a [transaction::FileBackup],
+) -> Result<&'a transaction::FileBackup> {
+    let target = required_cfg_path(cfg, "clash.runtime")?;
+    let key = normalize_path_key(&target);
+    files
+        .iter()
+        .find(|file| file.existed && normalize_path_key(&file.target) == key)
+        .with_context(|| format!("事务缺少当前 runtime 的旧版本：{}", target.display()))
 }
 
 fn validate_recovery(
@@ -114,11 +125,7 @@ fn validate_recovery(
         bail!("事务目标与当前配置不一致，请用原配置恢复");
     }
     if !cfg.get_str("clash.runtime", "").trim().is_empty() {
-        let runtime_key = normalize_path_key(&required_cfg_path(cfg, "clash.runtime")?);
-        let f = files
-            .iter()
-            .find(|f| normalize_path_key(&f.target) == runtime_key && f.existed)
-            .context("缺少 runtime 备份")?;
+        let f = runtime_backup(cfg, files)?;
         if !load_yaml(&f.backup)?.is_object() {
             bail!("runtime 备份格式异常");
         }
@@ -129,9 +136,9 @@ fn validate_recovery(
 fn backup_parents(cfg: &Config) -> Result<Vec<std::path::PathBuf>> {
     let data = cfg.path("paths.data", Some("data"))?;
     let mut parents = vec![data.join("backups")];
-    // 兼容旧版嵌套运行目录（最多扫描 2 层 runs/<run>/backup），跳过链接与无关深层目录。
-    let mut dirs = vec![(state::runs_root(cfg), 0usize)];
-    while let Some((root, depth)) = dirs.pop() {
+    // 旧版运行名可包含任意层目录，跳过链接和已经找到的事务目录。
+    let mut dirs = vec![state::runs_root(cfg)];
+    while let Some(root) = dirs.pop() {
         let entries = match std::fs::read_dir(&root) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -152,8 +159,9 @@ fn backup_parents(cfg: &Config) -> Result<Vec<std::path::PathBuf>> {
             let path = entry.path();
             if entry.file_name() == "backup" {
                 parents.push(path.clone());
-            } else if depth < 2 && !path.join(transaction::JOURNAL_NAME).try_exists()? {
-                dirs.push((path, depth + 1));
+            }
+            if !path.join(transaction::JOURNAL_NAME).try_exists()? {
+                dirs.push(path);
             }
         }
     }
@@ -179,13 +187,7 @@ fn reload_recovered_runtime(
         // Legacy file-only transactions may not include a runtime.
         return Ok(());
     }
-    let target = required_cfg_path(cfg, "clash.runtime")?;
-    let Some(file) = files
-        .iter()
-        .find(|file| file.target == target && file.existed)
-    else {
-        bail!("事务缺少当前 runtime 的旧版本：{}", target.display());
-    };
+    let file = runtime_backup(cfg, files)?;
     let old = load_yaml(&file.backup)
         .with_context(|| format!("读取旧 runtime 备份失败：{}", file.backup.display()))?;
     push(&old)?;
@@ -995,6 +997,59 @@ mod tests {
             .iter()
             .filter_map(node_name)
             .collect()
+    }
+
+    #[test]
+    fn recovers_deeply_nested_legacy_backup() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut cfg = Config {
+            data: config::defaults(),
+            root: tmp.path().to_owned(),
+            source: None,
+        };
+        let target = cfg.root.join("subscription.yaml");
+        cfg.data["clash"]["subscription"] = json!(target);
+        std::fs::write(&target, b"original")?;
+        let parent = state::runs_root(&cfg).join("a/b/c/backup");
+        let tx = Transaction::begin(&parent, std::slice::from_ref(&target))?;
+        tx.replace(&target, b"partial")?;
+        assert!(pending(&cfg)?);
+        recover_pending(&cfg)?;
+        assert_eq!(std::fs::read(target)?, b"original");
+        assert!(!pending(&cfg)?);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovery_accepts_runtime_case_change_through_reload() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut cfg = Config {
+            data: config::defaults(),
+            root: tmp.path().to_owned(),
+            source: None,
+        };
+        let runtime = cfg.root.join("Runtime.yaml");
+        cfg.data["clash"]["runtime"] = json!("runtime.yaml");
+        let parent = cfg.root.join("data/backups");
+        std::fs::write(&runtime, b"mode: rule\n")?;
+        let tx = Transaction::begin(&parent, std::slice::from_ref(&runtime))?;
+        tx.replace(&runtime, b"mode: global\n")?;
+        let mut pushed = Vec::new();
+        transaction::recover_checked(
+            &parent,
+            &mut |files, prior| validate_recovery(&cfg, files, prior),
+            &mut |files, prior| {
+                reload_recovered_runtime(&cfg, files, prior, &mut |value| {
+                    pushed.push(value.clone());
+                    Ok(())
+                })
+            },
+        )?;
+        assert_eq!(pushed, [json!({"mode": "rule"})]);
+        assert_eq!(std::fs::read(runtime)?, b"mode: rule\n");
+        assert!(!pending(&cfg)?);
+        Ok(())
     }
 
     #[test]

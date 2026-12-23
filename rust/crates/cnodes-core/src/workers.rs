@@ -90,10 +90,13 @@ pub(crate) fn with_direct_session<T>(
     let core_guard = CorePool::default();
     let interrupt_tun = Arc::clone(&tun);
     let interrupt_cores = Arc::clone(&core_guard.cores);
+    let starting = Arc::clone(&core_guard.starting);
     let _interrupt_clear = interrupt::ClearGuard;
     if !interrupt::set_handler(move || {
         interrupt_tun.cancel();
         interrupt_tun.restore_or_log();
+        // exit(130) 不执行析构，必须等正在校验或启动的子进程完成取消或移入槽位。
+        let _drained = starting.write().unwrap_or_else(|e| e.into_inner());
         close_shared_cores(interrupt_cores.as_ref());
     }) {
         bail!("无法注册 Ctrl-C 清理处理器");

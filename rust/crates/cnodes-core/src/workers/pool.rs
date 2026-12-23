@@ -234,6 +234,7 @@ pub(crate) struct CorePool {
     retired: [std::sync::atomic::AtomicBool; MAX_LANES],
     init_failures: std::sync::atomic::AtomicUsize,
     direct_clients: Mutex<Option<DirectClientCache>>,
+    pub(super) starting: Arc<RwLock<()>>,
     pub(super) cores: Arc<[Mutex<Option<TempCore>>; MAX_LANES]>,
 }
 
@@ -513,9 +514,13 @@ impl CorePool {
         create: impl FnOnce() -> Result<TempCore>,
     ) -> Result<()> {
         tun.ensure_active()?;
-        let mut core = create()?;
-        core.restrict_endpoints(&self.dns, tun)?;
-        // 不持有槽位锁跨越长达 60s–180s 的校验与启动，防止 Ctrl-C 清理线程死锁等待。
+        let mut pending = create()?;
+        pending.restrict_endpoints(&self.dns, tun)?;
+        // 各槽位可并行启动。取消后，中断线程等所有启动者交接进程或完成清理。
+        // core 必须在读锁之后声明，保证错误返回时先析构子进程再释放锁。
+        let _starting = self.starting.read().unwrap_or_else(|e| e.into_inner());
+        let mut core = pending;
+        tun.ensure_active()?;
         core.prepare_while(|| tun.ensure_active())?;
         tun.ensure_active()?;
         core.start_while(|| tun.ensure_active())?;
