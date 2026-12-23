@@ -82,3 +82,13 @@ yy1588_uri	https://raw.githubusercontent.com/yy1588133/proxy-pool/main/v2ray.txt
 # 经本机两轮 HTTPS 复测，均提供手机分区内的新增节点。
 free_nodes_735	https://735754647.github.io/Free-Nodes/clash.yaml
 telegavpn_all	https://raw.githubusercontent.com/TelegaVPN/free-vpn-keys/main/sub/clash/all.yaml
+
+# 上游有多轮实测或延迟筛选；仍全部经过本机 scan/verify，不直接采用其结论。
+xray_verified	https://raw.githubusercontent.com/noahclanman/free-xray-gcp/main/output/all/configs_base64.txt
+radikal_fast	https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/fast/clash.yaml
+radikal_google	https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/google/clash.yaml
+whitedns	https://raw.githubusercontent.com/iampedii/whitedns-sub/main/base64.txt
+v2go	https://raw.githubusercontent.com/Danialsamadi/v2go/main/AllConfigsSub.txt
+mahsanet_mci	https://raw.githubusercontent.com/mahsanet/MahsaFreeConfig/main/mci/sub_1.txt
+mahsanet_mtn	https://raw.githubusercontent.com/mahsanet/MahsaFreeConfig/main/mtn/sub_1.txt
+latina_sub	https://raw.githubusercontent.com/LalatinaHub/LatinaSub/main/result/sub

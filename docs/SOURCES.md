@@ -24,6 +24,13 @@ proxypool 类项目即使已经做过测活，也只当作**预筛选建议**，
 | `Leechuihui/FreeHarbor` | `sub/all.txt` | `freeharbor` | URI 列表 |
 | `735754647/Free-Nodes` | GitHub Pages 上的 `clash.yaml` | `free_nodes_735` | Mihomo 测速后的候选 YAML。[上游说明](https://github.com/735754647/Free-Nodes) |
 | `TelegaVPN/free-vpn-keys` | `sub/clash/all.yaml` | `telegavpn_all` | 多地区候选 YAML。[上游说明](https://github.com/TelegaVPN/free-vpn-keys) |
+| `noahclanman/free-xray-gcp` | `output/all/configs_base64.txt` | `xray_verified` | 每 30 分钟重建；经过真实 HTTP 代理请求的候选。[上游说明](https://github.com/noahclanman/free-xray-gcp) |
+| `0xRadikal/Free-v2ray-Configs` | `fast/clash.yaml` | `radikal_fast` | 多轮实测且上游延迟较低的候选。[上游说明](https://github.com/0xRadikal/Free-v2ray-Configs) |
+| `0xRadikal/Free-v2ray-Configs` | `google/clash.yaml` | `radikal_google` | 经过上游 Google 服务检查的候选，覆盖较低延迟集合以外的配置。 |
+| `iampedii/whitedns-sub` | `base64.txt` | `whitedns` | 上游按连通率和独特节点贡献筛选的 URI 集合。[上游说明](https://github.com/0xRadikal/Free-v2ray-Configs/blob/main/scripts/sources.py) |
+| `Danialsamadi/v2go` | `AllConfigsSub.txt` | `v2go` | 上游经过连通率和独特节点贡献评估的 URI 集合。 |
+| `mahsanet/MahsaFreeConfig` | `mci/sub_1.txt`、`mtn/sub_1.txt` | `mahsanet_mci`、`mahsanet_mtn` | 两个当前有效的 URI 清单。[上游说明](https://github.com/mahsanet/MahsaFreeConfig) |
+| `LalatinaHub/LatinaSub` | `result/sub` | `latina_sub` | 上游经过连通率和独特节点贡献评估的 URI 集合。 |
 
 同一项目同时提供 YAML 与 URI 时，可以拉取两种格式，因为各自保留的字段可能不同。
 `pool` 按完整连接身份合并等价配置。同一地址使用不同凭据或协议参数时，各配置可独立送测。
