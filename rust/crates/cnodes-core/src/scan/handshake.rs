@@ -10,7 +10,7 @@ struct RefineItem {
     best: i64,
     index: usize,
     shard: usize,
-    sample: DelaySample,
+    measurements: Vec<i64>,
 }
 
 impl PartialEq for RefineItem {
@@ -144,10 +144,10 @@ impl DelayDispatcher<'_> {
 pub(super) fn measure(
     cfg: &Config,
     run: &Run,
-    core_nodes: &[Node],
+    mut core_nodes: Vec<Node>,
     core_guard: &CorePool,
     tun: &TunGuard,
-    recent: &HashSet<String>,
+    recent: &RecentVerified,
     exits: Option<&std::sync::mpsc::SyncSender<String>>,
 ) -> Result<Report> {
     let delay_timeout = cfg.get_i64("scan.delay_timeout", 6000).max(0) as u64;
@@ -160,7 +160,7 @@ pub(super) fn measure(
 
     let active = AtomicUsize::new(0);
     let peak = AtomicUsize::new(0);
-    let (left, right) = interleave_split(core_nodes);
+    let (left, right) = interleave_split(&core_nodes);
     let lease = if handshake_workers >= 2
         && split_for_dual_core(core_nodes.len(), concurrency.scan.exit_workers).is_some()
     {
@@ -244,31 +244,29 @@ pub(super) fn measure(
             last_first.fetch_max(started.elapsed().as_millis() as usize, Ordering::Relaxed);
             first_completed.fetch_add(1, Ordering::Relaxed);
             progress.tick();
-            let mut first = (best > 0).then_some(first);
-            if best > 0 && rounds == 0 {
-                finished.lock().unwrap_or_else(|e| e.into_inner()).push((
-                    index,
-                    DelaySample {
-                        node: node.clone(),
-                        rounds: first.take().expect("best > 0"),
-                        best,
-                    },
-                ));
-            }
+            // 队列只移动索引和测量结果，避免在持锁时复制节点及其嵌套配置。
+            let item = (best > 0).then_some(RefineItem {
+                best,
+                index,
+                shard,
+                measurements: first,
+            });
+            let queued = if rounds == 0 {
+                if let Some(item) = item {
+                    finished
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(item);
+                }
+                None
+            } else {
+                item
+            };
             {
                 let mut state = refine_state.lock().unwrap_or_else(|e| e.into_inner());
                 state.first_remaining -= 1;
-                if best > 0 && rounds > 0 {
-                    state.queue.push(RefineItem {
-                        best,
-                        index,
-                        shard,
-                        sample: DelaySample {
-                            node: node.clone(),
-                            rounds: first.take().expect("best > 0"),
-                            best,
-                        },
-                    });
+                if let Some(item) = queued {
+                    state.queue.push(item);
                     if state.first_remaining == 0 {
                         refine_cvar.notify_all();
                     } else {
@@ -282,7 +280,7 @@ pub(super) fn measure(
         // 首轮结束后按 LPT 优先队列维持满额复测并发；队列暂空但首轮仍在跑时短暂等待而非永久退出。
         loop {
             tun.ensure_active()?;
-            let item = {
+            let mut item = {
                 let mut state = refine_state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if state.stop {
@@ -312,17 +310,11 @@ pub(super) fn measure(
                     state = refine_state.lock().unwrap_or_else(|e| e.into_inner());
                 }
             };
-            let RefineItem {
-                index,
-                shard: item_shard,
-                mut sample,
-                ..
-            } = item;
             if first_completed.load(Ordering::Relaxed) < core_nodes.len() {
                 overlap.fetch_add(1, Ordering::Relaxed);
             }
-            let sample_name = node_name(&sample.node);
-            let refine_res = dispatcher.delay(item_shard, &sample_name, rounds);
+            let sample_name = node_name(&core_nodes[item.index]);
+            let refine_res = dispatcher.delay(item.shard, &sample_name, rounds);
             {
                 let mut state = refine_state.lock().unwrap_or_else(|e| e.into_inner());
                 state.refining -= 1;
@@ -333,9 +325,9 @@ pub(super) fn measure(
                 }
             }
             let (later, best) = refine_res?;
-            sample.rounds.extend(later);
+            item.measurements.extend(later);
             if best > 0 {
-                sample.best = sample.best.min(best);
+                item.best = item.best.min(best);
             }
             if let Some(tx) = exits {
                 // Never block a refinement worker behind slow exit probes.
@@ -344,7 +336,7 @@ pub(super) fn measure(
             finished
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push((index, sample));
+                .push(item);
         }
     };
     pool.install(|| {
@@ -375,8 +367,15 @@ pub(super) fn measure(
     let handshake_ms = last_first.into_inner() as u128;
     let refine_ms = started.elapsed().as_millis().saturating_sub(handshake_ms);
     let mut ordered = finished.into_inner().unwrap_or_else(|e| e.into_inner());
-    ordered.sort_unstable_by_key(|(index, sample)| (sample.best, *index));
-    let res: Vec<_> = ordered.into_iter().map(|(_, sample)| sample).collect();
+    ordered.sort_unstable_by_key(|item| (item.best, item.index));
+    let res: Vec<_> = ordered
+        .into_iter()
+        .map(|item| DelaySample {
+            node: std::mem::take(&mut core_nodes[item.index]),
+            rounds: item.measurements,
+            best: item.best,
+        })
+        .collect();
     let retried = retries.into_inner();
     let rescued = recovered.into_inner();
     log(format!(
@@ -400,14 +399,14 @@ pub(super) fn measure(
 // Historical evidence buys one fresh measurement, never a pass.
 pub(super) fn retry_recent(
     node: &Node,
-    recent: &HashSet<String>,
+    recent: &RecentVerified,
     mut probe: impl FnMut() -> Result<(Vec<i64>, i64)>,
     retries: &std::sync::atomic::AtomicUsize,
     recovered: &std::sync::atomic::AtomicUsize,
 ) -> Result<(Vec<i64>, i64)> {
     use std::sync::atomic::Ordering::Relaxed;
     let first = probe()?;
-    if first.1 > 0 || !recent.contains(&identity_key(node)) {
+    if first.1 > 0 || recent.identities.is_empty() || !recent.matches(&cache_key(node), node) {
         return Ok(first);
     }
     retries.fetch_add(1, Relaxed);
@@ -425,7 +424,7 @@ mod tests {
     #[test]
     fn controller_failure_is_not_a_negative_sample() {
         let n = Node::new();
-        let recent = HashSet::from([identity_key(&n)]);
+        let recent = RecentVerified::from_nodes([&n]);
         let count = AtomicUsize::new(0);
         assert!(retry_recent(&n, &recent, || bail!("controller failed"), &count, &count).is_err());
         assert_eq!(count.into_inner(), 0);
@@ -462,11 +461,7 @@ mod tests {
             best,
             index,
             shard,
-            sample: DelaySample {
-                node: Node::new(),
-                rounds: vec![best],
-                best,
-            },
+            measurements: vec![best],
         };
         let mut heap = BinaryHeap::new();
         heap.push(make(120, 2, 0));

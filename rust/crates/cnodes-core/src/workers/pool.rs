@@ -51,7 +51,7 @@ impl DirectRoute {
 /// 未调用 `select` 或已 `clear` 时默认返回无凭据的本地代理地址（fail-closed，触发 407，绝不直连外网）。
 pub(crate) struct DirectWorkerClient {
     base: reqwest::Url,
-    secret: String,
+    authed_base: reqwest::Url,
     current: Arc<RwLock<reqwest::Url>>,
     client: reqwest::blocking::Client,
 }
@@ -59,6 +59,10 @@ pub(crate) struct DirectWorkerClient {
 impl DirectWorkerClient {
     pub(crate) fn new(mixed_port: i64, secret: &str, timeout: Duration) -> Result<Self> {
         let base = reqwest::Url::parse(&format!("http://127.0.0.1:{mixed_port}"))?;
+        let mut authed_base = base.clone();
+        authed_base
+            .set_password(Some(secret))
+            .map_err(|()| anyhow::anyhow!("无法设置直连路由密码"))?;
         let current = Arc::new(RwLock::new(base.clone()));
         let slot = Arc::clone(&current);
         let proxy = reqwest::Proxy::custom(move |_| {
@@ -72,18 +76,16 @@ impl DirectWorkerClient {
             .build()?;
         Ok(Self {
             base,
-            secret: secret.to_string(),
+            authed_base,
             current,
             client,
         })
     }
 
     pub(crate) fn select(&self, username: &str) -> Result<()> {
-        let mut url = self.base.clone();
+        let mut url = self.authed_base.clone();
         url.set_username(username)
             .map_err(|()| anyhow::anyhow!("无法设置直连路由用户名"))?;
-        url.set_password(Some(&self.secret))
-            .map_err(|()| anyhow::anyhow!("无法设置直连路由密码"))?;
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = url;
         Ok(())
     }
@@ -126,16 +128,41 @@ struct LaneOps<FCan, FReuse, FStart, FClose> {
     close_lane: FClose,
 }
 
-fn lookup_loaded_identities(nodes: &[Node]) -> HashMap<String, String> {
+fn index_loaded_nodes(nodes: &[Node]) -> HashMap<&str, &Node> {
     nodes
         .iter()
-        .map(|n| {
-            (
-                crate::util::nstr_or(n, "name", "").to_string(),
-                crate::util::identity_key(n),
-            )
-        })
+        .map(|n| (crate::util::nstr(n, "name").unwrap_or(""), n))
         .collect()
+}
+
+fn match_loaded_identities(loaded_nodes: &[Node], profiles: &[Node]) -> bool {
+    let loaded = index_loaded_nodes(loaded_nodes);
+    profiles.iter().all(|n| {
+        loaded
+            .get(crate::util::nstr(n, "name").unwrap_or(""))
+            .is_some_and(|loaded_node| {
+                crate::util::identity_key(loaded_node) == crate::util::identity_key(n)
+            })
+    })
+}
+
+fn match_primary_names(loaded_nodes: &[Node], sel: &[Node]) -> Option<Vec<String>> {
+    let loaded = index_loaded_nodes(loaded_nodes);
+    let mut seen = HashSet::with_capacity(sel.len());
+    let mut names = Vec::with_capacity(sel.len());
+    for node in sel {
+        let name = crate::util::nstr(node, "name").unwrap_or("");
+        if name.is_empty()
+            || loaded.get(name).is_none_or(|loaded_node| {
+                crate::util::identity_key(loaded_node) != crate::util::identity_key(node)
+            })
+            || !seen.insert(name)
+        {
+            return None;
+        }
+        names.push(name.to_owned());
+    }
+    Some(names)
 }
 #[derive(Debug)]
 pub(crate) struct Lane<C> {
@@ -451,12 +478,7 @@ impl CorePool {
         if core.control().ensure_running().is_err() {
             return false;
         }
-        let loaded = lookup_loaded_identities(core.nodes());
-        profiles.iter().all(|n| {
-            loaded
-                .get(&crate::util::nstr_or(n, "name", ""))
-                .is_some_and(|actual| actual == &crate::util::identity_key(n))
-        })
+        match_loaded_identities(core.nodes(), profiles)
     }
     pub(crate) fn reusable_primary_names(&self, sel: &[Node]) -> Option<Vec<String>> {
         if self.started() == 0 {
@@ -465,22 +487,7 @@ impl CorePool {
         let slot = self.get(0).ok()?;
         let primary = slot.as_ref()?;
         primary.control().ensure_running().ok()?;
-        let loaded = lookup_loaded_identities(primary.nodes());
-        let mut seen = HashSet::with_capacity(sel.len());
-        let mut names = Vec::with_capacity(sel.len());
-        for node in sel {
-            let name = crate::util::nstr_or(node, "name", "").to_string();
-            if name.is_empty()
-                || loaded
-                    .get(&name)
-                    .is_none_or(|actual| actual != &crate::util::identity_key(node))
-                || !seen.insert(name.clone())
-            {
-                return None;
-            }
-            names.push(name);
-        }
-        Some(names)
+        match_primary_names(primary.nodes(), sel)
     }
     fn has_lane(&self, lane: usize) -> bool {
         self.cores[lane]
@@ -897,9 +904,37 @@ mod tests {
             "name": "b", "type": "vless", "server": "b.example", "port": 443, "uuid": "u2"
         }))
         .unwrap();
-        let loaded = lookup_loaded_identities(&[n1.clone(), n2.clone()]);
+        let loaded_nodes = [n1.clone(), n2.clone()];
+        let loaded = index_loaded_nodes(&loaded_nodes);
         assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded["a"], crate::util::identity_key(&n1));
+        assert_eq!(
+            crate::util::identity_key(loaded["a"]),
+            crate::util::identity_key(&n1)
+        );
+        assert_eq!(
+            match_primary_names(&[n1.clone(), n2.clone()], &[n2.clone(), n1.clone()]),
+            Some(vec!["b".to_string(), "a".to_string()])
+        );
+        assert!(match_loaded_identities(
+            &[n1.clone(), n2.clone()],
+            std::slice::from_ref(&n1)
+        ));
+
+        // 同名节点后者覆盖前者（与原 HashMap collect 语义一致）。
+        let mut n1_override = n1.clone();
+        n1_override.insert("uuid".into(), serde_json::json!("u1-new"));
+        assert!(match_primary_names(
+            &[n1.clone(), n1_override.clone()],
+            std::slice::from_ref(&n1)
+        )
+        .is_none());
+        assert_eq!(
+            match_primary_names(
+                &[n1.clone(), n1_override.clone()],
+                std::slice::from_ref(&n1_override)
+            ),
+            Some(vec!["a".to_string()])
+        );
 
         let cores = CorePool::default();
         // 无主核直接拒绝复用。
@@ -910,7 +945,26 @@ mod tests {
         // 同名不同凭据、重复名称、空名称均应无法匹配。
         let mut wrong_cred = n1.clone();
         wrong_cred.insert("uuid".into(), serde_json::json!("u-other"));
-        assert_ne!(loaded["a"], crate::util::identity_key(&wrong_cred));
+        assert!(
+            match_primary_names(&[n1.clone(), n2.clone()], std::slice::from_ref(&wrong_cred))
+                .is_none()
+        );
+        assert!(!match_loaded_identities(
+            &[n1.clone(), n2.clone()],
+            std::slice::from_ref(&wrong_cred)
+        ));
+        assert!(
+            match_primary_names(&[n1.clone(), n2.clone()], &[n1.clone(), n1.clone()]).is_none()
+        );
+        let empty_name: Node = serde_json::from_value(serde_json::json!({
+            "name": "", "type": "vless", "server": "c.example", "port": 443, "uuid": "u3"
+        }))
+        .unwrap();
+        assert!(match_primary_names(
+            std::slice::from_ref(&empty_name),
+            std::slice::from_ref(&empty_name)
+        )
+        .is_none());
         assert!(!loaded.contains_key(""));
     }
     #[test]
@@ -944,7 +998,7 @@ mod tests {
         let captured = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
         let seen = Arc::clone(&captured);
         let server = std::thread::spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut req_line = String::new();
@@ -991,16 +1045,45 @@ mod tests {
         // 3) HTTPS CONNECT 隧道阶段同样携带 u0002:pw
         worker.select("u0002").unwrap();
         let _ = worker.client().get("https://example.invalid/2").send();
+        // 4) clear() 后必须回退为无凭据 base（fail-closed）
+        worker.clear();
+        let r3 = worker
+            .client()
+            .get("http://example.invalid/3")
+            .send()
+            .unwrap();
+        assert_eq!(r3.status().as_u16(), 407);
 
         server.join().unwrap();
         let logs = captured.lock().unwrap();
-        assert_eq!(logs.len(), 3);
+        assert_eq!(logs.len(), 4);
         assert!(logs[0].0.starts_with("GET http://example.invalid/0"));
         assert_eq!(logs[0].1, None);
         assert!(logs[1].0.starts_with("GET http://example.invalid/1"));
         assert_eq!(logs[1].1.as_deref(), Some("Basic dTAwMDE6cHc="));
         assert!(logs[2].0.starts_with("CONNECT example.invalid:443"));
         assert_eq!(logs[2].1.as_deref(), Some("Basic dTAwMDI6cHc="));
+        assert!(logs[3].0.starts_with("GET http://example.invalid/3"));
+        assert_eq!(logs[3].1, None);
+    }
+
+    #[test]
+    fn direct_worker_client_preserves_special_password_and_clean_base() {
+        let worker = DirectWorkerClient::new(7893, "p:w@1/2#", Duration::from_secs(3)).unwrap();
+        assert_eq!(worker.base.username(), "");
+        assert_eq!(worker.base.password(), None);
+        assert_eq!(worker.authed_base.username(), "");
+        assert!(worker.authed_base.password().is_some());
+
+        worker.select("u0007").unwrap();
+        let selected = worker.current.read().unwrap().clone();
+        assert_eq!(selected.username(), "u0007");
+        assert_eq!(selected.password(), worker.authed_base.password());
+
+        worker.clear();
+        let cleared = worker.current.read().unwrap().clone();
+        assert_eq!(cleared.username(), "");
+        assert_eq!(cleared.password(), None);
     }
 
     #[test]

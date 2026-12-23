@@ -9,7 +9,9 @@ mod budget;
 mod cache;
 mod exit;
 mod handshake;
-use budget::{apply_budget, recent_verified};
+#[cfg(test)]
+mod retry_bench;
+use budget::{apply_budget, recent_verified, RecentVerified};
 use cache::*;
 #[cfg(test)]
 use exit::exit_burst;
@@ -282,7 +284,7 @@ struct DelaySample {
 pub(crate) struct PreparedCandidates {
     tcp_c: Vec<Node>,
     udp_c: Vec<Node>,
-    recent: HashSet<String>,
+    recent: RecentVerified,
     raw_candidates: usize,
 }
 
@@ -330,7 +332,7 @@ pub(crate) fn prepare_candidates(
         cleaned = apply_budget(
             cleaned,
             &subscribed,
-            &recent,
+            &recent.identities,
             max_profiles,
             max_per_endpoint,
             &util::today(),
@@ -410,18 +412,18 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
 fn recent_failures<'a>(
     tcp: &[Node],
     todo: &'a [(String, &Node)],
-    recent: &HashSet<String>,
+    recent: &RecentVerified,
     fresh: &HashMap<String, (String, i64)>,
 ) -> Vec<(&'a str, &'a Node)> {
-    if recent.is_empty() {
+    if recent.identities.is_empty() || todo.is_empty() {
         return Vec::new();
     }
     let eligible: HashSet<_> = tcp
         .iter()
-        .filter(|node| {
-            !fresh.contains_key(&cache_key(node)) && recent.contains(&identity_key(node))
+        .filter_map(|node| {
+            let key = cache_key(node);
+            (!fresh.contains_key(&key) && recent.matches(&key, node)).then_some(key)
         })
-        .map(cache_key)
         .collect();
     todo.iter()
         .filter(|(key, _)| eligible.contains(key))
@@ -437,7 +439,7 @@ fn scan_with_tun(
     udp_c: &[Node],
     core_guard: &CorePool,
     tun: &crate::tun::TunGuard,
-    budget: (&HashSet<String>, usize),
+    budget: (&RecentVerified, usize),
 ) -> Result<Vec<Node>> {
     let (recent, raw_candidates) = budget;
     // --- TCP 探测（带缓存） -------------------------------------------------
@@ -578,8 +580,9 @@ fn scan_with_tun(
     };
 
     let launch_ms = launch_started.elapsed().as_millis();
-    let (report, early) = exit::overlap(cfg, core_guard, tun, core_nodes.len(), |tx| {
-        handshake::measure(cfg, run_dir, &core_nodes, core_guard, tun, recent, tx)
+    let attempts = core_nodes.len();
+    let (report, early) = exit::overlap(cfg, core_guard, tun, attempts, |tx| {
+        handshake::measure(cfg, run_dir, core_nodes, core_guard, tun, recent, tx)
     })?;
     let handshake::Report {
         res,
@@ -665,8 +668,8 @@ fn scan_with_tun(
     let mut metrics = json!({
         "handshake_fallbacks":usize::from(fallback),"refine_peak":refine_peak,"overlapped_refinements":overlap,"retried_handshakes":retried,"recovered_handshakes":rescued,
         "exit_retries":exit_retries,"unknown_exits":ok.iter().filter(|n|unknown_exit(n)).count(),
-        "handshake_latency_ms":handshake_latency,"handshake_attempts":core_nodes.len(),
-        "handshake_passed":handshake_passed,"rejected_by_core":submitted.saturating_sub(core_nodes.len()),
+        "handshake_latency_ms":handshake_latency,"handshake_attempts":attempts,
+        "handshake_passed":handshake_passed,"rejected_by_core":submitted.saturating_sub(attempts),
         "raw_candidates":raw_candidates,"tcp_workers_configured":tcp_workers,"tcp_workers":net::effective_tcp_workers(tcp_workers,todo.len()),"latency_ms":latency,
         "cache_hits":tcp_c.iter().map(cache_key).filter(|k|cache.contains_key(k)).collect::<HashSet<_>>().len(),
         "handshake_workers_configured":cfg.concurrency()?.scan.handshake_workers,"handshake_workers":effective_workers,"handshake_peak":peak_workers,"refine_workers":cfg.concurrency()?.scan.refine_workers.min(handshake_passed).min(effective_workers),
@@ -733,7 +736,7 @@ mod tests {
         let n=serde_json::json!({"type":"trojan","name":"temporary","server":"fixture.example","port":443,"password":"a"}).as_object().unwrap().clone();
         let mut changed = n.clone();
         changed.insert("password".into(), "b".into());
-        let recent = HashSet::from([identity_key(&n)]);
+        let recent = RecentVerified::from_nodes([&n]);
         for (node, answers, want) in [
             (&n, vec![30], 30),
             (&n, vec![-1, 50], 50),
@@ -871,6 +874,32 @@ mod tests {
     }
 
     #[test]
+    fn retry_history_filters_endpoints_but_requires_the_same_profile() {
+        let root = tempdir().unwrap();
+        let cfg = Config {
+            root: root.path().into(),
+            source: None,
+            data: crate::config::defaults(),
+        };
+        let run = crate::state::new_run(&cfg, Some("history")).unwrap();
+        let mut profile = json!({"type":"trojan", "server":"Node.example", "port":"443",
+            "password":"same", "network":"tcp", "_https_ok":true});
+        write_json(&run.file("verified.json"), &json!([profile])).unwrap();
+        let recent = recent_verified(&cfg);
+        profile["server"] = json!("node.example");
+        profile["port"] = json!(443);
+        let mut node = profile.as_object().unwrap().clone();
+        node.remove("network");
+        node.insert("name".into(), json!("m0007"));
+        assert!(recent.matches(&cache_key(&node), &node));
+        node.insert("password".into(), json!("rotated"));
+        assert!(!recent.matches(&cache_key(&node), &node));
+        node.insert("password".into(), json!("same"));
+        node.insert("port".into(), json!(8443));
+        assert!(!recent.matches(&cache_key(&node), &node));
+    }
+
+    #[test]
     fn recent_tcp_retry_respects_endpoint_history_and_budget() {
         let mut nodes: Vec<Node> = (1..=70)
             .map(|port| {
@@ -885,12 +914,12 @@ mod tests {
         nodes.push(rotated);
         let todo: Vec<_> = nodes[..70].iter().map(|n| (cache_key(n), n)).collect();
         let fresh = HashMap::from([(cache_key(&nodes[1]), ("192.0.2.1".into(), 20))]);
-        let recent = HashSet::from([identity_key(&nodes[70]), identity_key(&nodes[1])]);
+        let recent = RecentVerified::from_nodes([&nodes[70], &nodes[1]]);
         let jobs = recent_failures(&nodes, &todo, &recent, &fresh);
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].0, "a.example:1");
         assert!(recent_failures(&nodes, &todo[1..], &recent, &fresh).is_empty());
-        let all = nodes.iter().map(identity_key).collect();
+        let all = RecentVerified::from_nodes(&nodes);
         assert_eq!(recent_failures(&nodes, &todo, &all, &fresh).len(), 64);
     }
 

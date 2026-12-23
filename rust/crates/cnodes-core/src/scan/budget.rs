@@ -12,10 +12,34 @@ fn daily_rank(day: &str, value: impl Hash) -> u64 {
     hash.finish()
 }
 
+#[derive(Default)]
+pub(super) struct RecentVerified {
+    pub(super) identities: HashSet<String>,
+    // 仅用于快速排除。端点相同的不同凭据仍须逐项匹配完整连接身份。
+    endpoints: HashSet<String>,
+}
+
+impl RecentVerified {
+    pub(super) fn matches(&self, endpoint: &str, node: &Node) -> bool {
+        self.endpoints.contains(endpoint) && self.identities.contains(&identity_key(node))
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_nodes<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Self {
+        let mut recent = Self::default();
+        for node in nodes {
+            recent.endpoints.insert(super::cache_key(node));
+            recent.identities.insert(identity_key(node));
+        }
+        recent
+    }
+}
+
 /// Recent results only influence scheduling. A selected profile is still tested again.
-pub(super) fn recent_verified(cfg: &Config) -> HashSet<String> {
+pub(super) fn recent_verified(cfg: &Config) -> RecentVerified {
     // Reconstruct from local evidence. No second copy of credentials is persisted.
     let mut records = HashMap::<String, (usize, usize, bool)>::new();
+    let mut endpoints = HashSet::new();
     for run in crate::state::list_runs(cfg).into_iter().take(16) {
         let path = run.file("verified.json");
         let fresh = path
@@ -30,16 +54,23 @@ pub(super) fn recent_verified(cfg: &Config) -> HashSet<String> {
         if let Ok(nodes) = read_json(&path, Value::Null) {
             for node in node_objects(nodes) {
                 let ok = util::https_verified(&node);
+                if ok {
+                    endpoints.insert(super::cache_key(&node));
+                }
                 let record = records.entry(identity_key(&node)).or_insert((0, 0, ok));
                 record.0 += usize::from(ok);
                 record.1 += 1;
             }
         }
     }
-    records
+    let identities = records
         .into_iter()
         .filter_map(|(k, (success, total, latest))| (latest || success * 2 > total).then_some(k))
-        .collect()
+        .collect();
+    RecentVerified {
+        identities,
+        endpoints,
+    }
 }
 
 pub(super) fn apply_budget(

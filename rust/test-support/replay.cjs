@@ -375,7 +375,10 @@ async function exercise(label, exe, stage, extra = {}) {
   if(stage==='verify') assert.equal(sameNodePeak, extra.diagnostics ? 4 : 3);
   const peakMiB=Number(fs.readFileSync(path.join(runDir,'peak.txt'),'utf8'))/1048576;
   assert(peakMiB>0);
-  console.log(JSON.stringify({label, stage, seconds, peakMiB, p95:metrics.latency_ms?.p95,cores:rows.filter(r=>r[0]==='pid').length, requests:requests.length, sameNodePeak}));
+  const timing = process.argv.includes('--scan-schedule')
+    ? {handshake_ms:metrics.handshake_ms, refine_ms:metrics.refine_ms, handshake_peak:metrics.handshake_peak, refine_peak:metrics.refine_peak}
+    : {};
+  console.log(JSON.stringify({label, stage, seconds, peakMiB, ...timing, p95:metrics.latency_ms?.p95,cores:rows.filter(r=>r[0]==='pid').length, requests:requests.length, sameNodePeak}));
 }
 
 // The proxy intentionally returns 502. No unverified node may reach either publisher.
@@ -796,6 +799,18 @@ async function directScenarios() {
       return;
     }
     assert(oldExe && fs.existsSync(oldExe),'Set CNODES_BASELINE to the previous cnodes.exe');
+    if (process.argv.includes('--scan-schedule')) {
+      const options = {
+        routingMode:'direct', expectRouting:'direct', count:80, exitConcurrency:8, overlap:true,
+        env:{CNODES_SLOW_FIRST:'1', CNODES_FIXTURE_DELAY:'75'},
+      };
+      for (const [i, side] of [...'ABABBABAAB'].entries()) {
+        const label = i < 2 ? 'warm-' + side : 'schedule-' + side + (i - 2);
+        await exercise(label, side === 'A' ? oldExe : newExe, 'scan', options);
+      }
+      passed = true;
+      return;
+    }
     for (let i=0;i<3;i++) {
       const order=i%2===0 ? [['A',oldExe],['B',newExe]] : [['B',newExe],['A',oldExe]];
       for (const stage of ['scan','verify']) {

@@ -563,7 +563,7 @@ fn prune_groups(data: &mut Value, removed: &str) {
         }
     }
     loop {
-        let empty: Vec<String> = groups
+        let empty: HashSet<String> = groups
             .iter()
             .filter(|group| !group.get("proxies").map(truthy).unwrap_or(false))
             .map(|group| group.get("name").map(value_string).unwrap_or_default())
@@ -578,7 +578,7 @@ fn prune_groups(data: &mut Value, removed: &str) {
         for group in groups.iter_mut() {
             if let Some(members) = group.get_mut("proxies").and_then(Value::as_array_mut) {
                 members.retain(|member| match member.as_str() {
-                    Some(name) => !empty.iter().any(|empty_name| empty_name == name),
+                    Some(name) => !empty.contains(name),
                     None => true,
                 });
             }
@@ -614,6 +614,7 @@ pub struct TempCore {
     direct_routing: bool,
     route_users: Arc<HashMap<String, String>>,
     pins: HashMap<String, String>,
+    config_synced: bool,
     log_handle: Option<File>,
     _private_home: Option<tempfile::TempDir>,
     port_reservations: Option<PortReservations>,
@@ -624,9 +625,10 @@ pub struct TempCore {
 pub(crate) struct CoreClient {
     port: i64,
     secret: String,
+    auth_header: String,
     client: reqwest::blocking::Client,
     proc: Option<Arc<Mutex<Child>>>,
-    test_url: String,
+    quoted_test_url: String,
 }
 
 impl TempCore {
@@ -692,13 +694,14 @@ impl TempCore {
             direct_routing: routing_mode != RoutingMode::Global,
             route_users: Arc::new(HashMap::new()),
             pins: Default::default(),
-            control: CoreClient {
-                port: cfg.get_i64("temp_core.port", 9099),
+            config_synced: false,
+            control: CoreClient::new(
+                cfg.get_i64("temp_core.port", 9099),
                 secret,
                 client,
-                proc: None,
-                test_url: cfg.get_str("clash.test_url", "https://www.gstatic.com/generate_204"),
-            },
+                None,
+                &cfg.get_str("clash.test_url", "https://www.gstatic.com/generate_204"),
+            ),
             log_handle: None,
             _private_home: None,
             port_reservations: None,
@@ -816,19 +819,28 @@ impl TempCore {
                         .map(|a| std::net::IpAddr::V4(*a.ip())))
                 })
                 .collect::<Result<_>>()?;
+        let mut changed = false;
         let mut resolved = approved.into_iter();
         self.nodes.retain(|node| {
             let Some(ip) = resolved.next().expect("一条节点对应一次检查") else {
+                changed = true;
                 self.dropped
                     .push(crate::util::nstr_or(node, "name", "").to_owned());
                 return false;
             };
-            let host = crate::util::nstr_or(node, "server", "");
+            let host = crate::util::nstr(node, "server").unwrap_or("");
             if host.parse::<std::net::IpAddr>().is_err() {
-                self.pins.insert(host.to_owned(), ip.to_string());
+                let ip_str = ip.to_string();
+                if self.pins.get(host).map(String::as_str) != Some(ip_str.as_str()) {
+                    self.pins.insert(host.to_owned(), ip_str);
+                    changed = true;
+                }
             }
             true
         });
+        if changed {
+            self.config_synced = false;
+        }
         tun.ensure_active()
     }
 
@@ -940,6 +952,7 @@ impl TempCore {
                 RoutingMode::Auto => {
                     log("节点名称不满足直连路由要求，自动回退 GLOBAL 模式");
                     self.direct_routing = false;
+                    self.config_synced = false;
                     self.route_users = Arc::new(HashMap::new());
                 }
                 RoutingMode::Global => {}
@@ -950,6 +963,7 @@ impl TempCore {
             if self.nodes.is_empty() {
                 bail!("没有可用的候选节点");
             }
+            self.config_synced = false;
             dump_yaml(&self.path, &self.runtime_config())?;
             let (ok, msg) = config_test_while(
                 &self.cfg,
@@ -960,6 +974,7 @@ impl TempCore {
             )?;
             if ok {
                 self.rebuild_route_users();
+                self.config_synced = true;
                 return Ok(());
             }
             let Some(idx) = proxy_index(&msg) else {
@@ -969,6 +984,7 @@ impl TempCore {
                         tail_chars(&msg, 200)
                     ));
                     self.direct_routing = false;
+                    self.config_synced = false;
                     self.route_users = Arc::new(HashMap::new());
                     continue;
                 }
@@ -978,6 +994,7 @@ impl TempCore {
                 bail!("内核报错索引越界 {idx}/{}", self.nodes.len());
             }
             let victim = self.nodes.remove(idx);
+            self.config_synced = false;
             let name = victim
                 .get("name")
                 .map(value_string)
@@ -1007,7 +1024,10 @@ impl TempCore {
             self.rebuild_route_users();
         }
         let mixed_addr = loopback(mixed_port)?;
-        dump_yaml(&self.path, &self.runtime_config())?;
+        if !self.config_synced || !self.path.is_file() {
+            dump_yaml(&self.path, &self.runtime_config())?;
+            self.config_synced = true;
+        }
         let handle = File::create(&self.log_path)
             .with_context(|| format!("无法写入内核日志 {}", self.log_path.display()))?;
         let coretest = self
@@ -1126,18 +1146,37 @@ impl TempCore {
 }
 
 impl CoreClient {
-    #[cfg(test)]
-    pub(crate) fn test_handle(port: i64) -> Self {
+    fn new(
+        port: i64,
+        secret: String,
+        client: reqwest::blocking::Client,
+        proc: Option<Arc<Mutex<Child>>>,
+        test_url: &str,
+    ) -> Self {
+        let auth_header = format!("Bearer {secret}");
+        let quoted_test_url = utf8_percent_encode(test_url, QUOTE_SET).to_string();
         Self {
             port,
-            secret: "pw".to_string(),
-            test_url: String::new(),
-            client: reqwest::blocking::Client::builder()
+            secret,
+            auth_header,
+            client,
+            proc,
+            quoted_test_url,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_handle(port: i64) -> Self {
+        Self::new(
+            port,
+            "pw".to_string(),
+            reqwest::blocking::Client::builder()
                 .no_proxy()
                 .build()
                 .unwrap(),
-            proc: None,
-        }
+            None,
+            "",
+        )
     }
 
     pub(crate) fn ensure_running(&self) -> Result<u32> {
@@ -1181,10 +1220,7 @@ impl CoreClient {
         let mut request = self
             .client
             .request(method, &url)
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("Bearer {}", self.secret),
-            )
+            .header(reqwest::header::AUTHORIZATION, self.auth_header.as_str())
             .timeout(timeout.unwrap_or(API_DEFAULT_TIMEOUT));
         if let Some(body) = body {
             let data = serde_json::to_vec(body)?;
@@ -1223,10 +1259,11 @@ impl CoreClient {
         request_timeout: Duration,
         active: impl Fn() -> bool,
     ) -> Result<(Vec<i64>, i64)> {
-        let quoted_name = utf8_percent_encode(name, QUOTE_SET).to_string();
-        let test_url = self.test_url.as_str();
-        let quoted_url = utf8_percent_encode(test_url, QUOTE_SET).to_string();
-        let path = format!("/proxies/{quoted_name}/delay?timeout={timeout_ms}&url={quoted_url}");
+        let quoted_name = utf8_percent_encode(name, QUOTE_SET);
+        let path = format!(
+            "/proxies/{quoted_name}/delay?timeout={timeout_ms}&url={}",
+            self.quoted_test_url
+        );
         let mut results: Vec<i64> = Vec::with_capacity(rounds);
         for _ in 0..rounds {
             if !active() {
@@ -1624,16 +1661,16 @@ mod tests {
         )
         .unwrap();
         let proc = Arc::new(Mutex::new(child));
-        let control = CoreClient {
-            port: i64::from(port),
-            secret: String::new(),
-            client: reqwest::blocking::Client::builder()
+        let control = CoreClient::new(
+            i64::from(port),
+            String::new(),
+            reqwest::blocking::Client::builder()
                 .no_proxy()
                 .build()
                 .unwrap(),
-            proc: Some(Arc::clone(&proc)),
-            test_url: "https://example.invalid/204".into(),
-        };
+            Some(Arc::clone(&proc)),
+            "https://example.invalid/204",
+        );
         let (rounds, best) = control
             .delay_with_timeout("n1", 1, 100, Duration::from_millis(200), || true)
             .unwrap();
@@ -1800,5 +1837,145 @@ mod tests {
             "取消响应过慢：{:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn core_client_precomputes_auth_header_and_quoted_test_url() {
+        let client = CoreClient::new(
+            9099,
+            "s3cr3t".to_string(),
+            reqwest::blocking::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap(),
+            None,
+            "https://www.gstatic.com/generate_204?a=1&b=2",
+        );
+        assert_eq!(client.auth_header, "Bearer s3cr3t");
+        assert_eq!(
+            client.quoted_test_url,
+            "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204%3Fa%3D1%26b%3D2"
+        );
+        let handle = CoreClient::test_handle(9100);
+        assert_eq!(handle.auth_header, "Bearer pw");
+        assert_eq!(handle.quoted_test_url, "");
+    }
+
+    #[test]
+    fn temp_core_config_synced_tracks_mutations_and_skips_redundant_dump() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            root: dir.path().into(),
+            data: crate::config::defaults(),
+            source: None,
+        };
+        let reserved = PortReservations::reserve().unwrap();
+        cfg.data["temp_core"]["port"] = json!(reserved.controller_port);
+        cfg.data["temp_core"]["mixed_port"] = json!(reserved.mixed_port);
+        cfg.data["temp_core"]["routing_mode"] = json!("auto");
+        cfg.data["clash"]["exe"] = json!(dir.path().join("missing-mihomo.exe"));
+        let dns = crate::net::DnsCache::default();
+        dns.lock()
+            .unwrap()
+            .insert("edge.example".into(), Some("8.8.4.4".parse().unwrap()));
+        let tun =
+            crate::tun::TunGuard::new_bypass(&cfg, crate::tun::DirectPath::AlreadyOff).unwrap();
+        let node: Node = serde_json::from_value(
+            json!({"name": "n0", "server": "edge.example", "port": 443, "type": "vless"}),
+        )
+        .unwrap();
+        let mut core = TempCore::for_probe(
+            &cfg,
+            vec![node],
+            "sync",
+            dir.path(),
+            &dir.path().join("sync.log"),
+            false,
+        )
+        .unwrap();
+        core.port_reservations = Some(reserved);
+        assert!(!core.config_synced);
+
+        // 1) restrict_endpoints 新增 pin 会保持/重置 config_synced = false。
+        core.config_synced = true;
+        core.restrict_endpoints(&dns, &tun).unwrap();
+        assert!(!core.config_synced);
+
+        // 2) 无变更再次 restrict_endpoints 不破坏 config_synced。
+        core.config_synced = true;
+        core.restrict_endpoints(&dns, &tun).unwrap();
+        assert!(core.config_synced);
+
+        // 3) config_synced == true 且文件已存在时，start_while 不覆盖已有文件。
+        std::fs::write(&core.path, "sentinel: true\n").unwrap();
+        let err = core.start_while(|| Ok(())).unwrap_err();
+        assert!(err.to_string().contains("无法启动隔离临时内核"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&core.path).unwrap(),
+            "sentinel: true\n"
+        );
+        assert!(core.config_synced);
+
+        // 4) 文件缺失时，即使 config_synced == true 也会重新 dump_yaml。
+        core.port_reservations = Some(PortReservations::reserve().unwrap());
+        let ports = core.port_reservations.as_ref().unwrap();
+        core.cfg.data["temp_core"]["port"] = json!(ports.controller_port);
+        core.cfg.data["temp_core"]["mixed_port"] = json!(ports.mixed_port);
+        core.control.port = i64::from(ports.controller_port);
+        std::fs::remove_file(&core.path).unwrap();
+        let err = core.start_while(|| Ok(())).unwrap_err();
+        assert!(err.to_string().contains("无法启动隔离临时内核"), "{err}");
+        assert!(core.path.is_file());
+        assert!(std::fs::read_to_string(&core.path)
+            .unwrap()
+            .contains("8.8.4.4"));
+        assert!(core.config_synced);
+
+        // 5) prepare_while 回退 direct_routing = false 时重置 config_synced = false。
+        let bad_node: Node = serde_json::from_value(
+            json!({"name": "bad,name", "server": "127.0.0.1", "port": 1080, "type": "socks5"}),
+        )
+        .unwrap();
+        let mut auto_core = TempCore::for_probe(
+            &cfg,
+            vec![bad_node],
+            "sync-fallback",
+            dir.path(),
+            &dir.path().join("sync-fallback.log"),
+            false,
+        )
+        .unwrap();
+        auto_core.config_synced = true;
+        let _ = auto_core.prepare_while(|| Ok(())).unwrap_err();
+        assert!(!auto_core.direct_routing());
+        assert!(!auto_core.config_synced);
+    }
+
+    #[test]
+    fn prune_groups_handles_no_empty_and_sibling_cascade() {
+        let mut untouched = json!({
+            "proxy-groups": [
+                {"name": "A", "type": "select", "proxies": ["n1", "n2"]},
+                {"name": "B", "type": "select", "proxies": ["n2", 123]}
+            ]
+        });
+        prune_groups(&mut untouched, "missing");
+        assert_eq!(untouched["proxy-groups"].as_array().unwrap().len(), 2);
+        assert_eq!(untouched["proxy-groups"][1]["proxies"], json!(["n2", 123]));
+
+        let mut cascade = json!({
+            "proxy-groups": [
+                {"name": "e1", "type": "select", "proxies": ["gone"]},
+                {"name": "e2", "type": "select", "proxies": ["gone"]},
+                {"name": "mid", "type": "select", "proxies": ["e1", "e2"]},
+                {"name": "top", "type": "select", "proxies": ["mid", "alive", 42]},
+                {"name": "alive", "type": "select", "proxies": ["ok"]}
+            ]
+        });
+        prune_groups(&mut cascade, "gone");
+        let groups = cascade["proxy-groups"].as_array().unwrap();
+        let names: Vec<&str> = groups.iter().map(|g| g["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["top", "alive"]);
+        assert_eq!(groups[0]["proxies"], json!(["alive", 42]));
     }
 }
