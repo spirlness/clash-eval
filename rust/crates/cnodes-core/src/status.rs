@@ -1,7 +1,7 @@
 //! 一屏状态：运行目录、订阅、Clash 控制面、手机端服务。
 //!
-//! 只读汇总，不修改任何状态；各段失败只打印，不中断后续输出（与
-//! `cnodes/status.py` 对等）。控制器请求必须直连，由 [`crate::net::api`] 保证。
+//! 只读汇总，不修改任何状态；常规展示时各段失败只打印，不中断后续输出
+//! （`--check` 模式下任一健康检查异常返回非零退出码）。控制器请求必须直连，由 [`crate::net::api`] 保证。
 
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};

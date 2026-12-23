@@ -1,7 +1,7 @@
 //! 直连扫描：TCP 可达性 → 临时内核握手 → 复测延迟 → 真实出口。
 //!
-//! 与 Python `cnodes/scan.py` 对等。TUN 生命周期固定为「读原状态 → 关 →
-//! 控制探测 → finally 恢复」：RAII guard 覆盖错误/panic，ctrlc 处理器在
+//! 默认关闭 TUN 时生命周期固定为「读原状态 → 关 → 控制探测 → finally 恢复」
+//! （启用 `--bypass` 时走物理网卡或进程直连旁路）：RAII guard 覆盖错误/panic，ctrlc 处理器在
 //! Ctrl-C 时按原状态恢复一次并关闭临时内核，随后 `exit(130)`；guard 与
 //! ctrlc 共享「是否已恢复」标记，避免重复恢复。
 

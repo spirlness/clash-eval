@@ -3,8 +3,8 @@
 //! 支持协议：vless（reality/ws/grpc/tcp）、vmess、trojan、ss、hysteria2、tuic。
 //! 输出字段与 mihomo 的 `proxies` 项一致，另加 `_src` 记录来源。
 //!
-//! 与 Python `cnodes/parsing.py` 逐行为对齐；`urllib.parse` 的细节（`urlsplit`、
-//! `parse_qsl`、`unquote`、宽松 base64）在本模块内按其实现复刻，避免引入语义差异。
+//! URI 查询串、百分号解码与宽松 base64 解码均在模块内保持确定性兼容实现，
+//! 并由 `rust/fixtures/parsing/` 黄金样本锁定解析语义。
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

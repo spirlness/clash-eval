@@ -1,8 +1,8 @@
 //! 选点策略：电脑订阅的底座/地区直连，手机端的地区配额。
 //!
-//! 与 Python `cnodes/select.py` 一一对应：纯策略模块，不碰网络、不写文件。
+//! 纯策略模块，不碰网络、不写文件。
 //! 电脑端组装顺序固定为 `bases + existing_direct + new_direct + chained`，
-//! 分组里的 proxies 与 Python 一样按首次出现去重。
+//! 分组里的 `proxies` 按首次出现顺序去重。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 

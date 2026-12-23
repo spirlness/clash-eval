@@ -8,7 +8,6 @@ config/settings.yaml.tmp
 data/
 output/
 coretest/
-legacy/
 
 # 历史报告含节点凭据，仅保留在本机
 docs/reports/
@@ -23,7 +22,3 @@ target/
 # 本机 Claude 设置与 worktree hook（仅本机生效）
 .claude/settings.local.json
 .claude/hooks/
-
-# Python
-__pycache__/
-*.pyc

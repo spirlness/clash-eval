@@ -48,13 +48,13 @@ sources → parsing/sanitize → pool → scan → verify → build_pc / build_p
 
 ## 不可破坏的约束
 
-1. **测直连必须关 TUN。** `scan` / `verify` 读取 `/configs` 的 `tun.enable`，关闭后用
+1. **测直连必须隔离线上代理（默认关 TUN 或启用核准旁路）。** 默认模式下 `scan` / `verify` 读取 `/configs` 的 `tun.enable`，关闭后用
    `network.control_target`（默认 `1.2.3.4:443`）控制探测，耗时低于
    `network.control_min_ms`（默认 1500ms）则中止；恢复必须写回**读到的原状态**
    并向控制器读回核对。恢复失败要返回错误并保留 `tun-recovery.json` 供下次尝试。
 2. **临时内核与线上隔离。** 主临时内核默认使用 9099/7893（`temp_core.*`）和
    `paths.coretest`。辅助实例使用独立临时数据目录和独立回环端口。
-   每个内核串行切换自己的 GLOBAL。HTTPS 验证要等待当前节点的站点请求全部完成，
+   每个内核串行切换自己的 GLOBAL（或单核 `IN-USER` 隔离认证路由）。HTTPS 验证要等待当前节点的站点请求全部完成，
    才切换 GLOBAL；两个阶段的代理客户端均禁用连接复用。
 3. **`-t` 报错按 `proxy N:` 删除。** mihomo 索引 0-based；删后重建含 GLOBAL 的配置，
    循环到 `test is successful`；上限：扫描 300 次、下发校验 60 次。
@@ -64,9 +64,8 @@ sources → parsing/sanitize → pool → scan → verify → build_pc / build_p
 5. **终端节点必须有 `_https_ok`。** 电脑端历史链路节点是例外（保留，但参与全量复核；
    无可用底座时随底座一起丢弃）；手机端无例外；无合格节点时 `build-phone` 报错且
    不覆盖旧产物。
-6. **`legacy/` 只读。** 新代码不得 import 或依赖。
-7. **不要手工改线上 YAML。** 重新跑 `scan → verify → build-pc --apply`。
-8. **涉及 Clash 的 CLI 命令共用跨进程锁。** `scan`、`verify`、`build-pc` 和
+6. **不要手工改线上 YAML。** 重新跑 `scan → verify → build-pc --apply`。
+7. **涉及 Clash 的 CLI 命令共用跨进程锁。** `scan`、`verify`、`build-pc` 和
    `maintain` 须在锁内执行，包括启动时的事务恢复和预览。
 
 ## 代码地图

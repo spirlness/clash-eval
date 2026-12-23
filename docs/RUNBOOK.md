@@ -323,7 +323,7 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 | `paths.backup`、`<paths.data>/backups/` 或旧版运行目录下的 `backup/` | 保留仍需回滚的备份，所有 `state: pending` 的事务保留到恢复完成 |
 | `<paths.data>/tun-recovery.json` | TUN 恢复成功后由程序清除 |
 | `config/settings.yaml`、`data/pools/base.json`、`coretest/Country.mmdb`、`data/ops/` | 本机配置、历史基线、内核数据、已注册任务的脚本与日志 |
-| `data/compare/`、`docs/reports/`、`legacy/` | 基准对比和历史归档。清点其中可重建的构建缓存时，保留输入、结果、源码及复现脚本 |
+| `data/compare/`、`docs/reports/` | 基准对比和历史归档。清点其中可重建的构建缓存时，保留输入、结果、源码及复现脚本 |
 
 维护命令的控制台日志可归入对应运行的 `logs/`。与该轮已有日志完全一致的副本可以清理。
 服务日志可归入 `data/ops/`，临时验证记录可归入 `data/compare/`。

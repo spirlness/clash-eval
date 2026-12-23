@@ -134,12 +134,16 @@ verified.json                 只有 _https_ok=true 才允许下发
 
 ```
 clash-eval/
+├── start.cmd                    # Windows 交互式中文控制台入口
 ├── cnodes.cmd                   # 命令入口，优先使用 release
+├── cnodes-dev.cmd               # 候选构建验证入口（target/candidate）
 ├── rust/                        # Rust workspace
 │   ├── crates/cnodes-cli/       # 命令行与跨进程锁
 │   ├── crates/cnodes-core/      # 下载、候选池、扫描、验证和发布
 │   ├── test-support/            # Rust 验收工具、隔离回放与测试内核
 │   ├── fixtures/                # 测试样本
+│   ├── check.ps1                # 测试、回放与实网验收套件入口
+│   ├── start.ps1                # 交互式菜单脚本实现
 │   └── target/release/cnodes.exe # 本机运行程序
 ├── config/
 │   ├── settings.yaml            # 本机配置（含密钥，不入库）
@@ -152,11 +156,10 @@ clash-eval/
 │   └── compare/                 # 基准对比和验证归档
 ├── output/shadowrocket/         # 手机订阅发布根目录
 ├── coretest/                    # 临时内核工作目录（Country.mmdb）
-├── docs/                        # 架构、运维文档
-└── legacy/                      # 旧脚本与数据归档（只读）
+└── docs/                        # 架构、运维与测试文档（benchmarks/ 存放基准归档）
 ```
 
-`data/`、`output/`、`coretest/`、`legacy/`、`docs/reports/` 与 `config/settings.yaml`
+`data/`、`output/`、`coretest/`、`docs/reports/` 与 `config/settings.yaml`
 是运行数据或敏感内容，不进入版本管理。
 
 ## 文档

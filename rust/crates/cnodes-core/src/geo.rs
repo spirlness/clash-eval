@@ -1,13 +1,11 @@
-//! 服务器侧地理标注：域名解析 + ip-api 批量查询。
+//! 服务器侧地理标注：域名解析 + 离线 `Country.mmdb` 国别查询（可选回退 `ip-api`）。
 //!
-//! 用于「按服务器所在国筛节点」（例如只扫香港），避免逐条连接测出口。
-//! 与 `cnodes/geo.py` 对等：
+//! 用于「按服务器所在国筛节点」（例如只扫香港），避免逐条连接测出口：
 //!
-//! - 域名并发解析并缓存到 `dns-cache.json`（`std::net::ToSocketAddrs`，只取 IPv4）；
-//! - IP 按每批 100 条请求 `http://ip-api.com/batch`（批间 4.2s，**直连**）；
+//! - 域名并发解析并缓存到 `dns-cache.json`（`std::net::ToSocketAddrs`，只取公网 IPv4）；
+//! - IP 优先查询离线 `Country.mmdb`；仅当缺少数据库且显式启用 `geo.online_fallback` 时，
+//!   按每批 100 条直连请求 `http://ip-api.com/batch`（批间限速）；
 //! - 国别缓存 `ip-geo.json`，标注结果写 `pool-geo.json`，并向每个节点写入 `_srv_cc`。
-//!
-//! 缓存与 pool 都按读取时的键序往返，保持与 Python `dict` 相同的顺序语义。
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};

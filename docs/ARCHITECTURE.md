@@ -15,8 +15,8 @@ cnodes-cli（子命令、跨进程维护锁）
  │
  ├─ 流程：pipeline  sources  pool  geo  scan  verify  build_pc  build_phone
  ├─ 策略：parsing  sanitize  select
- └─ 运行支持：core  tun  bypass  interrupt  transaction  phone_output  server
-             daemon  init  mmdb  metrics  config  state  util  net  types  ops  scheduler  status
+ └─ 运行支持：core  delay  tun  bypass  interrupt  transaction  phone_output  server
+             daemon  init  mmdb  metrics  progress  config  state  util  net  types  ops  scheduler  status
 ```
 
 `select` 只消费输入节点与配置，`parsing` 读取本地源文件。本文所列默认值来自内置配置，
@@ -26,10 +26,12 @@ cnodes-cli（子命令、跨进程维护锁）
 
 | 模块 | 职责 | 不做什么 |
 | --- | --- | --- |
+| `init` | 自动探测本机 Clash 客户端路径、控制器密钥、`Country.mmdb`，生成初始配置与种子订阅 | 未加 `--force` 不覆盖现有配置 |
 | `sources` | 读源清单、并发下载（代理优先，失败回退直连） | 不解析节点 |
 | `parsing` | YAML / base64 / URI → 统一 node dict | 不判连通性 |
 | `sanitize` | 修正 reality short-id、uuid、ss cipher 等 | 不测延迟 |
 | `pool` | 解析当天源，与 `base.json` 对比，产出全量池与新增 | 不测网络 |
+| `mmdb` | 读取本地 `Country.mmdb`（MaxMind GeoLite2）查询 IP 所属国家码 | 不发起网络请求 |
 | `geo` | DNS 解析 + 本地 `Country.mmdb` 离线国别标注（可选回退 `ip-api`） | 不判可用 |
 | `net` | TUN 开关、控制探测、TCP 探测、HTTP 抓取 | 不管策略 |
 | `tun` | 记录、核对和恢复 TUN 原状态（仅接收显式直连路径，不反查 `bypass`） | 由扫描和验证共用，不推断旁路策略 |
@@ -48,6 +50,8 @@ cnodes-cli（子命令、跨进程维护锁）
 | `phone_output` | 写入版本目录、切换和解析活动版本 | 版本切换前保留现有 HTTP 产物 |
 | `server` | 多线程静态 HTTP 服务（`/shadowrocket-sub.txt`、`/clash.yaml`、`/clash-meta.yaml` 别名与可选令牌鉴权） | 不生成内容 |
 | `daemon` | 跨平台单进程守护循环（并发 HTTP 服务 + 周期/每日定时维护 + 日志轮转） | 不长期占用维护互斥锁 |
+| `metrics` | 只读汇总单轮或近期运行的阶段耗时、采样计数与两轮差异对比（脱敏输出 JSON） | 不访问控制器或网络 |
+| `progress` | 交互终端阶段进度条与并发吞吐实时展示 | 非 TTY 环境自动静默 |
 | `status` | 只读汇总、无人值守健康检查 | 不改状态 |
 | `ops` | 运行摘要、维护健康判定和手机服务端口检查 | 不安装任务 |
 | `scheduler` | 生成脚本、注册/查询/卸载 Windows 计划任务 | 不改订阅与配置 |

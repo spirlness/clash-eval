@@ -3,10 +3,10 @@
 //! 独立实例使用 `temp_core.port` 控制、`temp_core.mixed_port` 混合端口，
 //! 与正在使用的 Clash Verge（9097/7897）互不影响。
 //!
-//! 与 Python `cnodes/core.py` 对齐：
+//! 核心职责：
 //! - [`run_config_test`] 调用 `mihomo -t` 做纯配置校验；
 //! - [`fix_subscription`] 用 `-t` 逐轮剔除内核拒绝的节点（正则 `proxy (\d+):`）；
-//! - [`TempCore`] 启动独立内核，`prepare` 阶段同样用 `-t` 剔除非法节点，
+//! - [`TempCore`] 启动独立内核（Windows 下放入独占私有作业对象），`prepare` 阶段用 `-t` 剔除非法节点，
 //!   请求控制器 API 时**直连**（绕过系统代理和 TUN）。
 
 use std::collections::{HashMap, HashSet};

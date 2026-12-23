@@ -16,42 +16,51 @@ Cargo.toml）。数据契约、选点策略与运行目录见 [架构说明](../
 ```
 rust/
 ├── Cargo.toml                  # workspace
+├── check.ps1                   # 测试、回放与实网验收套件入口
+├── start.ps1                   # Windows 交互式中文控制台菜单
 ├── crates/
 │   ├── cnodes-core/            # 核心库
 │   │   └── src/
 │   │       ├── lib.rs          # 模块声明
 │   │       ├── types.rs        # Node/Config/Run/Args/统计类型
 │   │       ├── config.rs       # settings.yaml + 内置默认值
+│   │       ├── init.rs         # 本机 Clash 客户端自动探测与配置初始化
 │   │       ├── state.rs        # data/runs/<时间戳>
 │   │       ├── util.rs         # 日志、JSON/YAML、节点键
+│   │       ├── progress.rs     # 终端阶段进度条与计时展示
 │   │       ├── parsing.rs      # YAML/base64/URI → 节点
 │   │       ├── sanitize.rs     # reality/uuid/ss 字段清洗
 │   │       ├── sources.rs      # 源下载
 │   │       ├── pool.rs         # 候选池
+│   │       ├── mmdb.rs         # 离线 MaxMind GeoLite2 数据库查询
 │   │       ├── geo.rs          # 服务器国别标注
 │   │       ├── net.rs          # Clash 控制面 / TUN / TCP / HTTP
 │   │       ├── tun.rs          # 记录、核对、恢复 TUN 原状态
-│   │       ├── core.rs         # 临时 mihomo 内核
+│   │       ├── bypass.rs       # 免关 TUN 网卡绑定与进程规则旁路
+│   │       ├── delay.rs        # 延迟测量结果与结构化错误分类
+│   │       ├── core.rs         # 临时 mihomo 内核与私有作业对象
 │   │       ├── interrupt.rs    # 进程级 Ctrl-C 分发与清理 guard
 │   │       ├── pipeline.rs     # 维护入口和阶段编排，checkpoint 子模块负责续跑
-│   │       ├── workers.rs      # 临时内核和隔离队列
+│   │       ├── workers.rs      # 直连会话、临时内核池和隔离队列
 │   │       ├── scan.rs         # 扫描入口，子模块负责预算、缓存、握手和出口
-│   │       ├── verify.rs       # 验证入口，子模块负责抽样与站点检查
+│   │       ├── verify.rs       # 验证入口，子模块负责抽样、调度与站点检查
 │   │       ├── metrics.rs      # 指标汇总和运行对比
 │   │       ├── select.rs       # 选点策略
 │   │       ├── build_pc.rs     # 电脑订阅构建与下发
 │   │       ├── transaction.rs  # 下发备份、原子替换与崩溃恢复
-│   │       ├── build_phone.rs  # 手机 URI/二维码/订阅页
-│   │       ├── phone_output.rs  # 手机产物版本及发布指针
-│   │       ├── server.rs       # 静态 HTTP 服务
-│   │       ├── status.rs       # 一屏状态
-│   │       ├── ops.rs          # 运行摘要与无人值守健康检查
+│   │       ├── build_phone.rs  # 手机 URI/二维码/订阅页/通用 clash.yaml
+│   │       ├── phone_output.rs # 手机产物版本及发布指针
+│   │       ├── server.rs       # 静态 HTTP 服务与令牌鉴权
+│   │       ├── daemon.rs       # 跨平台常驻守护（HTTP 服务 + 定时维护）
+│   │       ├── status.rs       # 一屏状态与健康检查
+│   │       ├── ops.rs          # 运行摘要与无人值守健康判定
 │   │       └── scheduler.rs    # Windows 计划任务安装/查询/卸载
 │   └── cnodes-cli/
 │       └── src/                # clap 子命令与跨进程维护锁
 ├── test-support/               # cnodes-test-support，独立于生产构建
 │   ├── src/                    # gate、freeze-exits、live（Windows）
 │   ├── replay.cjs              # 隔离回放
+│   ├── scheduler-mock.ps1      # 计划任务生命周期离线模拟
 │   └── FixtureCore.cs          # 模拟内核
 └── fixtures/                   # 提交到仓库的小样本（无凭据）
 ```

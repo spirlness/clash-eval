@@ -1,10 +1,10 @@
-//! 手机端产物：Shadowrocket 节点 URI、二维码、订阅页、zip。
+//! 手机端产物：Shadowrocket 节点 URI、二维码、订阅页、zip 与通用 `clash.yaml` 订阅。
 //!
 //! 输出目录就是 HTTP 服务的根目录，订阅地址形如
-//! `http://<局域网IP>:59192/shadowrocket-sub.txt`。
+//! `http://<局域网IP>:59192/shadowrocket-sub.txt` 与 `/clash.yaml`（可选令牌鉴权）。
 //!
-//! 与 Python `cnodes/build_phone.py` 对等：5 种协议的 6 条 URI 编码与参数顺序
-//! 必须逐字节一致（见 `rust/fixtures/build-phone/expected.json`，由 Python 生成）。
+//! 5 种协议的 URI 编码与参数顺序保持确定性稳定输出
+//! （由 `rust/fixtures/build-phone/expected.json` 回归黄金样本锁定）。
 
 use std::collections::BTreeSet;
 use std::net::{SocketAddr, ToSocketAddrs};
