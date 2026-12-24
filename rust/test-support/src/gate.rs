@@ -51,7 +51,7 @@ fn regions(sample: &Sample) -> BTreeSet<&str> {
 }
 
 fn rate(n: usize, total: usize) -> Option<f64> {
-    (total != 0).then(|| n as f64 / total as f64)
+    (total != 0).then_some(n as f64 / total as f64)
 }
 
 struct Comparison {

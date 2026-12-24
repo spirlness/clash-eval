@@ -221,8 +221,8 @@ fn comparison(a: &Quality, b: &Quality) -> Value {
     json!({"common_tested":shared,"common_passed":stable,"eligible_baseline":eligible,
  "lost_on_common":eligible-stable,"not_retested":a.good.len()-eligible,
  "gained_on_common":b.good.intersection(&a.all).count()-stable,
- "retention_on_common":(eligible>0).then(||stable as f64/eligible as f64),
- "retention_total":(!a.good.is_empty()).then(||stable as f64/a.good.len() as f64)})
+ "retention_on_common":(eligible>0).then_some(stable as f64/eligible as f64),
+ "retention_total":(!a.good.is_empty()).then_some(stable as f64/a.good.len() as f64)})
 }
 pub fn compare(cfg: &Config, base: &str, candidate: &str) -> Result<()> {
     let a = state::get_run(cfg, Some(base))?;
