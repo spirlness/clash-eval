@@ -23,10 +23,9 @@ aliilapro	https://raw.githubusercontent.com/ALIILAPRO/v2rayNG-Config/main/server
 mrpooya	https://raw.githubusercontent.com/MrPooyaX/SansorchiFucker/main/data.txt
 roosterkid	https://raw.githubusercontent.com/roosterkid/openproxylist/main/V2RAY_RAW.txt
 free18	https://raw.githubusercontent.com/free18/v2ray/main/c.yaml
-mahdi	https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/sub_merge.txt
+mahdi_uri	https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/sub_merge.txt
 lalatina	https://raw.githubusercontent.com/LalatinaHub/Mineral/master/result/nodes
 ermaozi_v2	https://raw.githubusercontent.com/ermaozi/get_subscribe/main/subscribe/v2ray.txt
-pojie	https://raw.githubusercontent.com/pojiezhiyuanjun/freev2/master/1231.txt
 ripao2	https://raw.githubusercontent.com/ripaojiedian/freenode/main/sub
 radikal	https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/all/clash.yaml
 radikal_hk	https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/Countries/Hong_Kong.txt
@@ -41,7 +40,6 @@ fcn0	https://freeclashnode.com/uploads/{YYYY}/{MM}/0-{YYYYMMDD}.yaml
 fcn1	https://freeclashnode.com/uploads/{YYYY}/{MM}/1-{YYYYMMDD}.yaml
 fcn2	https://freeclashnode.com/uploads/{YYYY}/{MM}/2-{YYYYMMDD}.yaml
 fcn4	https://freeclashnode.com/uploads/{YYYY}/{MM}/4-{YYYYMMDD}.yaml
-openproxy	https://raw.githubusercontent.com/roosterkid/openproxylist/main/HTTPS_RAW.txt
 haiwanai	https://raw.githubusercontent.com/haiwanai/free-nodes/main/sub.yaml
 awesomevpn	https://raw.githubusercontent.com/awesome-vpn/awesome-vpn/master/clash.yaml
 learnli	https://github.com/learnLi/free-nodes/releases/latest/download/list.meta.yml

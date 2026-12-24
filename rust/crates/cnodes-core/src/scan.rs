@@ -469,10 +469,16 @@ fn scan_with_tun(
         Vec::new()
     } else {
         let todo_refs: Vec<(&str, &Node)> = todo.iter().map(|(k, n)| (k.as_str(), *n)).collect();
-        net::tcp_probe_batch(&todo_refs, tcp_timeout, dns, tcp_workers, &|| {
-            progress.tick()
-        })
+        net::tcp_probe_batch(
+            &todo_refs,
+            tcp_timeout,
+            dns,
+            tcp_workers,
+            &|| progress.tick(),
+            &|| tun.cancelled(),
+        )
     };
+    tun.ensure_active()?;
     let latency = crate::metrics::distribution(
         probes
             .iter()
@@ -490,9 +496,14 @@ fn scan_with_tun(
     let initial_open = fresh.len();
     if !retry.is_empty() {
         tun.ensure_active()?;
-        for (key, probe) in
-            net::tcp_probe_batch(&retry, tcp_timeout, dns, tcp_workers.min(32), &|| {})
-        {
+        for (key, probe) in net::tcp_probe_batch(
+            &retry,
+            tcp_timeout,
+            dns,
+            tcp_workers.min(32),
+            &|| {},
+            &|| tun.cancelled(),
+        ) {
             if let Some(result) = probe.connected {
                 fresh.insert(key.to_owned(), result);
             }

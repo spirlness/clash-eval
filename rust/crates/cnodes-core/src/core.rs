@@ -278,7 +278,97 @@ pub fn run_config_test(
 /// `run_config_test` 的可失败版本：启动失败、等待失败与超时都返回 `Err`，
 /// 与 Python 版抛出 `FileNotFoundError` / `TimeoutExpired` 的行为一致，
 /// 避免把超时输出误当成 `proxy N:` 校验错误而误删节点。
-/// 展开环境变量并解析 `clash.exe` 路径；含路径分隔符或相对仓库根存在时返回绝对路径，
+fn find_in_path_env(
+    name: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+    pathext_env: Option<&std::ffi::OsStr>,
+    use_pathext: bool,
+) -> Option<PathBuf> {
+    let path_env = path_env?;
+    let exts: Vec<String> = if use_pathext {
+        let raw = pathext_env
+            .and_then(|v| v.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(".COM;.EXE;.BAT;.CMD");
+        raw.split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.starts_with('.') {
+                    s.to_string()
+                } else {
+                    format!(".{s}")
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        if !use_pathext {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+            continue;
+        }
+        if name.extension().is_some() {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        for ext in &exts {
+            let mut with_ext = name.as_os_str().to_os_string();
+            with_ext.push(ext);
+            let p = dir.join(with_ext);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if name.extension().is_none() {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// 展开环境变量并解析 `clash.exe` 对应的实际文件路径（支持绝对路径、相对仓库根路径与 `PATH` 裸命令）。
+pub(crate) fn resolve_exe_file(cfg: &Config) -> Option<PathBuf> {
+    let raw = cfg.get_str("clash.exe", "");
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = crate::config::expand_vars(trimmed);
+    let candidate = PathBuf::from(&expanded);
+    if candidate.is_absolute() {
+        return candidate.is_file().then_some(candidate);
+    }
+    if expanded.contains(['/', '\\']) {
+        let p = cfg.root.join(candidate);
+        return p.is_file().then_some(p);
+    }
+    let in_root = cfg.root.join(&candidate);
+    if in_root.is_file() {
+        return Some(in_root);
+    }
+    find_in_path_env(
+        &candidate,
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("PATHEXT").as_deref(),
+        cfg!(windows),
+    )
+}
+
+/// 展开环境变量并解析 `clash.exe` 路径；含路径分隔符、相对仓库根存在或命中 `PATH` 时返回实际路径，
 /// 否则保留裸命令名以兼容 `PATH` 查找。
 pub(crate) fn resolve_exe_path(cfg: &Config) -> Option<PathBuf> {
     let raw = cfg.get_str("clash.exe", "");
@@ -291,10 +381,20 @@ pub(crate) fn resolve_exe_path(cfg: &Config) -> Option<PathBuf> {
     if candidate.is_absolute() {
         return Some(candidate);
     }
-    if expanded.contains(['/', '\\']) || cfg.root.join(&candidate).is_file() {
+    if expanded.contains(['/', '\\']) {
         return Some(cfg.root.join(candidate));
     }
-    Some(candidate)
+    let in_root = cfg.root.join(&candidate);
+    if in_root.is_file() {
+        return Some(in_root);
+    }
+    find_in_path_env(
+        &candidate,
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("PATHEXT").as_deref(),
+        cfg!(windows),
+    )
+    .or(Some(candidate))
 }
 
 fn resolve_core_exe(cfg: &Config) -> String {
@@ -1977,5 +2077,57 @@ mod tests {
         let names: Vec<&str> = groups.iter().map(|g| g["name"].as_str().unwrap()).collect();
         assert_eq!(names, vec!["top", "alive"]);
         assert_eq!(groups[0]["proxies"], json!(["alive", 42]));
+    }
+
+    #[test]
+    fn find_in_path_env_handles_dirs_and_pathext() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        // 同名目录应被跳过。
+        std::fs::create_dir(dir1.path().join("mihomo")).unwrap();
+        std::fs::write(dir2.path().join("mihomo"), b"bin").unwrap();
+        let path_env = std::env::join_paths([dir1.path(), dir2.path()]).unwrap();
+
+        assert_eq!(
+            find_in_path_env(Path::new("mihomo"), Some(&path_env), None, false),
+            Some(dir2.path().join("mihomo"))
+        );
+        assert_eq!(
+            find_in_path_env(Path::new("missing-core"), Some(&path_env), None, false),
+            None
+        );
+
+        // use_pathext=true 时应优先匹配带扩展名的可执行文件。
+        std::fs::write(dir2.path().join("mihomo.exe"), b"exe").unwrap();
+        assert_eq!(
+            find_in_path_env(
+                Path::new("mihomo"),
+                Some(&path_env),
+                Some(std::ffi::OsStr::new(".com;.exe")),
+                true,
+            ),
+            Some(dir2.path().join("mihomo.exe"))
+        );
+        assert_eq!(
+            find_in_path_env(Path::new("mihomo"), None, None, false),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_exe_file_finds_bare_path_command() {
+        let root = tempfile::tempdir().unwrap();
+        let bare = if cfg!(windows) { "cmd" } else { "sh" };
+        let mut cfg = Config {
+            root: root.path().into(),
+            data: crate::config::defaults(),
+            source: None,
+        };
+        cfg.data["clash"]["exe"] = json!(bare);
+        let found = resolve_exe_file(&cfg).expect("PATH 中的裸命令应解析到文件");
+        assert!(found.is_file());
+
+        cfg.data["clash"]["exe"] = json!("cnodes-nonexistent-core-xyz");
+        assert!(resolve_exe_file(&cfg).is_none());
     }
 }

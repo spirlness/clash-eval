@@ -387,37 +387,21 @@ fn yaml11_ambiguous(text: &str) -> bool {
     }
     match text.len() {
         0 => return true,
-        1 => {
-            if matches!(text.as_bytes()[0], b'y' | b'Y' | b'n' | b'N' | b'~') {
-                return true;
-            }
+        1 if matches!(text.as_bytes()[0], b'y' | b'Y' | b'n' | b'N' | b'~') => return true,
+        2 if text.eq_ignore_ascii_case("no") || text.eq_ignore_ascii_case("on") => return true,
+        3 if text.eq_ignore_ascii_case("yes") || text.eq_ignore_ascii_case("off") => return true,
+        4 if text.eq_ignore_ascii_case("true")
+            || text.eq_ignore_ascii_case("null")
+            || text.eq_ignore_ascii_case(".inf")
+            || text.eq_ignore_ascii_case(".nan") =>
+        {
+            return true;
         }
-        2 => {
-            if text.eq_ignore_ascii_case("no") || text.eq_ignore_ascii_case("on") {
-                return true;
-            }
-        }
-        3 => {
-            if text.eq_ignore_ascii_case("yes") || text.eq_ignore_ascii_case("off") {
-                return true;
-            }
-        }
-        4 => {
-            if text.eq_ignore_ascii_case("true")
-                || text.eq_ignore_ascii_case("null")
-                || text.eq_ignore_ascii_case(".inf")
-                || text.eq_ignore_ascii_case(".nan")
-            {
-                return true;
-            }
-        }
-        5 => {
-            if text.eq_ignore_ascii_case("false")
-                || text.eq_ignore_ascii_case("+.inf")
-                || text.eq_ignore_ascii_case("-.inf")
-            {
-                return true;
-            }
+        5 if text.eq_ignore_ascii_case("false")
+            || text.eq_ignore_ascii_case("+.inf")
+            || text.eq_ignore_ascii_case("-.inf") =>
+        {
+            return true;
         }
         _ => {}
     }

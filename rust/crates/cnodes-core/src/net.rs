@@ -221,6 +221,7 @@ pub(crate) fn tcp_probe_batch<'a>(
     dns: &DnsCache,
     workers: usize,
     on_done: &(impl Fn() + Sync),
+    cancelled: &(impl Fn() -> bool + Sync),
 ) -> Vec<(&'a str, TcpProbe)> {
     if todo.is_empty() {
         return Vec::new();
@@ -236,6 +237,9 @@ pub(crate) fn tcp_probe_batch<'a>(
             let mut uncached_domains: Vec<(usize, String, u16)> = Vec::new();
 
             for (idx, (_, node)) in todo.iter().enumerate() {
+                if cancelled() {
+                    break;
+                }
                 let host = node
                     .get("server")
                     .map(util::value_string)
@@ -259,9 +263,12 @@ pub(crate) fn tcp_probe_batch<'a>(
                 }
             }
 
-            if !uncached_domains.is_empty() {
+            if !uncached_domains.is_empty() && !cancelled() {
                 let cache = dns.lock().ok();
                 for (idx, host, port) in uncached_domains {
+                    if cancelled() {
+                        break;
+                    }
                     if let Some(cached) = cache.as_ref().and_then(|map| map.get(&host)) {
                         match cached {
                             Some(ip)
@@ -277,10 +284,13 @@ pub(crate) fn tcp_probe_batch<'a>(
                 }
             }
 
-            if !pending_hosts.is_empty() {
+            if !pending_hosts.is_empty() && !cancelled() {
                 let unique: Vec<(String, Vec<(usize, u16)>)> = pending_hosts.into_iter().collect();
                 let resolve_threads = workers.clamp(1, 128).min(unique.len());
                 let resolve_one = |(host, ports): &(String, Vec<(usize, u16)>)| {
+                    if cancelled() {
+                        return Vec::new();
+                    }
                     let started = Instant::now();
                     let first_port = ports[0].1;
                     let ip = (host.as_str(), first_port).to_socket_addrs().ok().and_then(
@@ -300,6 +310,9 @@ pub(crate) fn tcp_probe_batch<'a>(
                         .unwrap_or(ip);
                     let mut timings = Vec::with_capacity(ports.len());
                     for (pos, &(idx, port)) in ports.iter().enumerate() {
+                        if cancelled() {
+                            break;
+                        }
                         let valid = resolved_ip.filter(|addr| {
                             crate::parsing::public_endpoint((*addr).into()) && port != 0
                         });
@@ -335,6 +348,7 @@ pub(crate) fn tcp_probe_batch<'a>(
             workers,
             outbound.as_ref(),
             on_done,
+            cancelled,
         );
         (resolver.join().expect("TCP 解析线程异常"), connections)
     });
@@ -362,6 +376,7 @@ fn connect_batch(
     workers: usize,
     outbound: Option<&crate::bypass::OutboundBind>,
     on_done: &(impl Fn() + Sync),
+    cancelled: &(impl Fn() -> bool + Sync),
 ) -> Vec<(Option<(String, i64)>, Duration)> {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{WSAPoll, POLLERR, POLLOUT, WSAPOLLFD};
@@ -430,10 +445,25 @@ fn connect_batch(
     };
 
     loop {
+        if cancelled() {
+            break;
+        }
         while inflight.len() < max_inflight {
+            if cancelled() {
+                break;
+            }
             // Never wait for DNS while a socket has a live timeout.
             let next = if inflight.is_empty() {
-                ready_targets.recv().ok()
+                match ready_targets.recv_timeout(Duration::from_millis(25)) {
+                    Ok(item) => Some(item),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if cancelled() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                }
             } else {
                 ready_targets.try_recv().ok()
             };
@@ -472,7 +502,7 @@ fn connect_batch(
                 StartOutcome::Failed => finish(&mut out, idx, target, None, total_started),
             }
         }
-        if inflight.is_empty() {
+        if cancelled() || inflight.is_empty() {
             break;
         }
         fds.clear();
@@ -482,11 +512,17 @@ fn connect_batch(
             revents: 0,
         }));
         let ready = unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, 25) };
+        if cancelled() {
+            break;
+        }
         if ready < 0 {
             std::thread::sleep(Duration::from_millis(5));
         }
 
         for pos in (0..inflight.len()).rev() {
+            if cancelled() {
+                break;
+            }
             let revents = if ready >= 0 { fds[pos].revents } else { 0 };
             let timed_out = inflight[pos].attempt_started.elapsed() >= timeout;
             if revents == 0 && !timed_out {
@@ -564,6 +600,7 @@ fn connect_batch(
     workers: usize,
     outbound: Option<&crate::bypass::OutboundBind>,
     on_done: &(impl Fn() + Sync),
+    cancelled: &(impl Fn() -> bool + Sync),
 ) -> Vec<(Option<(String, i64)>, Duration)> {
     use std::sync::Mutex;
 
@@ -575,10 +612,29 @@ fn connect_batch(
             let rx_ref = &rx;
             let out_ref = &out;
             scope.spawn(move || loop {
-                let job = rx_ref.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                let Ok((idx, addr)) = job else { break };
+                if cancelled() {
+                    break;
+                }
+                let next = {
+                    let guard = rx_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    if cancelled() {
+                        break;
+                    }
+                    guard.recv_timeout(Duration::from_millis(25))
+                };
+                let (idx, addr) = match next {
+                    Ok(item) => item,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                if cancelled() {
+                    break;
+                }
                 let started = Instant::now();
-                let res = connect_twice_with_bind(addr, timeout, outbound);
+                let res = connect_twice_with_bind(addr, timeout, outbound, cancelled);
+                if cancelled() {
+                    break;
+                }
                 out_ref.lock().unwrap_or_else(|e| e.into_inner())[idx] = (res, started.elapsed());
                 on_done();
             });
@@ -640,17 +696,21 @@ fn lookup_target(node: &Node, dns: &DnsCache) -> Option<SocketAddrV4> {
 
 fn connect_twice(target: SocketAddrV4, timeout: Duration) -> Option<(String, i64)> {
     let outbound = crate::bypass::active_outbound();
-    connect_twice_with_bind(target, timeout, outbound.as_ref())
+    connect_twice_with_bind(target, timeout, outbound.as_ref(), &|| false)
 }
 
 fn connect_twice_with_bind(
     target: SocketAddrV4,
     timeout: Duration,
     bind: Option<&crate::bypass::OutboundBind>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Option<(String, i64)> {
     let timeout = non_zero(timeout);
     // 首次失败直接短路，避免对不可达端口再等一次完整超时。
     connect_twice_with(|| {
+        if cancelled() {
+            return None;
+        }
         let start = Instant::now();
         connect_stream_v4(target, timeout, bind)
             .ok()
@@ -1073,9 +1133,17 @@ mod tests {
             tx.send((0, address)).unwrap();
             progress.recv_timeout(Duration::from_secs(3)).unwrap();
         });
-        let results = connect_batch(2, rx, Duration::from_millis(500), 2, None, &|| {
-            done.send(()).unwrap();
-        });
+        let results = connect_batch(
+            2,
+            rx,
+            Duration::from_millis(500),
+            2,
+            None,
+            &|| {
+                done.send(()).unwrap();
+            },
+            &|| false,
+        );
         resolver.join().unwrap();
         assert!(results.iter().all(|(result, _)| result.is_some()));
     }
@@ -1116,9 +1184,17 @@ mod tests {
         tx.send((2, endpoints[1].unwrap())).unwrap();
         tx.send((0, endpoints[0].unwrap())).unwrap();
         drop(tx);
-        let results = connect_batch(3, rx, Duration::from_millis(250), 8, None, &|| {
-            done.fetch_add(1, Ordering::SeqCst);
-        });
+        let results = connect_batch(
+            3,
+            rx,
+            Duration::from_millis(250),
+            8,
+            None,
+            &|| {
+                done.fetch_add(1, Ordering::SeqCst);
+            },
+            &|| false,
+        );
         assert_eq!(done.load(Ordering::SeqCst), 2);
         assert!(results[0].0.is_some());
         assert_eq!(results[1], (None, Duration::ZERO));
@@ -1168,9 +1244,16 @@ mod tests {
         }
 
         let done = AtomicUsize::new(0);
-        let out = tcp_probe_batch(&todo, Duration::from_millis(50), &dns, 4, &|| {
-            done.fetch_add(1, Ordering::SeqCst);
-        });
+        let out = tcp_probe_batch(
+            &todo,
+            Duration::from_millis(50),
+            &dns,
+            4,
+            &|| {
+                done.fetch_add(1, Ordering::SeqCst);
+            },
+            &|| false,
+        );
         assert_eq!(out.len(), todo.len());
         assert_eq!(done.load(Ordering::SeqCst), todo.len());
         for (i, (key, probe)) in out.iter().enumerate() {
@@ -1180,6 +1263,86 @@ mod tests {
         // 重复域名仅写入一次缓存，第二个端口不重复累计解析耗时。
         assert!(dns.lock().unwrap().contains_key("nonexistent-a.invalid"));
         assert_eq!(out[6].1.resolve_time, Duration::ZERO);
+    }
+
+    #[test]
+    fn tcp_probe_batch_aborts_promptly_when_cancelled() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let node: Node = serde_json::json!({"server": "uncached.invalid", "port": 443})
+            .as_object()
+            .unwrap()
+            .clone();
+        let todo = vec![("k0", &node), ("k1", &node)];
+        let dns = DnsCache::default();
+        let done = AtomicUsize::new(0);
+        let cancelled = AtomicBool::new(true);
+
+        let out = tcp_probe_batch(
+            &todo,
+            Duration::from_millis(200),
+            &dns,
+            4,
+            &|| {
+                done.fetch_add(1, Ordering::SeqCst);
+            },
+            &|| cancelled.load(Ordering::SeqCst),
+        );
+        assert_eq!(out.len(), todo.len());
+        assert_eq!(done.load(Ordering::SeqCst), 0);
+        assert!(!dns.lock().unwrap().contains_key("uncached.invalid"));
+        assert!(out.iter().all(|(_, probe)| probe.connected.is_none()));
+    }
+
+    #[test]
+    fn connect_batch_stops_probing_remaining_targets_when_cancelled() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let accept_thread = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => drop(stream),
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let addr = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, live_port);
+        let (tx, rx) = std::sync::mpsc::channel();
+        for idx in 0..3 {
+            tx.send((idx, addr)).unwrap();
+        }
+        drop(tx);
+
+        let done = AtomicUsize::new(0);
+        let cancelled = AtomicBool::new(false);
+        let results = connect_batch(
+            3,
+            rx,
+            Duration::from_millis(250),
+            1,
+            None,
+            &|| {
+                done.fetch_add(1, Ordering::SeqCst);
+                cancelled.store(true, Ordering::SeqCst);
+            },
+            &|| cancelled.load(Ordering::SeqCst),
+        );
+        stop.store(true, Ordering::SeqCst);
+        accept_thread.join().unwrap();
+
+        assert_eq!(done.load(Ordering::SeqCst), 1);
+        assert_eq!(results.iter().filter(|(r, _)| r.is_some()).count(), 1);
     }
 
     #[test]

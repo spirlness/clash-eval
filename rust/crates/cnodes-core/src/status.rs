@@ -445,12 +445,8 @@ pub fn doctor(cfg: &Config) -> Result<()> {
         }
     };
     check("配置文件", cfg.source.is_some());
-    for key in [
-        "clash.exe",
-        "clash.subscription",
-        "clash.profile",
-        "clash.runtime",
-    ] {
+    check("clash.exe", crate::core::resolve_exe_file(cfg).is_some());
+    for key in ["clash.subscription", "clash.profile", "clash.runtime"] {
         check(key, cfg.path(key, None)?.is_file());
     }
     check(

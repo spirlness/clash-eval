@@ -14,7 +14,7 @@ proxypool 类项目即使已经做过测活，也只当作**预筛选建议**，
 | `yy1588133/proxy-pool` | `v2ray.txt` | `yy1588_uri` | URI/base64 产物，与 YAML 互补 |
 | `chengaopan/AutoMergePublicNodes` | `list.yml` | `chengaopan` | 自动合并公开节点 |
 | `Mahdibland/V2RayAggregator` | `sub/sub_merge_yaml.yml` | `mahdi` | 聚合 YAML |
-| `Mahdibland/V2RayAggregator` | `sub/sub_merge.txt` | `mahdi` | 同名 URI 源，下载时分配独立文件名 |
+| `Mahdibland/V2RayAggregator` | `sub/sub_merge.txt` | `mahdi_uri` | URI 产物，与 YAML 互补 |
 | `peasoft/NoMoreWalls` | `list.yml` | `peasoft` | 聚合 YAML |
 | `anaer/Sub` | `clash.yaml` | `anaer` | 聚合 YAML |
 | `ermaozi/get_subscribe` | `subscribe/clash.yml` | `ermaozi` | 聚合 YAML |

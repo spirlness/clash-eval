@@ -50,7 +50,7 @@ impl Checkpoint {
             run.file("pool-stats.json"),
             run.file("new.json"),
             cfg.path("clash.subscription", None)?,
-            cfg.path("clash.exe", None)?,
+            crate::core::resolve_exe_file(cfg).context("检查点输入不可读：未找到 clash.exe")?,
             std::env::current_exe()?,
         ];
         if self.scanned {

@@ -1,4 +1,8 @@
 use super::*;
+
+const CF_TRACE_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
+const IPAPI_EXIT_URL: &str = "http://ip-api.com/json/?fields=countryCode,city,query,isp";
+
 struct ExitInfo {
     exit: Value,
     /// `None` 表示不写 `_exit_city`（Cloudflare 分支）。
@@ -7,60 +11,127 @@ struct ExitInfo {
     isp: Value,
 }
 
-fn probe_exit(client: &reqwest::blocking::Client) -> Result<ExitInfo> {
-    let text = client
-        .get("https://www.cloudflare.com/cdn-cgi/trace")
-        .timeout(Duration::from_secs(10))
-        .send()?
-        .text()?;
-    let mut loc: Option<String> = None;
-    let mut ip: Option<String> = None;
-    for line in text.lines() {
-        if let Some((key, value)) = line.split_once('=') {
-            match key {
-                "loc" => loc = Some(value.to_string()),
-                "ip" => ip = Some(value.to_string()),
-                _ => {}
-            }
+fn valid_exit_cc(cc: &str) -> bool {
+    cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_uppercase()) && cc != "XX"
+}
+
+fn sleep_cancellable(total: Duration, cancelled: &dyn Fn() -> bool) -> bool {
+    let deadline = Instant::now() + total;
+    loop {
+        if cancelled() {
+            return true;
         }
-    }
-    match loc {
-        Some(loc) if !loc.is_empty() => Ok(ExitInfo {
-            exit: Value::String(loc),
-            city: None,
-            ip: ip.map(Value::String).unwrap_or(Value::Null),
-            isp: Value::String("cloudflare".to_string()),
-        }),
-        _ => {
-            let value = ipapi_exit(client)?;
-            let map = value
-                .as_object()
-                .cloned()
-                .ok_or_else(|| anyhow!("ip-api 返回格式错误"))?;
-            Ok(ExitInfo {
-                exit: map.get("countryCode").cloned().unwrap_or(Value::Null),
-                city: Some(map.get("city").cloned().unwrap_or(Value::Null)),
-                ip: map.get("query").cloned().unwrap_or(Value::Null),
-                isp: map.get("isp").cloned().unwrap_or(Value::Null),
-            })
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
         }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
     }
 }
 
-fn ipapi_exit(client: &reqwest::blocking::Client) -> Result<Value> {
-    let url = "http://ip-api.com/json/?fields=countryCode,city,query,isp";
+fn probe_exit(
+    client: &reqwest::blocking::Client,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ExitInfo> {
+    probe_exit_with_urls(
+        client,
+        CF_TRACE_URL,
+        IPAPI_EXIT_URL,
+        Duration::from_millis(800),
+        cancelled,
+    )
+}
+
+fn probe_exit_with_urls(
+    client: &reqwest::blocking::Client,
+    cf_url: &str,
+    ipapi_url: &str,
+    retry_delay: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ExitInfo> {
+    // 保留 send() 立即失败：代理 CONNECT 报错（含回放夹具 502）不回退 ip-api，
+    // 避免破坏 replay.cjs 的请求数契约并防止死节点额外等待。
+    let resp = client.get(cf_url).timeout(Duration::from_secs(10)).send()?;
+    if resp.status().is_success() {
+        if let Ok(text) = resp.text() {
+            let mut loc: Option<String> = None;
+            let mut ip: Option<String> = None;
+            for line in text.lines() {
+                if let Some((key, value)) = line.split_once('=') {
+                    let trimmed = value.trim();
+                    match key.trim() {
+                        "loc" => loc = Some(trimmed.to_string()),
+                        "ip" => ip = Some(trimmed.to_string()),
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(cc) = loc
+                .map(|v| v.to_ascii_uppercase())
+                .filter(|v| valid_exit_cc(v))
+            {
+                return Ok(ExitInfo {
+                    exit: Value::String(cc),
+                    city: None,
+                    ip: ip
+                        .filter(|s| !s.is_empty())
+                        .map(Value::String)
+                        .unwrap_or(Value::Null),
+                    isp: Value::String("cloudflare".to_string()),
+                });
+            }
+        }
+    }
+    if cancelled() {
+        bail!("已中断");
+    }
+    ipapi_exit_with_url(client, ipapi_url, retry_delay, cancelled)
+}
+
+fn ipapi_exit_with_url(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    retry_delay: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ExitInfo> {
     for attempt in 0..2u64 {
+        if cancelled() {
+            bail!("已中断");
+        }
         // 本 workspace 的 reqwest 未启用 json feature，手动解析响应文本。
         let parsed = client
             .get(url)
             .timeout(Duration::from_secs(8))
             .send()
+            .and_then(|resp| resp.error_for_status())
             .and_then(|resp| resp.text())
             .map_err(anyhow::Error::from)
-            .and_then(|text| serde_json::from_str::<Value>(&text).map_err(anyhow::Error::from));
+            .and_then(|text| serde_json::from_str::<Value>(&text).map_err(anyhow::Error::from))
+            .and_then(|value| {
+                let map = value
+                    .as_object()
+                    .cloned()
+                    .ok_or_else(|| anyhow!("ip-api 返回格式错误"))?;
+                let cc = map
+                    .get("countryCode")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .filter(|s| valid_exit_cc(s))
+                    .ok_or_else(|| anyhow!("ip-api 未返回有效 countryCode"))?;
+                Ok(ExitInfo {
+                    exit: Value::String(cc),
+                    city: Some(map.get("city").cloned().unwrap_or(Value::Null)),
+                    ip: map.get("query").cloned().unwrap_or(Value::Null),
+                    isp: map.get("isp").cloned().unwrap_or(Value::Null),
+                })
+            });
         match parsed {
-            Ok(value) => return Ok(value),
-            Err(_) if attempt == 0 => std::thread::sleep(Duration::from_millis(800)),
+            Ok(info) => return Ok(info),
+            Err(_) if attempt == 0 => {
+                if sleep_cancellable(retry_delay, cancelled) {
+                    bail!("已中断");
+                }
+            }
             Err(err) => return Err(err.context("出口查询重试失败")),
         }
     }
@@ -118,7 +189,7 @@ pub(super) fn overlap(
             let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
             let Ok(name) = job else { return Ok(()) };
             tun.ensure_active()?;
-            let result = direct_probe(cores, &route, &clients[index], index, &name)?;
+            let result = direct_probe(cores, &route, &clients[index], index, &name, tun)?;
             results
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -173,10 +244,14 @@ fn direct_probe(
     worker: &crate::workers::DirectWorkerClient,
     index: usize,
     name: &str,
+    tun: &crate::tun::TunGuard,
 ) -> Result<Result<ExitInfo>> {
     cores.ensure_primary_running(&direct.control)?;
     worker.select(direct.username(name)?)?;
-    let result = cores.stats.request(|| probe_exit(worker.client()));
+    let result = cores
+        .stats
+        .request(|| probe_exit(worker.client(), &|| tun.cancelled()));
+    tun.ensure_active()?;
     cores.ensure_primary_running(&direct.control)?;
     cores.stats.mark_direct_worker(index);
     Ok(result)
@@ -238,7 +313,7 @@ pub(super) fn probe_exits(
                     workers,
                     || {
                         tun.ensure_active()?;
-                        std::thread::sleep(Duration::from_secs(2));
+                        sleep_cancellable(Duration::from_secs(2), &|| tun.cancelled());
                         tun.ensure_active()
                     },
                     |width, items, label| {
@@ -280,7 +355,7 @@ pub(super) fn probe_exits(
         clients.len(),
         || {
             tun.ensure_active()?;
-            std::thread::sleep(Duration::from_secs(2));
+            sleep_cancellable(Duration::from_secs(2), &|| tun.cancelled());
             tun.ensure_active()
         },
         |width, items, label| exit_pass(cores, tun, &clients, width, items, label),
@@ -334,8 +409,7 @@ pub(super) fn exit_burst(missing: usize, total: usize) -> bool {
     missing >= 3 && missing >= total.div_ceil(3)
 }
 pub(super) fn unknown_exit(node: &Node) -> bool {
-    nstr(node, "_exit")
-        .is_none_or(|cc| cc.len() != 2 || !cc.bytes().all(|b| b.is_ascii_uppercase()))
+    nstr(node, "_exit").is_none_or(|cc| !valid_exit_cc(cc))
 }
 fn exit_pass(
     cores: &CorePool,
@@ -370,7 +444,10 @@ fn exit_pass(
                 return Ok(());
             }
             tun.ensure_active()?;
-            let result = cores.stats.request(|| probe_exit(client));
+            let result = cores
+                .stats
+                .request(|| probe_exit(client, &|| tun.cancelled()));
+            tun.ensure_active()?;
             if !cores.completed(lane)? {
                 pending.lock().unwrap_or_else(|e| e.into_inner()).push(node);
                 return Ok(());
@@ -403,7 +480,7 @@ fn exit_pass_direct(
             tun.ensure_active()?;
             let next = pending.lock().unwrap_or_else(|err| err.into_inner()).pop();
             let Some(node) = next else { return Ok(()) };
-            let result = direct_probe(cores, direct, worker, index, &node_name(node))?;
+            let result = direct_probe(cores, direct, worker, index, &node_name(node), tun)?;
             probe_node_exit(node, result);
             progress.tick();
         }
@@ -442,6 +519,44 @@ fn probe_node_exit(node: &mut Node, result: Result<ExitInfo>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn local_client() -> reqwest::blocking::Client {
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+    }
+
+    fn spawn_responder(
+        responses: Vec<(u16, String)>,
+    ) -> (String, Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let addr = server.server_addr().to_ip().unwrap();
+        let url = format!("http://{addr}/probe");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let server_bg = Arc::clone(&server);
+        let handle = std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok(req) = server_bg.recv() else { break };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let resp = tiny_http::Response::from_string(body)
+                    .with_status_code(tiny_http::StatusCode(status));
+                let _ = req.respond(resp);
+            }
+        });
+        (url, hits, handle)
+    }
+
+    fn unused_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}/trace")
+    }
+
     #[test]
     fn retries_only_unresolved_and_stops_on_success() {
         for (missing, width, passes) in [(0, 0, 0), (2, 4, 1), (4, 2, 2)] {
@@ -494,5 +609,162 @@ mod tests {
         assert_eq!(popped, vec![1200, 500, 100]);
         let original: Vec<i64> = nodes.iter().map(|n| n["_best"].as_i64().unwrap()).collect();
         assert_eq!(original, vec![100, 500, 1200]);
+    }
+
+    #[test]
+    fn unknown_exit_rejects_xx_and_t1() {
+        for bad in [None, Some(""), Some("XX"), Some("T1"), Some("jp")] {
+            let mut node = Node::new();
+            if let Some(cc) = bad {
+                node.insert("_exit".into(), json!(cc));
+            }
+            assert!(unknown_exit(&node), "{bad:?} 应视为未知出口");
+        }
+        for good in ["DE", "JP", "US"] {
+            let mut node = Node::new();
+            node.insert("_exit".into(), json!(good));
+            assert!(!unknown_exit(&node), "{good} 应视为有效出口");
+        }
+    }
+
+    #[test]
+    fn probe_exit_uses_cloudflare_without_calling_ipapi() {
+        let client = local_client();
+        let (cf_url, cf_hits, cf_h) = spawn_responder(vec![(200, "ip=1.2.3.4\nloc=JP\n".into())]);
+        let ipapi_url = unused_url();
+        let info = probe_exit_with_urls(
+            &client,
+            &cf_url,
+            &ipapi_url,
+            Duration::from_millis(10),
+            &|| false,
+        )
+        .unwrap();
+        cf_h.join().unwrap();
+        assert_eq!(cf_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(info.exit, json!("JP"));
+        assert!(info.city.is_none());
+        assert_eq!(info.ip, json!("1.2.3.4"));
+        assert_eq!(info.isp, json!("cloudflare"));
+    }
+
+    #[test]
+    fn probe_exit_falls_back_to_ipapi_on_invalid_loc_and_cf_http_error() {
+        let client = local_client();
+        let valid_ipapi = json!({
+            "countryCode": "SG",
+            "city": "Singapore",
+            "query": "5.6.7.8",
+            "isp": "ExampleNet"
+        })
+        .to_string();
+
+        for (status, body) in [
+            (200, "ip=1.2.3.4\nloc=T1\n".to_string()),
+            (200, "ip=1.2.3.4\nloc=XX\n".to_string()),
+            (403, "forbidden".to_string()),
+            (503, "unavailable".to_string()),
+        ] {
+            let (cf_url, cf_hits, cf_h) = spawn_responder(vec![(status, body)]);
+            let (ipapi_url, ipapi_hits, ipapi_h) =
+                spawn_responder(vec![(200, valid_ipapi.clone())]);
+            let info = probe_exit_with_urls(
+                &client,
+                &cf_url,
+                &ipapi_url,
+                Duration::from_millis(10),
+                &|| false,
+            )
+            .unwrap();
+            cf_h.join().unwrap();
+            ipapi_h.join().unwrap();
+            assert_eq!(cf_hits.load(Ordering::SeqCst), 1);
+            assert_eq!(ipapi_hits.load(Ordering::SeqCst), 1);
+            assert_eq!(info.exit, json!("SG"));
+            assert_eq!(info.city, Some(json!("Singapore")));
+            assert_eq!(info.ip, json!("5.6.7.8"));
+            assert_eq!(info.isp, json!("ExampleNet"));
+        }
+    }
+
+    #[test]
+    fn probe_exit_fast_fails_on_transport_error_without_calling_ipapi() {
+        let client = local_client();
+        let cf_url = unused_url();
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let addr = server.server_addr().to_ip().unwrap();
+        let ipapi_url = format!("http://{addr}/json");
+        let ipapi_hits = Arc::new(AtomicUsize::new(0));
+        let ipapi_hits_bg = Arc::clone(&ipapi_hits);
+        let server_bg = Arc::clone(&server);
+        let handle = std::thread::spawn(move || {
+            if server_bg.recv().is_ok() {
+                ipapi_hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let err = probe_exit_with_urls(
+            &client,
+            &cf_url,
+            &ipapi_url,
+            Duration::from_millis(10),
+            &|| false,
+        );
+        assert!(err.is_err());
+        server.unblock();
+        handle.join().unwrap();
+        assert_eq!(ipapi_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn probe_exit_rejects_ipapi_failure_payload() {
+        let client = local_client();
+        let fail_body = json!({"status": "fail", "message": "reserved range"}).to_string();
+        let (cf_url, _, cf_h) = spawn_responder(vec![(200, "loc=XX\n".into())]);
+        let (ipapi_url, ipapi_hits, ipapi_h) =
+            spawn_responder(vec![(200, fail_body.clone()), (200, fail_body)]);
+        let err = probe_exit_with_urls(
+            &client,
+            &cf_url,
+            &ipapi_url,
+            Duration::from_millis(10),
+            &|| false,
+        );
+        cf_h.join().unwrap();
+        ipapi_h.join().unwrap();
+        assert!(err.is_err());
+        assert_eq!(ipapi_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn probe_exit_cancelled_fallback_returns_without_waiting_retry_delay() {
+        let client = local_client();
+        let cancelled = AtomicBool::new(false);
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let addr = server.server_addr().to_ip().unwrap();
+        let cf_url = format!("http://{addr}/trace");
+        let cancelled_bg = &cancelled;
+        let ipapi_url = unused_url();
+        let started = Instant::now();
+        let err = std::thread::scope(|scope| {
+            let server_bg = Arc::clone(&server);
+            let h = scope.spawn(move || {
+                if let Ok(req) = server_bg.recv() {
+                    cancelled_bg.store(true, Ordering::SeqCst);
+                    let _ = req.respond(tiny_http::Response::from_string("loc=XX\n"));
+                }
+            });
+            let res = probe_exit_with_urls(
+                &client,
+                &cf_url,
+                &ipapi_url,
+                Duration::from_secs(5),
+                &|| cancelled.load(Ordering::SeqCst),
+            );
+            h.join().unwrap();
+            res
+        });
+        assert!(err.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

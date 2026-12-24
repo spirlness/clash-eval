@@ -471,4 +471,38 @@ mod tests {
         assert!(cp.valid(&cfg, &run).is_err());
         Ok(())
     }
+
+    #[test]
+    fn checkpoint_accepts_bare_path_clash_exe() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut cfg = Config {
+            root: root.path().to_owned(),
+            source: None,
+            data: crate::config::defaults(),
+        };
+        cfg.data["clash"]["exe"] = if cfg!(windows) { "cmd" } else { "sh" }.into();
+        cfg.data["clash"]["subscription"] = "sub".into();
+        for f in ["sub", "sources"] {
+            fs::write(cfg.root.join(f), b"fixture")?
+        }
+        let run = state::new_run(&cfg, None)?;
+        for f in ["pool.json", "pool-stats.json", "new.json", "sources.txt"] {
+            fs::write(run.file(f), b"[]")?
+        }
+        let mut cp = Checkpoint {
+            throughput: false,
+            mode: Mode::Daily,
+            preview: true,
+            apply: false,
+            source: cfg.root.join("sources"),
+            scanned: false,
+            version: checkpoint::VERSION,
+            fingerprint: String::new(),
+            created: chrono::Utc::now().timestamp(),
+            bypass: None,
+        };
+        cp.save(&cfg, &run)?;
+        Checkpoint::load(&run)?.valid(&cfg, &run)?;
+        Ok(())
+    }
 }

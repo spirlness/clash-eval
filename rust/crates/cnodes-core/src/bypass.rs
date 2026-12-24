@@ -332,11 +332,12 @@ pub fn bind_socket_v4(sock: &Socket, target: SocketAddrV4, bind: &OutboundBind) 
 
 /// 为进程规则旁路准备独立命名的临时内核可执行文件（例如 `coretest/cnodes-mihomo.exe`）。
 pub fn stage_distinct_core_binary(cfg: &Config) -> Result<PathBuf> {
-    let source =
-        crate::core::resolve_exe_path(cfg).ok_or_else(|| anyhow::anyhow!("未配置 clash.exe"))?;
-    if !source.is_file() {
-        bail!("未找到内核可执行文件：{}", source.display());
-    }
+    let source = crate::core::resolve_exe_file(cfg).ok_or_else(|| {
+        match crate::core::resolve_exe_path(cfg) {
+            Some(path) => anyhow::anyhow!("未找到内核可执行文件：{}", path.display()),
+            None => anyhow::anyhow!("未配置 clash.exe"),
+        }
+    })?;
     let coretest = cfg.path("paths.coretest", Some("coretest"))?;
     std::fs::create_dir_all(&coretest)?;
     let alias_name = if cfg!(windows) {
@@ -835,5 +836,20 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
         let bind = resolve_outbound_bind(&cfg).unwrap();
         assert_eq!(bind.interface_name, "WLAN");
         assert_eq!(bind.ipv4, Some(Ipv4Addr::new(192, 168, 50, 10)));
+    }
+
+    #[test]
+    fn stage_distinct_core_binary_resolves_bare_path_command() {
+        let root = tempfile::tempdir().unwrap();
+        let mut data = config::defaults();
+        data["clash"]["exe"] = json!(if cfg!(windows) { "cmd" } else { "sh" });
+        let cfg = Config {
+            data,
+            source: None,
+            root: root.path().into(),
+        };
+        let alias = stage_distinct_core_binary(&cfg).unwrap();
+        assert!(alias.is_file());
+        assert!(alias.starts_with(root.path().join("coretest")));
     }
 }
