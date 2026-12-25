@@ -21,6 +21,21 @@ pub(crate) struct BatchFailure {
     pub skipped: usize,
     outage: bool,
 }
+
+impl BatchFailure {
+    pub(crate) fn is_outage(&self) -> bool {
+        self.outage
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(failed: usize, skipped: usize, outage: bool) -> Self {
+        Self {
+            failed,
+            skipped,
+            outage,
+        }
+    }
+}
 impl std::fmt::Display for BatchFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.failed == 0 {

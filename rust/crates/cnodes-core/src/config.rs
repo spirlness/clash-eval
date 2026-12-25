@@ -16,7 +16,11 @@ use crate::util::load_yaml;
 const DEFAULTS_JSON: &str = r#"{
   "ops": {
     "max_age_hours": 30,
-    "task_prefix": "cnodes"
+    "task_prefix": "cnodes",
+    "auto_prune": false,
+    "keep_runs": 20,
+    "keep_generations": 5,
+    "keep_backups": 20
   },
   "paths": {
     "data": "data",
@@ -56,6 +60,8 @@ const DEFAULTS_JSON: &str = r#"{
   "fetch": {
     "backoff": false,
     "outage_guard": false,
+    "outage_retries": 0,
+    "outage_retry_delay_secs": 30,
     "total_timeout_ms": 0,
     "workers": 6,
     "timeout": 15,
@@ -376,10 +382,11 @@ impl Config {
         )?)
     }
 
-    /// 显式关闭订阅下载退避、故障熔断与共享超时，强制完整尝试所有源。
+    /// 显式关闭订阅下载退避、故障熔断、断网重试与共享超时，强制完整尝试所有源。
     pub fn disable_fetch_guards(&mut self) {
         self.data["fetch"]["backoff"] = false.into();
         self.data["fetch"]["outage_guard"] = false.into();
+        self.data["fetch"]["outage_retries"] = 0.into();
         self.data["fetch"]["total_timeout_ms"] = 0.into();
     }
 }
@@ -451,11 +458,22 @@ pub fn validate(cfg: &Config) -> Result<()> {
         ("scan.handshake_workers", 512),
         ("scan.refine_workers", 512),
         ("fetch.workers", 128),
+        ("fetch.outage_retry_delay_secs", 600),
         ("ops.max_age_hours", 876000),
         ("scan.delay_timeout", 3600000),
     ] {
         if !(1..=max).contains(&cfg.get_i64(key, 0)) {
             bail!("{key} 应在 1 到 {max} 之间")
+        }
+    }
+    for (key, max) in [
+        ("fetch.outage_retries", 10),
+        ("ops.keep_runs", 1000),
+        ("ops.keep_generations", 100),
+        ("ops.keep_backups", 1000),
+    ] {
+        if !(0..=max).contains(&cfg.get_i64(key, -1)) {
+            bail!("{key} 应在 0 到 {max} 之间")
         }
     }
     let limits = cfg.concurrency()?;
@@ -581,9 +599,52 @@ fn fetch_total_timeout_ms_rejects_negative_and_overflow_and_guards_reset() {
     let mut cfg = base();
     cfg.data["fetch"]["backoff"] = serde_json::json!(true);
     cfg.data["fetch"]["outage_guard"] = serde_json::json!(true);
+    cfg.data["fetch"]["outage_retries"] = serde_json::json!(2);
     cfg.data["fetch"]["total_timeout_ms"] = serde_json::json!(1500);
     cfg.disable_fetch_guards();
     assert!(!cfg.get_bool("fetch.backoff", true));
     assert!(!cfg.get_bool("fetch.outage_guard", true));
+    assert_eq!(cfg.get_i64("fetch.outage_retries", 1), 0);
     assert_eq!(cfg.get_i64("fetch.total_timeout_ms", 1), 0);
+}
+
+#[test]
+fn auto_prune_and_outage_retry_ranges_are_validated() {
+    let base = || Config {
+        data: defaults(),
+        source: None,
+        root: ".".into(),
+    };
+    for (section, key, bad) in [
+        ("fetch", "outage_retries", -1),
+        ("fetch", "outage_retries", 11),
+        ("fetch", "outage_retry_delay_secs", 0),
+        ("fetch", "outage_retry_delay_secs", 601),
+        ("ops", "keep_runs", -1),
+        ("ops", "keep_runs", 1001),
+        ("ops", "keep_generations", -1),
+        ("ops", "keep_generations", 101),
+        ("ops", "keep_backups", -1),
+        ("ops", "keep_backups", 1001),
+    ] {
+        let mut cfg = base();
+        cfg.data[section][key] = serde_json::json!(bad);
+        assert!(validate(&cfg).is_err(), "{section}.{key}={bad} 应被拒绝");
+    }
+    for (section, key, ok) in [
+        ("fetch", "outage_retries", 0),
+        ("fetch", "outage_retries", 10),
+        ("fetch", "outage_retry_delay_secs", 1),
+        ("fetch", "outage_retry_delay_secs", 600),
+        ("ops", "keep_runs", 0),
+        ("ops", "keep_runs", 1000),
+        ("ops", "keep_generations", 0),
+        ("ops", "keep_generations", 100),
+        ("ops", "keep_backups", 0),
+        ("ops", "keep_backups", 1000),
+    ] {
+        let mut cfg = base();
+        cfg.data[section][key] = serde_json::json!(ok);
+        assert!(validate(&cfg).is_ok(), "{section}.{key}={ok} 应被允许");
+    }
 }

@@ -125,6 +125,23 @@ $expectedTimes = @($spec.times)
 if (!$expectedTimes.Count -and $spec.time) { $expectedTimes = @($spec.time) }
 if (@($tasks[$maintain.name].Triggers).Count -ne $expectedTimes.Count) {throw 'wrong-trigger-count'}
 if ((@($tasks[$maintain.name].Triggers | ForEach-Object { $_.At }) -join ',') -ne ($expectedTimes -join ',')) {throw 'wrong-trigger-times'}
+# Parameterless uninstall must recognize maintain scripts with allowed flags and reject injected flags.
+$savedMaintainText = $maintain.text
+$savedMaintainAlt = $maintain.alternate
+$savedEvents = @($events)
+$maintain.text = 'mismatch-text'
+$maintain.alternate = 'mismatch-alt'
+$tampered = $savedMaintainText -replace '--apply', '--apply & calc'
+[IO.File]::WriteAllText($maintain.path, $tampered)
+Assert-Failure uninstall '*maintain-task.cmd*'
+[IO.File]::WriteAllText($maintain.path, $savedMaintainText)
+Invoke-Management uninstall
+if ($tasks.Count -or (Test-Path $maintain.path)) {throw 'pattern-uninstall'}
+$maintain.text = $savedMaintainText
+$maintain.alternate = $savedMaintainAlt
+Invoke-Management install
+$events.Clear()
+foreach ($ev in $savedEvents) { $events.Add($ev) }
 if (!(Test-Path $spec.vbs_path)) {throw 'missing-vbs'}
 if ($tasks[$serve.name].Actions.Execute -ne 'wscript.exe' -or
     $tasks[$serve.name].Actions.Arguments -ne ('"{0}" "{1}"' -f $spec.vbs_path, $serve.path)) {

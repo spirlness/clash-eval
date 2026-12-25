@@ -18,6 +18,9 @@ function Test-ScriptMatch($actual, $item) {
             if ($norm -ceq (Normalize-Eol $legacy)) { return $true }
         }
     }
+    if ($item.script_pattern -and ($norm -cmatch $item.script_pattern)) {
+        return $true
+    }
     return $false
 }
 

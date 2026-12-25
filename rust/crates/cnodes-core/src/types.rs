@@ -101,6 +101,7 @@ pub struct MaintainArgs {
     pub apply: bool,
     pub run: Option<String>,
     pub bypass: Option<String>,
+    pub min_interval_mins: u64,
 }
 
 #[derive(Debug, Default, Clone)]

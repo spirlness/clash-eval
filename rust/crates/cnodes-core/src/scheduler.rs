@@ -13,40 +13,97 @@ use crate::util::log;
 pub const DEFAULT_PREFIX: &str = "cnodes";
 const TASK_LOG_LIMIT: u64 = 5 * 1024 * 1024;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Installed {
     pub tasks: Vec<String>,
     pub directory: PathBuf,
 }
 
-pub fn install(
-    cfg: &Config,
+#[derive(Debug, Default, Clone)]
+pub struct InstallOptions<'a> {
+    pub apply: bool,
+    pub daily_at: &'a str,
+    pub every_hours: Option<u32>,
+    pub throughput: bool,
+    pub bypass: Option<&'a str>,
+    pub min_interval_mins: u64,
+    pub config_path: Option<&'a Path>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct MaintainFlags<'a> {
     apply: bool,
-    daily_at: &str,
-    every_hours: Option<u32>,
-    config_path: Option<&Path>,
-) -> Result<Installed> {
+    throughput: bool,
+    bypass: Option<&'a str>,
+    min_interval_mins: u64,
+}
+
+impl<'a> MaintainFlags<'a> {
+    fn from_opts(opts: &'a InstallOptions<'a>, normalized_bypass: Option<&'a str>) -> Self {
+        Self {
+            apply: opts.apply,
+            throughput: opts.throughput,
+            bypass: normalized_bypass,
+            min_interval_mins: opts.min_interval_mins,
+        }
+    }
+}
+
+pub fn install(cfg: &Config, opts: &InstallOptions<'_>) -> Result<Installed> {
     ensure_windows()?;
-    let times = daily_schedule_times(daily_at, every_hours)?;
+    let times = daily_schedule_times(opts.daily_at, opts.every_hours)?;
+    let normalized_bypass = match opts.bypass {
+        Some(raw) => {
+            crate::config::validate_bypass_mode(raw)?;
+            Some(raw.trim().to_ascii_lowercase())
+        }
+        None => None,
+    };
+    if opts.min_interval_mins > 1440 {
+        bail!(
+            "--min-interval-mins 应在 0 到 1440 之间：{}",
+            opts.min_interval_mins
+        );
+    }
+    let flags = MaintainFlags::from_opts(opts, normalized_bypass.as_deref());
     let prefix = task_prefix(cfg)?;
     let dir = cfg.path("paths.data", Some("data"))?.join("ops");
     std::fs::create_dir_all(&dir)?;
 
-    manage(cfg, "install", apply, &times, config_path)?;
+    manage(cfg, "install", flags, &times, opts.config_path)?;
     let tasks = vec![format!("{prefix}-maintain"), format!("{prefix}-serve")];
-    if let Some(hours) = every_hours.filter(|_| times.len() > 1) {
+    let mut extras = Vec::new();
+    if opts.apply {
+        extras.push("含电脑下发".to_string());
+    }
+    if opts.throughput {
+        extras.push("高并发".to_string());
+    }
+    if let Some(ref mode) = normalized_bypass {
+        extras.push(format!("bypass={mode}"));
+    }
+    if opts.min_interval_mins > 0 {
+        extras.push(format!("防抖 {} 分钟", opts.min_interval_mins));
+    }
+    let suffix = if extras.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", extras.join("，"))
+    };
+    if let Some(hours) = opts.every_hours.filter(|_| times.len() > 1) {
         log(format!(
-            "已安装计划任务 {}（每日 {} 起每 {} 小时：{}）及 {}",
+            "已安装计划任务 {}（每日 {} 起每 {} 小时：{}）{}及 {}",
             tasks[0],
             times[0],
             hours,
             times.join("、"),
+            suffix,
             tasks[1]
         ));
     } else {
         log(format!(
-            "已安装计划任务 {}（每日 {}）及 {}",
-            tasks[0], times[0], tasks[1]
+            "已安装计划任务 {}（每日 {}）{}及 {}",
+            tasks[0], times[0], suffix, tasks[1]
         ));
     }
     Ok(Installed {
@@ -56,13 +113,27 @@ pub fn install(
 }
 
 pub fn uninstall(cfg: &Config) -> Result<()> {
-    manage(cfg, "uninstall", false, &[], cfg.source.as_deref())?;
+    manage(
+        cfg,
+        "uninstall",
+        MaintainFlags::default(),
+        &[],
+        cfg.source.as_deref(),
+    )?;
     log("计划任务与生成的启动脚本已卸载");
     Ok(())
 }
 
 pub fn restart_serve(cfg: &Config) -> Result<bool> {
-    match manage(cfg, "restart", false, &[], cfg.source.as_deref())?.as_str() {
+    match manage(
+        cfg,
+        "restart",
+        MaintainFlags::default(),
+        &[],
+        cfg.source.as_deref(),
+    )?
+    .as_str()
+    {
         "missing" => Ok(false),
         "started" => Ok(true),
         other => bail!("无法确认服务任务状态：{other}"),
@@ -125,7 +196,7 @@ fn normalize_task_config_path(root: &Path, config: Option<&Path>) -> Option<Path
 fn task_plan(
     cfg: &Config,
     mode: &str,
-    apply: bool,
+    flags: MaintainFlags<'_>,
     times: &[String],
     config: Option<&Path>,
 ) -> Result<String> {
@@ -139,39 +210,65 @@ fn task_plan(
     for kind in ["serve", "maintain"] {
         let log = dir.join(format!("{kind}-task.log"));
         let escaped_log = cmd_escape(&log)?;
-        let script = |flag| {
+        let script = |item_flags: MaintainFlags<'_>| {
+            let effective = if kind == "maintain" {
+                item_flags
+            } else {
+                MaintainFlags::default()
+            };
             task_script_escaped(
                 &escaped_root,
                 &escaped_cmd,
                 kind,
-                kind == "maintain" && flag,
+                effective,
                 escaped_cfg.as_deref(),
                 &escaped_log,
             )
             .replace('\n', "\r\n")
         };
+        let alternate = MaintainFlags {
+            apply: !flags.apply,
+            ..flags
+        };
         let mut legacy_texts = Vec::new();
-        for flag in [apply, !apply] {
+        for flag in [flags.apply, !flags.apply] {
             let legacy_guard =
                 silent_guard_task_script(&cfg.root, kind, kind == "maintain" && flag, config, &log)
                     .replace('\n', "\r\n");
             legacy_texts.push(legacy_guard);
             // 若旧脚本使用未转义路径或相对 --config，保留在 legacy_texts 中兼容卸载/升级。
-            let legacy_sync =
-                task_script(&cfg.root, kind, kind == "maintain" && flag, config, &log)
-                    .replace('\n', "\r\n");
-            if legacy_sync != script(flag) && !legacy_texts.contains(&legacy_sync) {
+            let legacy_sync = task_script(
+                &cfg.root,
+                kind,
+                MaintainFlags {
+                    apply: kind == "maintain" && flag,
+                    ..MaintainFlags::default()
+                },
+                config,
+                &log,
+            )
+            .replace('\n', "\r\n");
+            if legacy_sync != script(flags) && !legacy_texts.contains(&legacy_sync) {
                 legacy_texts.push(legacy_sync);
             }
         }
-        items.push(serde_json::json!({
+        let mut item = serde_json::json!({
             "name": format!("{prefix}-{kind}"),
             "kind": kind,
             "path": dir.join(format!("{kind}-task.cmd")),
-            "text": script(apply),
-            "alternate": script(!apply),
+            "text": script(flags),
+            "alternate": script(alternate),
             "legacy_texts": legacy_texts,
-        }));
+        });
+        if kind == "maintain" {
+            item["script_pattern"] = serde_json::Value::String(maintain_script_pattern(
+                &escaped_root,
+                &escaped_cmd,
+                escaped_cfg.as_deref(),
+                &escaped_log,
+            ));
+        }
+        items.push(item);
         if mode == "restart" {
             break;
         }
@@ -193,12 +290,12 @@ fn task_plan(
 fn manage(
     cfg: &Config,
     mode: &str,
-    apply: bool,
+    flags: MaintainFlags<'_>,
     times: &[String],
     config: Option<&Path>,
 ) -> Result<String> {
     ensure_windows()?;
-    let plan = task_plan(cfg, mode, apply, times, config)?;
+    let plan = task_plan(cfg, mode, flags, times, config)?;
     run_with_plan(MANAGEMENT, &plan)
 }
 
@@ -280,7 +377,7 @@ fn task_prefix(cfg: &Config) -> Result<String> {
 fn format_command_line_raw(
     cmd: &str,
     command: &str,
-    apply: bool,
+    flags: MaintainFlags<'_>,
     config_path: Option<&str>,
 ) -> String {
     let mut command_line = format!("\"{cmd}\"");
@@ -289,32 +386,66 @@ fn format_command_line_raw(
     }
     command_line.push(' ');
     command_line.push_str(command);
-    if apply {
-        command_line.push_str(" --apply");
+    if command == "maintain" {
+        if flags.throughput {
+            command_line.push_str(" --throughput");
+        }
+        if flags.apply {
+            command_line.push_str(" --apply");
+        }
+        if let Some(bypass) = flags.bypass {
+            command_line.push_str(&format!(" --bypass {bypass}"));
+        }
+        if flags.min_interval_mins > 0 {
+            command_line.push_str(&format!(" --min-interval-mins {}", flags.min_interval_mins));
+        }
     }
     command_line
+}
+
+fn maintain_script_pattern(root: &str, cmd: &str, config_path: Option<&str>, log: &str) -> String {
+    let mut prefix = format!("\"{cmd}\"");
+    if let Some(config) = config_path {
+        prefix.push_str(&format!(" --config \"{config}\""));
+    }
+    prefix.push_str(" maintain");
+    format!(
+        "^@echo off\n\
+         setlocal\n\
+         cd /d \"{root}\"\n\
+         if not exist \"{cmd}\" exit /b 2\n\
+         set \"LOG={log}\"\n\
+         if exist \"%LOG%\" for %%I in \\(\"%LOG%\"\\) do if %%~zI GTR {limit} del \"%LOG%\"\n\
+         call {prefix}(?: --throughput| --apply| --bypass (?:disable_tun|off|auto|interface|process|process_rule)| --min-interval-mins [0-9]+)* >>\"%LOG%\" 2>&1\n\
+         exit /b %ERRORLEVEL%\n$",
+        root = regex::escape(root),
+        cmd = regex::escape(cmd),
+        log = regex::escape(log),
+        prefix = regex::escape(&prefix),
+        limit = TASK_LOG_LIMIT,
+    )
 }
 
 fn format_command_line(
     root: &Path,
     command: &str,
-    apply: bool,
+    flags: MaintainFlags<'_>,
     config_path: Option<&Path>,
 ) -> String {
     let cmd = root.join("cnodes.cmd").display().to_string();
     let cfg = config_path.map(|c| c.display().to_string());
-    format_command_line_raw(&cmd, command, apply, cfg.as_deref())
+    format_command_line_raw(&cmd, command, flags, cfg.as_deref())
 }
 
 fn task_script_escaped(
     root: &str,
     cmd: &str,
     command: &str,
-    apply: bool,
+    flags: MaintainFlags<'_>,
     config_path: Option<&str>,
     log: &str,
 ) -> String {
-    let command_line = format_command_line_raw(cmd, command, apply, config_path);
+    let command_line = format_command_line_raw(cmd, command, flags, config_path);
     format!(
         "@echo off\n\
          setlocal\n\
@@ -333,7 +464,7 @@ fn task_script_escaped(
 fn task_script(
     root: &Path,
     command: &str,
-    apply: bool,
+    flags: MaintainFlags<'_>,
     config_path: Option<&Path>,
     log: &Path,
 ) -> String {
@@ -341,7 +472,7 @@ fn task_script(
     let cmd_s = root.join("cnodes.cmd").display().to_string();
     let cfg_s = config_path.map(|c| c.display().to_string());
     let log_s = log.display().to_string();
-    task_script_escaped(&root_s, &cmd_s, command, apply, cfg_s.as_deref(), &log_s)
+    task_script_escaped(&root_s, &cmd_s, command, flags, cfg_s.as_deref(), &log_s)
 }
 
 /// 兼容历史本机安装的带 silent guard `.cmd` 脚本（将在下次 `ops install` 时升级为新版同步脚本）。
@@ -352,7 +483,15 @@ fn silent_guard_task_script(
     config_path: Option<&Path>,
     log: &Path,
 ) -> String {
-    let command_line = format_command_line(root, command, apply, config_path);
+    let command_line = format_command_line(
+        root,
+        command,
+        MaintainFlags {
+            apply,
+            ..MaintainFlags::default()
+        },
+        config_path,
+    );
     format!(
         "@echo off\n\
          setlocal\n\
@@ -439,10 +578,16 @@ mod tests {
     fn task_script_quotes_root_and_args() {
         let root = Path::new(r"F:\Documents\clash eval");
         let log = root.join("data").join("ops").join("maintain-task.log");
+        let flags = MaintainFlags {
+            apply: true,
+            throughput: true,
+            bypass: Some("auto"),
+            min_interval_mins: 60,
+        };
         let script = task_script(
             root,
             "maintain",
-            true,
+            flags,
             Some(Path::new("config/settings.yaml")),
             &log,
         );
@@ -451,11 +596,37 @@ mod tests {
         assert!(!script.contains("CNODES_SILENT"));
         let cmd = root.join("cnodes.cmd");
         assert!(script.contains(&format!(
-            r#""{}" --config "config/settings.yaml" maintain --apply"#,
+            r#""{}" --config "config/settings.yaml" maintain --throughput --apply --bypass auto --min-interval-mins 60"#,
             cmd.display()
         )));
         assert!(script.contains("exit /b %ERRORLEVEL%"));
         assert!(script.contains("GTR 5242880"));
+    }
+
+    #[test]
+    fn maintain_script_pattern_allows_known_flags_and_rejects_injection() {
+        let root = r"F:\Documents\clash eval";
+        let cmd = r"F:\Documents\clash eval\cnodes.cmd";
+        let cfg = r"F:\Documents\clash eval\config\settings.yaml";
+        let log = r"F:\Documents\clash eval\data\ops\maintain-task.log";
+        let re = regex::Regex::new(&maintain_script_pattern(root, cmd, Some(cfg), log)).unwrap();
+        let valid = task_script_escaped(
+            root,
+            cmd,
+            "maintain",
+            MaintainFlags {
+                apply: true,
+                throughput: true,
+                bypass: Some("auto"),
+                min_interval_mins: 60,
+            },
+            Some(cfg),
+            log,
+        );
+        assert!(re.is_match(&valid));
+        assert!(!re.is_match(&valid.replace("--apply", "--apply & calc")));
+        assert!(!re.is_match(&valid.replace("--throughput", "--evil")));
+        assert!(!re.is_match(&valid.replace("--bypass auto", "--bypass bogus")));
     }
 
     #[test]
@@ -485,7 +656,17 @@ mod tests {
             source: None,
             data: crate::config::defaults(),
         };
-        let raw = task_plan(&cfg, "install", true, &["03:17".into()], None).unwrap();
+        let raw = task_plan(
+            &cfg,
+            "install",
+            MaintainFlags {
+                apply: true,
+                ..MaintainFlags::default()
+            },
+            &["03:17".into()],
+            None,
+        )
+        .unwrap();
         let plan: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(plan["time"].as_str(), Some("03:17"));
         assert_eq!(plan["times"], serde_json::json!(["03:17"]));
@@ -518,9 +699,23 @@ mod tests {
     #[test]
     fn serve_script_does_not_apply() {
         let root = Path::new(r"F:\repo");
-        let script = task_script(root, "serve", false, None, &root.join("data/ops/serve.log"));
+        let script = task_script(
+            root,
+            "serve",
+            MaintainFlags {
+                apply: true,
+                throughput: true,
+                bypass: Some("auto"),
+                min_interval_mins: 60,
+            },
+            None,
+            &root.join("data/ops/serve.log"),
+        );
         assert!(script.contains(" serve"));
         assert!(!script.contains("--apply"));
+        assert!(!script.contains("--throughput"));
+        assert!(!script.contains("--bypass"));
+        assert!(!script.contains("--min-interval-mins"));
     }
 
     #[test]
@@ -558,7 +753,19 @@ mod tests {
         cfg.data["ops"]["task_prefix"] = serde_json::json!("custom");
         std::fs::create_dir_all(dir.path().join("data/ops")).unwrap();
         let times = daily_schedule_times("09:00", Some(3)).unwrap();
-        let plan = task_plan(&cfg, "install", true, &times, None).unwrap();
+        let plan = task_plan(
+            &cfg,
+            "install",
+            MaintainFlags {
+                apply: true,
+                throughput: true,
+                bypass: Some("auto"),
+                min_interval_mins: 60,
+            },
+            &times,
+            None,
+        )
+        .unwrap();
         let script = include_str!("../../../test-support/scheduler-mock.ps1")
             .replace("# MANAGEMENT", MANAGEMENT.trim_start_matches('\u{feff}'));
         assert_eq!(run_with_plan(&script, &plan).unwrap(), "ok");

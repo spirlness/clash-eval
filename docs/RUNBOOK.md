@@ -202,7 +202,7 @@ netstat -ano | findstr 59192    # 端口以 phone.port 为准
 ```powershell
 .\cnodes.cmd ops install --daily-at 03:17                        # 每日维护只更新手机端
 .\cnodes.cmd ops install --apply --daily-at 03:17                # 同时下发电脑端
-.\cnodes.cmd ops install --apply --daily-at 09:00 --every-hours 3 # 每日 09:00 起每 3 小时执行（09/12/15/18/21）
+.\cnodes.cmd ops install --apply --daily-at 09:00 --every-hours 3 --throughput --bypass auto --min-interval-mins 60 # 高并发 + 自动旁路 + 防抖跳过
 .\cnodes.cmd ops status
 ```
 
@@ -362,6 +362,7 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 | `network.bypass_mode` / `network.bind_interface` / `network.bind_ip` | `disable_tun` / 空 / 空 | 免关 TUN 旁路测速策略（`disable_tun`/`auto`/`interface`/`process`）与物理网卡名/绑定 IPv4 |
 | `fetch.backoff` | `false` | 连续失败源临时退避 |
 | `fetch.outage_guard` | `false` | 两批独立主机均发生代理和直连连接失败时提前结束 |
+| `fetch.outage_retries` / `fetch.outage_retry_delay_secs` | `0` / `30` | 全网断连时自动退避重试次数（0–10）与等待秒数（1–600）；可中断休眠，`sources check` 与 `maintain --mode full` 会禁用 |
 | `fetch.total_timeout_ms` | `0` | 单源共享的两条网络路径时间预算，0 表示仅使用逐路径超时，上限 86400000 毫秒 |
 | `scan.quality_budget` | `false` | 实验性抽样，在预算不足时优先考虑近期有 HTTPS 合格记录的源 |
 | `verify.workers` | `6` | `global` 回退模式下的验证内核上限，1 到 12（`--throughput` 使用 10） |
@@ -387,6 +388,7 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 | `phone.regions` / `phone.extra_regions` | `HK,US,JP` / `SG,NL,DE,GB,CH,CA,FR,SE,FI` | 主地区与补充地区（extra 复用 `max_per_region`） |
 | `phone.title` | `Shadowrocket 节点二维码` | 手机页标题 |
 | `ops.max_age_hours` / `ops.task_prefix` | `30` / `cnodes` | 成功维护过期阈值（小时）；计划任务名前缀（仅字母、数字、`-`、`_`、`.`） |
+| `ops.auto_prune` / `ops.keep_runs` / `ops.keep_generations` / `ops.keep_backups` | `false` / `20` / `5` / `20` | 正式维护全部成功后是否自动执行安全 `prune` 及三类保留上限（清理失败不改变维护成功状态） |
 
 改完跑一次 `.\cnodes.cmd build-pc`（dry-run）确认配置仍能通过 `-t`。
 

@@ -347,6 +347,7 @@ where
             apply: args.apply,
             run: None,
             bypass: args.bypass.clone(),
+            min_interval_mins: 0,
         };
 
         log(format!("开始第 {attempted_runs} 轮维护..."));

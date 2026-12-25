@@ -187,6 +187,9 @@ enum Command {
         /// 不断网旁路策略（auto/interface/process/disable_tun/off）
         #[arg(long, value_parser = ["auto", "interface", "process", "disable_tun", "off"])]
         bypass: Option<String>,
+        /// 距上次正式成功维护不足 N 分钟时跳过本次执行（0 表示不跳过）
+        #[arg(long, default_value_t = 0)]
+        min_interval_mins: u64,
     },
     /// 启动跨平台守护模式（单进程并发 HTTP 订阅服务 + 定时维护）
     Daemon {
@@ -293,6 +296,15 @@ enum OpsCommand {
         /// 可选：从 --daily-at 起每隔 N 小时在当天重复执行一次（1–23）
         #[arg(long)]
         every_hours: Option<u32>,
+        /// 计划任务维护启用高并发调度
+        #[arg(long)]
+        throughput: bool,
+        /// 计划任务维护旁路策略（auto/interface/process/disable_tun/off）
+        #[arg(long, value_parser = ["auto", "interface", "process", "disable_tun", "off"])]
+        bypass: Option<String>,
+        /// 计划任务距上次正式成功维护不足 N 分钟时跳过本次执行（0–1440）
+        #[arg(long, default_value_t = 0)]
+        min_interval_mins: u64,
     },
     /// 卸载本工具创建的计划任务
     Uninstall,
@@ -490,6 +502,7 @@ fn dispatch(
             apply,
             run,
             bypass,
+            min_interval_mins,
         } => cnodes_core::pipeline::maintain(
             cfg,
             MaintainArgs {
@@ -498,6 +511,7 @@ fn dispatch(
                 apply,
                 run,
                 bypass,
+                min_interval_mins,
             },
             {
                 use cnodes_core::pipeline::Mode;
@@ -657,14 +671,22 @@ fn cmd_ops(cfg: &Config, command: OpsCommand, config_path: Option<&std::path::Pa
             apply,
             daily_at,
             every_hours,
+            throughput,
+            bypass,
+            min_interval_mins,
         } => {
             let _lock = maintenance_lock::MaintenanceLock::acquire()?;
             scheduler::install(
                 cfg,
-                apply,
-                &daily_at,
-                every_hours,
-                config_path.or(cfg.source.as_deref()),
+                &scheduler::InstallOptions {
+                    apply,
+                    daily_at: &daily_at,
+                    every_hours,
+                    throughput,
+                    bypass: bypass.as_deref(),
+                    min_interval_mins,
+                    config_path: config_path.or(cfg.source.as_deref()),
+                },
             )?;
             Ok(())
         }

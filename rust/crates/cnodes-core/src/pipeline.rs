@@ -4,6 +4,7 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 mod checkpoint;
 use checkpoint::Checkpoint;
 #[cfg(test)]
@@ -108,6 +109,19 @@ pub(crate) fn maintain_until(
         bail!("预览不能下发")
     }
     let cfg = mode.configure(cfg, args.throughput, args.bypass.as_deref())?;
+    if !preview && args.min_interval_mins > 0 {
+        let min_interval = Duration::from_secs(args.min_interval_mins.saturating_mul(60));
+        if let Some((recent_run, age)) = recent_fresh_success(&cfg, args.apply, min_interval) {
+            crate::tun::recover_pending(&cfg)?;
+            build_pc::recover_pending(&cfg)?;
+            util::log(format!(
+                "距离上次成功维护（{recent_run}）仅 {} 分钟（最小间隔 {} 分钟），跳过本次维护",
+                age.as_secs() / 60,
+                args.min_interval_mins
+            ));
+            return Ok(());
+        }
+    }
     let run = state::new_run(&cfg, args.run.as_deref())?;
     let source = args
         .sources
@@ -127,6 +141,111 @@ pub(crate) fn maintain_until(
     };
     execute(&cfg, run, cp, false, &check)
 }
+fn recent_fresh_success(
+    cfg: &Config,
+    require_apply: bool,
+    min_interval: Duration,
+) -> Option<(String, Duration)> {
+    for run in state::list_runs(cfg).into_iter().take(20) {
+        let Ok(Some(summary)) = ops::read_summary(&run) else {
+            continue;
+        };
+        if summary.preview {
+            continue;
+        }
+        if !summary.is_success() {
+            return None;
+        }
+        if require_apply && !summary.pc_applied {
+            return None;
+        }
+        let age = summary.age()?;
+        return (age < min_interval).then_some((summary.run, age));
+    }
+    None
+}
+
+fn sleep_interruptible(duration: Duration, check: &(dyn Fn() -> Result<()> + Sync)) -> Result<()> {
+    let deadline = std::time::Instant::now() + duration;
+    loop {
+        check()?;
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(200)));
+    }
+}
+
+fn fetch_with_outage_retry_with<F>(
+    max_retries: usize,
+    delay: Duration,
+    check: &(dyn Fn() -> Result<()> + Sync),
+    mut attempt_fn: F,
+) -> Result<FetchStats>
+where
+    F: FnMut() -> Result<FetchStats>,
+{
+    let mut attempt = 0;
+    loop {
+        match attempt_fn() {
+            Ok(stats) => return Ok(stats),
+            Err(err) => {
+                let is_outage = err
+                    .downcast_ref::<sources_mod::BatchFailure>()
+                    .is_some_and(sources_mod::BatchFailure::is_outage);
+                if attempt < max_retries && is_outage {
+                    attempt += 1;
+                    check()?;
+                    util::log(format!(
+                        "疑似网络或代理尚未就绪，等待 {}s 后重试订阅下载（第 {attempt}/{max_retries} 次）...",
+                        delay.as_secs()
+                    ));
+                    sleep_interruptible(delay, check)?;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+fn run_auto_prune(cfg: &Config) {
+    run_auto_prune_with_min_age(cfg, 600);
+}
+
+fn run_auto_prune_with_min_age(cfg: &Config, min_age_secs: u64) {
+    let args = ops::PruneArgs {
+        keep_runs: cfg.get_i64("ops.keep_runs", 20).max(0) as usize,
+        keep_generations: cfg.get_i64("ops.keep_generations", 5).max(0) as usize,
+        keep_backups: cfg.get_i64("ops.keep_backups", 20).max(0) as usize,
+        min_age_secs,
+        apply: true,
+    };
+    match ops::prune(cfg, &args) {
+        Ok(report) => {
+            let removed = report.runs.removed + report.generations.removed + report.backups.removed;
+            let failed = report.total_failed();
+            if removed > 0 || failed > 0 {
+                util::log(format!(
+                    "自动清理：运行目录删 {}，手机版本删 {}，电脑备份删 {}，失败 {failed}",
+                    report.runs.removed, report.generations.removed, report.backups.removed
+                ));
+            }
+            for err in report
+                .runs
+                .failed
+                .iter()
+                .chain(&report.generations.failed)
+                .chain(&report.backups.failed)
+            {
+                util::log(format!("!! 自动清理失败：{err}"));
+            }
+        }
+        Err(err) => util::log(format!("!! 自动清理跳过（不影响维护结果）：{err:#}")),
+    }
+}
+
 fn execute(
     cfg: &Config,
     run: Run,
@@ -179,9 +298,14 @@ fn execute(
 
             check()?;
             util::log(format!("[1/6] 下载 {} 个源", items.len()));
+            let outage_retries = cfg.get_i64("fetch.outage_retries", 0).max(0) as usize;
+            let outage_delay =
+                Duration::from_secs(cfg.get_i64("fetch.outage_retry_delay_secs", 30).max(1) as u64);
             let fetched = summary.stage(&run, "fetch", || {
-                sources_mod::fetch_all_until(cfg, &items, &run.file("sources"), None, &|| {
-                    check().is_err()
+                fetch_with_outage_retry_with(outage_retries, outage_delay, check, || {
+                    sources_mod::fetch_all_until(cfg, &items, &run.file("sources"), None, &|| {
+                        check().is_err()
+                    })
                 })
             });
             if let Err(err) = &fetched {
@@ -363,6 +487,9 @@ fn execute(
     summary.succeed(cfg, &run, cp.apply);
     summary.write(&run)?;
     crate::metrics::persist(&run);
+    if !cp.preview && cfg.get_bool("ops.auto_prune", false) {
+        run_auto_prune(cfg);
+    }
     util::log(format!(
         "=== 完成：{}（摘要 {}）===",
         run.path.display(),
@@ -513,6 +640,151 @@ mod tests {
         };
         cp.save(&cfg, &run)?;
         Checkpoint::load(&run)?.valid(&cfg, &run)?;
+        Ok(())
+    }
+
+    #[test]
+    fn outage_retry_recovers_and_preserves_non_outage_or_cancel() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1) 全网断连在第 2 次恢复成功。
+        let calls = AtomicUsize::new(0);
+        let ok = fetch_with_outage_retry_with(2, Duration::from_millis(1), &|| Ok(()), || {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Err(sources_mod::BatchFailure::for_test(3, 5, true).into())
+            } else {
+                Ok(FetchStats {
+                    ok: 3,
+                    ..Default::default()
+                })
+            }
+        })
+        .unwrap();
+        assert_eq!(ok.ok, 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 2) 非 outage 失败（例如清单为空或 HTTP/内容错误）不重试。
+        let calls = AtomicUsize::new(0);
+        let err = fetch_with_outage_retry_with(2, Duration::from_millis(1), &|| Ok(()), || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(sources_mod::BatchFailure::for_test(3, 0, false).into())
+        })
+        .unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(err
+            .downcast_ref::<sources_mod::BatchFailure>()
+            .is_some_and(|f| !f.is_outage() && f.failed == 3));
+
+        // 3) 重试耗尽仍保留 BatchFailure 计数。
+        let calls = AtomicUsize::new(0);
+        let err = fetch_with_outage_retry_with(2, Duration::from_millis(1), &|| Ok(()), || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(sources_mod::BatchFailure::for_test(6, 51, true).into())
+        })
+        .unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let failure = err.downcast_ref::<sources_mod::BatchFailure>().unwrap();
+        assert!(failure.is_outage());
+        assert_eq!((failure.failed, failure.skipped), (6, 51));
+
+        // 4) 休眠期间收到停机信号立即中止。
+        let stop = AtomicBool::new(false);
+        let calls = AtomicUsize::new(0);
+        let started = std::time::Instant::now();
+        let err = fetch_with_outage_retry_with(
+            2,
+            Duration::from_secs(5),
+            &|| {
+                if stop.load(Ordering::SeqCst) {
+                    bail!("cancelled")
+                }
+                Ok(())
+            },
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                stop.store(true, Ordering::SeqCst);
+                Err(sources_mod::BatchFailure::for_test(3, 0, true).into())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn min_interval_skips_only_when_latest_non_preview_succeeded_and_covers_apply() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cfg = Config {
+            root: root.path().to_owned(),
+            source: None,
+            data: crate::config::defaults(),
+        };
+        let write_run = |name: &str, status: &str, preview: bool, pc_applied: bool| -> Result<()> {
+            let run = state::new_run(&cfg, Some(name))?;
+            let mut s = ops::RunSummary::new(&run, pc_applied);
+            s.preview = preview;
+            s.finish(&run, status, None, pc_applied);
+            s.write(&run)?;
+            std::thread::sleep(Duration::from_millis(20));
+            Ok(())
+        };
+
+        // 空目录不跳过。
+        assert!(recent_fresh_success(&cfg, false, Duration::from_secs(3600)).is_none());
+
+        // 仅手机成功，不满足 --apply，但满足非 --apply。
+        write_run("r1-phone", "success", false, false)?;
+        assert!(recent_fresh_success(&cfg, false, Duration::from_secs(3600)).is_some());
+        assert!(recent_fresh_success(&cfg, true, Duration::from_secs(3600)).is_none());
+
+        // preview 记录不影响判定。
+        write_run("r2-preview", "failed", true, false)?;
+        assert!(recent_fresh_success(&cfg, false, Duration::from_secs(3600)).is_some());
+
+        // 完整下发成功，满足 --apply。
+        write_run("r3-full", "success", false, true)?;
+        assert!(recent_fresh_success(&cfg, true, Duration::from_secs(3600)).is_some());
+
+        // 最新正式运行失败，绝不跳过。
+        write_run("r4-fail", "failed", false, false)?;
+        assert!(recent_fresh_success(&cfg, false, Duration::from_secs(3600)).is_none());
+        assert!(recent_fresh_success(&cfg, true, Duration::from_secs(3600)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn auto_prune_removes_old_runs_and_protects_latest() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut cfg = Config {
+            root: root.path().to_owned(),
+            source: None,
+            data: crate::config::defaults(),
+        };
+        cfg.data["ops"]["auto_prune"] = true.into();
+        cfg.data["ops"]["keep_runs"] = 1.into();
+        let old_dir = state::runs_root(&cfg).join("20200101-0000");
+        let new_dir = state::runs_root(&cfg).join("20261225-1200");
+        fs::create_dir_all(&old_dir)?;
+        std::thread::sleep(Duration::from_millis(20));
+        fs::create_dir_all(&new_dir)?;
+        let old_run = Run {
+            path: old_dir.clone(),
+        };
+        let new_run = Run {
+            path: new_dir.clone(),
+        };
+        let mut s_old = ops::RunSummary::new(&old_run, false);
+        s_old.finish(&old_run, "success", None, false);
+        s_old.write(&old_run)?;
+        let mut s_new = ops::RunSummary::new(&new_run, true);
+        s_new.finish(&new_run, "success", None, true);
+        s_new.write(&new_run)?;
+
+        run_auto_prune_with_min_age(&cfg, 0);
+        assert!(!old_dir.exists(), "过期旧运行应被自动清理");
+        assert!(new_dir.exists(), "最近成功运行必须保留");
         Ok(())
     }
 }
