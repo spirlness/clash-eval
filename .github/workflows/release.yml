@@ -52,12 +52,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "rust -> target"
-      - name: Run pre-release CI checks
+      - name: Run pre-release CI checks and build release binary
         shell: pwsh
-        run: ./rust/check.ps1 -Suite CI
-      - name: Build release binary
-        shell: pwsh
-        run: cargo build --locked --release --manifest-path rust\Cargo.toml
+        run: ./rust/check.ps1 -Suite CI -BuildProfile Release
       - name: Package release assets and checksums
         shell: pwsh
         env:
