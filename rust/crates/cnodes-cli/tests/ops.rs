@@ -866,3 +866,83 @@ fn scan_auto_bypass_falls_back_to_disable_tun_when_bypass_probe_is_intercepted()
         "应记录降级日志：{stdout}"
     );
 }
+
+#[test]
+fn prune_defaults_to_dry_run_and_apply_protects_pending_state() {
+    let _serial = MAINTENANCE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let cfg_path = root.path().join("config/settings.yaml");
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    // 指向不可达控制器，验证 prune 无需在线 Clash 控制器即可运行。
+    std::fs::write(&cfg_path, "clash:\n  controller: http://127.0.0.1:1\n").unwrap();
+
+    let runs = root.path().join("data/runs");
+    let old_failed = runs.join("20260101-0001");
+    let last_ok = runs.join("20260101-0002");
+    for (dir, status) in [(&old_failed, "failed"), (&last_ok, "success")] {
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let mut summary = RunSummary::new(&Run { path: dir.clone() }, false);
+        summary.status = status.to_string();
+        summary.write(&Run { path: dir.clone() }).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let backups = root.path().join("data/backups");
+    let b_committed = backups.join("b-committed");
+    let b_pending = backups.join("b-pending");
+    std::fs::create_dir_all(&b_committed).unwrap();
+    std::fs::create_dir_all(&b_pending).unwrap();
+    std::fs::write(
+        b_committed.join(cnodes_core::transaction::JOURNAL_NAME),
+        r#"{"state":"committed"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        b_pending.join(cnodes_core::transaction::JOURNAL_NAME),
+        r#"{"state":"pending"}"#,
+    )
+    .unwrap();
+
+    // 默认 dry-run 不删除任何目录。
+    let dry = binary()
+        .env("CNODES_ROOT", root.path())
+        .args([
+            "prune",
+            "--keep-runs",
+            "0",
+            "--keep-backups",
+            "0",
+            "--min-age-mins",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry.status.success(), "dry-run 应成功：{dry_out}");
+    assert!(dry_out.contains("预览（未删除）"), "{dry_out}");
+    assert!(dry_out.contains("附加 --apply 执行"), "{dry_out}");
+    assert!(old_failed.exists() && b_committed.exists());
+
+    // --apply 仅删除过期失败运行与已提交备份，保护最近成功运行与 pending 备份。
+    let applied = binary()
+        .env("CNODES_ROOT", root.path())
+        .args([
+            "prune",
+            "--apply",
+            "--keep-runs",
+            "0",
+            "--keep-backups",
+            "0",
+            "--min-age-mins",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    let applied_out = String::from_utf8_lossy(&applied.stdout);
+    assert!(applied.status.success(), "--apply 应成功：{applied_out}");
+    assert!(applied_out.contains("已清理"), "{applied_out}");
+    assert!(!old_failed.exists());
+    assert!(last_ok.exists());
+    assert!(!b_committed.exists());
+    assert!(b_pending.exists());
+}

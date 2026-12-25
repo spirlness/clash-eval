@@ -44,6 +44,7 @@ fn print_status(
     http: bool,
     subscription: Result<(PathBuf, usize, String)>,
     controller: Result<(String, String, Option<String>)>,
+    daemon: Option<&Value>,
 ) -> Result<()> {
     log("== 运行目录 ==");
     let runs = list_runs(cfg);
@@ -136,6 +137,22 @@ fn print_status(
 
     log("== 无人值守 ==");
     log(format!("  HTTP 内容与活动版本一致 {http}"));
+    if let Some(d) = daemon.and_then(Value::as_object) {
+        let mut line = format!(
+            "  守护进程：state={} pid={} 计划={} 成功={} 失败={}",
+            d.get("state").map_or("-", |v| v.as_str().unwrap_or("-")),
+            d.get("pid").map_or_else(|| "-".to_string(), value_string),
+            d.get("schedule").map_or("-", |v| v.as_str().unwrap_or("-")),
+            d.get("runs_completed")
+                .map_or_else(|| "0".to_string(), value_string),
+            d.get("runs_failed")
+                .map_or_else(|| "0".to_string(), value_string),
+        );
+        if let Some(next) = d.get("next_run_at").and_then(Value::as_str) {
+            line.push_str(&format!(" 下次={next}"));
+        }
+        log(line);
+    }
     if let Some((name, summary)) = health.latest.as_ref() {
         log(format!(
             "  最近维护 {}：{}，{}",
@@ -280,9 +297,40 @@ fn count_pngs(dir: &Path) -> Result<usize> {
     Ok(count)
 }
 
+fn http_matches_file(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    expected: &[u8],
+) -> Result<bool> {
+    use std::io::Read;
+    let response = client.get(url).send()?;
+    if response.status() != 200 {
+        return Ok(false);
+    }
+    let mut body = Vec::new();
+    response
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut body)?;
+    Ok(body == expected)
+}
+
+fn phone_http_client() -> Result<&'static reqwest::blocking::Client> {
+    static PHONE_HTTP_CLIENT: std::sync::OnceLock<reqwest::blocking::Client> =
+        std::sync::OnceLock::new();
+    if let Some(client) = PHONE_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    let _ = PHONE_HTTP_CLIENT.set(built);
+    Ok(PHONE_HTTP_CLIENT.get().expect("PHONE_HTTP_CLIENT 已初始化"))
+}
+
 pub fn phone_http(cfg: &Config) -> Result<bool> {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    use std::io::Read;
     let active = crate::phone_output::active_dir(&cfg.path("paths.output", None)?)?;
     let expected = std::fs::read(active.join("shadowrocket-sub.txt"))?;
     let decoded = STANDARD.decode(std::str::from_utf8(&expected)?.trim())?;
@@ -294,35 +342,69 @@ pub fn phone_http(cfg: &Config) -> Result<bool> {
         return Ok(false);
     }
     let port = cfg.get_i64("phone.port", 59192);
-    let path = match crate::phone_output::resolve_phone_token(cfg, false)
+    let prefix = match crate::phone_output::resolve_phone_token(cfg, false)
         .ok()
         .flatten()
     {
-        Some(tok) => format!("/{tok}/shadowrocket-sub.txt"),
-        None => "/shadowrocket-sub.txt".to_string(),
+        Some(tok) => format!("/{tok}"),
+        None => String::new(),
     };
-    let response = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(3))
-        .build()?
-        .get(format!("http://127.0.0.1:{port}{path}"))
-        .send()?;
-    if response.status() != 200 {
+    let client = phone_http_client()?;
+    if !http_matches_file(
+        client,
+        &format!("http://127.0.0.1:{port}{prefix}/shadowrocket-sub.txt"),
+        &expected,
+    )? {
         return Ok(false);
     }
-    let mut body = Vec::new();
-    response
-        .take(expected.len() as u64 + 1)
-        .read_to_end(&mut body)?;
-    Ok(body == expected)
+    let clash_path = active.join("clash.yaml");
+    if clash_path.is_file() {
+        let clash_expected = std::fs::read(&clash_path)?;
+        if !http_matches_file(
+            client,
+            &format!("http://127.0.0.1:{port}{prefix}/clash.yaml"),
+            &clash_expected,
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
+
+fn read_daemon_status(cfg: &Config) -> Option<Value> {
+    let path = cfg
+        .path("paths.data", Some("data"))
+        .ok()?
+        .join("ops")
+        .join("daemon-status.json");
+    let Value::Object(raw) = util::read_json(&path, Value::Null).ok()? else {
+        return None;
+    };
+    let mut safe = Map::new();
+    for key in [
+        "state",
+        "pid",
+        "schedule",
+        "runs_completed",
+        "runs_failed",
+        "last_status",
+        "last_run_at",
+        "next_run_at",
+    ] {
+        if let Some(val) = raw.get(key) {
+            safe.insert(key.to_string(), val.clone());
+        }
+    }
+    Some(Value::Object(safe))
+}
+
 pub fn report(cfg: &Config, check: bool, json_mode: bool, verbose: bool) -> Result<()> {
     let listening = port_open(cfg.get_i64("phone.port", 59192) as u16);
     let mut report = ops::health(cfg, listening)?;
     let http = listening && phone_http(cfg).unwrap_or(false);
     let controller = clash_summary(cfg);
     let subscription = subscription_summary(cfg);
+    let daemon = read_daemon_status(cfg);
     let mut reasons = Vec::new();
     if !report.healthy() {
         reasons.push("maintenance_or_port");
@@ -357,11 +439,19 @@ pub fn report(cfg: &Config, check: bool, json_mode: bool, verbose: bool) -> Resu
         });
         let snapshot = serde_json::json!({
             "healthy":ok,"phone_http":http,"controller":controller.is_ok(),"reasons":reasons,
-            "latest":latest,"alerts":report.alerts.len()
+            "latest":latest,"alerts":report.alerts.len(),"daemon":daemon
         });
         println!("{snapshot}");
     } else {
-        print_status(cfg, &report, listening, http, subscription, controller)?;
+        print_status(
+            cfg,
+            &report,
+            listening,
+            http,
+            subscription,
+            controller,
+            daemon.as_ref(),
+        )?;
         if verbose {
             history(cfg, 5)?;
         }
@@ -520,5 +610,89 @@ mod tests {
             err.to_string().contains("配置缺少 clash.subscription"),
             "错误文案不一致：{err}"
         );
+    }
+
+    #[test]
+    fn phone_http_checks_shadowrocket_and_clash_yaml() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let (dir, mut cfg) = temp_config();
+        let out = dir.path().join("output/shadowrocket");
+        std::fs::create_dir_all(&out).unwrap();
+        let sr = STANDARD.encode("ss://demo@example.invalid:8388#n1\n");
+        let clash = "mixed-port: 7890\nproxies: []\n";
+        std::fs::write(out.join("shadowrocket-sub.txt"), &sr).unwrap();
+        std::fs::write(out.join("clash.yaml"), clash).unwrap();
+
+        let mismatch = Arc::new(AtomicBool::new(false));
+        let mismatch_bg = Arc::clone(&mismatch);
+        let sr_bg = sr.clone();
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        cfg.data["phone"]["port"] = serde_json::json!(port);
+        let server_bg = Arc::clone(&server);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                let Ok(Some(req)) = server_bg.recv_timeout(Duration::from_millis(20)) else {
+                    continue;
+                };
+                let body = if req.url() == "/shadowrocket-sub.txt" {
+                    sr_bg.as_str()
+                } else if req.url() == "/clash.yaml" {
+                    if mismatch_bg.load(Ordering::SeqCst) {
+                        "mixed-port: 9999\n"
+                    } else {
+                        clash
+                    }
+                } else {
+                    "missing"
+                };
+                let _ = req.respond(tiny_http::Response::from_string(body));
+            }
+        });
+
+        assert!(phone_http(&cfg).unwrap());
+        mismatch.store(true, Ordering::SeqCst);
+        assert!(!phone_http(&cfg).unwrap());
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn read_daemon_status_returns_safe_fields_only() {
+        let (dir, cfg) = temp_config();
+        assert!(read_daemon_status(&cfg).is_none());
+        let path = dir.path().join("data/ops/daemon-status.json");
+        util::write_json(
+            &path,
+            &serde_json::json!({
+                "state": "sleeping",
+                "pid": 1234,
+                "schedule": "every 6h",
+                "runs_completed": 3,
+                "runs_failed": 1,
+                "last_status": "ok",
+                "last_run_at": "2026-12-24T00:00:00Z",
+                "next_run_at": "2026-12-24T06:00:00Z",
+                "sub_url": "http://127.0.0.1:59192/SECRET/shadowrocket-sub.txt",
+                "clash_url": "http://127.0.0.1:59192/SECRET/clash.yaml",
+                "last_error": "internal detail"
+            }),
+        )
+        .unwrap();
+        let safe = read_daemon_status(&cfg).expect("应读取守护状态");
+        let text = safe.to_string();
+        assert!(!text.contains("SECRET"));
+        assert!(!text.contains("sub_url"));
+        assert!(!text.contains("clash_url"));
+        assert!(!text.contains("last_error"));
+        assert_eq!(safe["state"], "sleeping");
+        assert_eq!(safe["pid"], 1234);
+        assert_eq!(safe["runs_completed"], 3);
+        assert_eq!(safe["runs_failed"], 1);
     }
 }

@@ -97,7 +97,7 @@ pub(crate) fn maintain_until(
     args: MaintainArgs,
     mode: Mode,
     preview: bool,
-    stop: &dyn Fn() -> bool,
+    stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<()> {
     let check = || {
         anyhow::ensure!(!stop(), "收到停机信号，取消后续维护");
@@ -132,7 +132,7 @@ fn execute(
     run: Run,
     mut cp: Checkpoint,
     resuming: bool,
-    check: &dyn Fn() -> Result<()>,
+    check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<()> {
     util::set_log(Some(&run.log_path("maintain")));
     util::log(format!("=== 维护运行 {} ===", run.name()));
@@ -180,7 +180,9 @@ fn execute(
             check()?;
             util::log(format!("[1/6] 下载 {} 个源", items.len()));
             let fetched = summary.stage(&run, "fetch", || {
-                sources_mod::fetch_all(cfg, &items, &run.file("sources"), None)
+                sources_mod::fetch_all_until(cfg, &items, &run.file("sources"), None, &|| {
+                    check().is_err()
+                })
             })?;
             summary.counts.fetched_ok = fetched.ok;
             summary.counts.fetched_fail = fetched.fail;
@@ -252,7 +254,7 @@ fn execute(
             boundary = "direct_prepare";
             summary.current_stage = None;
             let verify_started = std::time::Instant::now();
-            let result = verify::run_for_maintain(cfg, &run, |step| match step {
+            let result = verify::run_for_maintain(cfg, &run, check, |step| match step {
                 verify::MaintainStep::Prepared => {
                     boundary = "verify";
                     summary.current_stage = Some("verify".into());

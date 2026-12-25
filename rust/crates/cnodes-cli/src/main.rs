@@ -242,6 +242,24 @@ enum Command {
         #[command(subcommand)]
         command: OpsCommand,
     },
+    /// 安全清理过期运行目录、手机旧版本与已提交备份（默认仅预览）
+    Prune {
+        /// 保留最近 N 个运行目录（另行保护最近成功维护、运行中、有效检查点与 pending 备份）
+        #[arg(long, default_value_t = 20)]
+        keep_runs: usize,
+        /// 保留最近 N 个手机发布版本（活动版本始终保留）
+        #[arg(long, default_value_t = 5)]
+        keep_generations: usize,
+        /// 保留最近 N 个已提交的电脑下发备份（非 committed 一律保留）
+        #[arg(long, default_value_t = 20)]
+        keep_backups: usize,
+        /// 最小修改时间保护窗口（分钟），避免误删刚写入目录
+        #[arg(long, default_value_t = 10)]
+        min_age_mins: u64,
+        /// 实际执行删除（未指定时仅预览可清理项）
+        #[arg(long)]
+        apply: bool,
+    },
     /// 自动探测本机 Clash 环境并生成安全初始化配置
     Init {
         /// 覆盖已存在的配置文件（覆盖前自动备份为 .bak）
@@ -349,12 +367,15 @@ fn dispatch(
             | Command::BuildPc { .. }
             | Command::Maintain { .. }
             | Command::Resume { .. }
+            | Command::Prune { apply: true, .. }
     ) {
         Some(maintenance_lock::MaintenanceLock::acquire()?)
     } else {
         None
     };
-    if _maintenance_lock.is_some() && !matches!(command, Command::Maintain { .. }) {
+    if _maintenance_lock.is_some()
+        && !matches!(command, Command::Maintain { .. } | Command::Prune { .. })
+    {
         cnodes_core::tun::recover_pending(cfg)?;
     }
     match command {
@@ -539,9 +560,61 @@ fn dispatch(
             });
         }
         Command::Ops { command } => cmd_ops(cfg, command, config_path)?,
+        Command::Prune {
+            keep_runs,
+            keep_generations,
+            keep_backups,
+            min_age_mins,
+            apply,
+        } => cmd_prune(
+            cfg,
+            cnodes_core::ops::PruneArgs {
+                keep_runs,
+                keep_generations,
+                keep_backups,
+                apply,
+                min_age_secs: min_age_mins.saturating_mul(60),
+            },
+        )?,
         Command::Init { .. } => unreachable!("Init 已在加载配置前处理"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_prune(cfg: &Config, args: cnodes_core::ops::PruneArgs) -> Result<()> {
+    let report = cnodes_core::ops::prune(cfg, &args)?;
+    let mode = if report.applied {
+        "已清理"
+    } else {
+        "预览（未删除）"
+    };
+    let print_cat = |label: &str, cat: &cnodes_core::ops::PruneCategory| {
+        let count = if report.applied {
+            cat.removed
+        } else {
+            cat.candidates.len()
+        };
+        let action = if report.applied { "已删" } else { "待删" };
+        util::log(format!(
+            "  {label}：保留 {}，受保护 {}，{action} {}（{}）",
+            cat.kept,
+            cat.protected,
+            count,
+            util::human_bytes(cat.bytes)
+        ));
+    };
+    util::log(format!("== 磁盘清理{mode} =="));
+    print_cat("运行目录", &report.runs);
+    print_cat("手机版本", &report.generations);
+    print_cat("电脑备份", &report.backups);
+    if !report.applied && report.total_candidates() > 0 {
+        util::log(format!(
+            "共 {} 项可清理，预计释放 {}；确认无误后附加 --apply 执行。",
+            report.total_candidates(),
+            util::human_bytes(report.total_bytes())
+        ));
+    }
+    Ok(())
 }
 
 fn cmd_ops(cfg: &Config, command: OpsCommand, config_path: Option<&std::path::Path>) -> Result<()> {

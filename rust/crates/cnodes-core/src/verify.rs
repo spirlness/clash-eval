@@ -22,7 +22,7 @@ use serde_json::{json, Map, Value};
 use crate::core::TempCore;
 use crate::types::{Config, Node, Run, VerifyArgs};
 use crate::util;
-use crate::workers::{with_direct, write_window, ClientRequest, CorePool, DirectRoute};
+use crate::workers::{with_direct_session, write_window, ClientRequest, CorePool, DirectRoute};
 
 mod selection;
 pub use selection::select;
@@ -163,7 +163,7 @@ pub fn run(cfg: &Config, run: &Run, args: &VerifyArgs) -> Result<Vec<Node>> {
     };
     let (plan, mut sel) = prepare_selection(cfg, run, args)?;
 
-    run_observed(cfg, run, &plan, &mut sel, &mut |_| {})
+    run_observed(cfg, run, &plan, &mut sel, &|| Ok(()), &mut |_| {})
 }
 
 pub(crate) enum MaintainStep {
@@ -174,11 +174,12 @@ pub(crate) enum MaintainStep {
 pub(crate) fn run_for_maintain(
     cfg: &Config,
     run: &Run,
+    check: &dyn Fn() -> Result<()>,
     observe: impl FnMut(MaintainStep),
 ) -> Result<Vec<Node>> {
     let args = VerifyArgs::default();
     let (plan, mut sel) = prepare_selection(cfg, run, &args)?;
-    run_observed(cfg, run, &plan, &mut sel, &mut { observe })
+    run_observed(cfg, run, &plan, &mut sel, check, &mut { observe })
 }
 
 fn run_observed(
@@ -186,15 +187,19 @@ fn run_observed(
     run: &Run,
     plan: &CheckPlan<'_>,
     sel: &mut [Node],
+    check: &dyn Fn() -> Result<()>,
     observe: &mut dyn FnMut(MaintainStep),
 ) -> Result<Vec<Node>> {
-    with_direct(cfg, run, "verify", "验证", |cores, tun| {
+    let tun_started = Instant::now();
+    let result = with_direct_session(cfg, run, check, |cores, tun| {
         crate::workers::check_interface_dns(cfg, tun, sel.iter(), &cores.dns)?;
         observe(MaintainStep::Prepared);
         verify_selected(cfg, run, sel, cores, tun, plan)?;
         observe(MaintainStep::Verified);
         Ok(())
-    })?;
+    });
+    write_window(run, "verify", "验证", tun_started);
+    result?;
     Ok(sel.to_vec())
 }
 

@@ -199,3 +199,58 @@ fn daemon_serves_http_and_exits_cleanly_after_max_runs() {
         "应生成 daemon.log"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn daemon_shuts_down_gracefully_on_sigterm() {
+    let tmp = tempfile::tempdir().expect("创建临时根目录");
+    let serve_dir = tmp.path().join("output/shadowrocket");
+    std::fs::create_dir_all(&serve_dir).unwrap();
+    let port = free_port();
+    let child = Command::new(env!("CARGO_BIN_EXE_cnodes"))
+        .env("CNODES_ROOT", tmp.path())
+        .env_remove("CNODES_CONFIG")
+        .args([
+            "daemon",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--dir",
+            serve_dir.to_str().unwrap(),
+            "--interval-hours",
+            "1",
+            "--no-initial-run",
+            "--max-runs",
+            "1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("启动 cnodes daemon");
+    let mut guard = ChildGuard(Some(child));
+
+    let status_file = tmp.path().join("data/ops/daemon-status.json");
+    let sleeping = wait_status_contains(&status_file, "\"state\": \"sleeping\"");
+    assert!(sleeping.contains("\"state\": \"sleeping\""), "{sleeping}");
+
+    let mut child = guard.0.take().expect("子进程句柄应存在");
+    let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc, 0, "发送 SIGTERM 应成功");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("轮询子进程状态") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("daemon 收到 SIGTERM 后 10 秒内未退出");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(130), "SIGTERM 优雅退出码应为 130");
+    let stopped = wait_status_contains(&status_file, "\"state\": \"stopped\"");
+    assert!(stopped.contains("\"state\": \"stopped\""), "{stopped}");
+}

@@ -804,13 +804,14 @@ impl FetchClients {
         Self { timeout, order }
     }
 
-    pub(crate) fn fetch_file(
+    pub(crate) fn fetch_file_until(
         &self,
         url: &str,
         directory: &Path,
         limit: u64,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(tempfile::NamedTempFile, u64)> {
-        self.fetch_into_with(url, limit, true, || {
+        self.fetch_into_with(url, limit, true, cancelled, || {
             tempfile::NamedTempFile::new_in(directory)
         })
     }
@@ -821,7 +822,7 @@ impl FetchClients {
         limit: u64,
         sink: impl FnMut() -> io::Result<W>,
     ) -> Result<(W, u64)> {
-        self.fetch_into_with(url, limit, false, sink)
+        self.fetch_into_with(url, limit, false, &|| false, sink)
     }
 
     fn fetch_into_with<W: Write>(
@@ -829,10 +830,14 @@ impl FetchClients {
         url: &str,
         limit: u64,
         accept_gzip: bool,
+        cancelled: &dyn Fn() -> bool,
         mut sink: impl FnMut() -> io::Result<W>,
     ) -> Result<(W, u64)> {
         let mut errors = Vec::new();
         for (label, client_result) in &self.order {
+            if cancelled() {
+                bail!("已中断");
+            }
             let client = match client_result {
                 Ok(client) => client,
                 Err(kind) => {
@@ -844,6 +849,9 @@ impl FetchClients {
             let mut response = match fetch_with_client(client, url, self.timeout, accept_gzip) {
                 Ok(response) => response,
                 Err(error) => {
+                    if cancelled() {
+                        bail!("已中断");
+                    }
                     let terminal_not_found = *label == "proxy"
                         && matches!(
                             error.status(),
@@ -863,8 +871,15 @@ impl FetchClients {
                 bail!("下载响应超过 {limit} 字节（Content-Length）");
             }
             let mut output = sink().context("创建下载临时文件失败")?;
-            match copy_limited_until(&mut response, &mut output, limit, Some(deadline)) {
+            match copy_limited_until_cancel(
+                &mut response,
+                &mut output,
+                limit,
+                Some(deadline),
+                cancelled,
+            ) {
                 Ok(bytes) => return Ok((output, bytes)),
+                Err(CopyError::Cancelled) => bail!("已中断"),
                 Err(CopyError::Limit) => bail!("下载响应超过 {limit} 字节"),
                 Err(CopyError::Write(err)) => return Err(err).context("写入下载临时文件失败"),
                 Err(CopyError::Timeout) => errors.push(format!("{label}:超时")),
@@ -932,6 +947,51 @@ fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+fn origin_is_loopback(origin: Option<&url::Url>) -> bool {
+    origin.is_some_and(|o| match o.host() {
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    })
+}
+
+fn is_disallowed_resolved_redirect_ip(ip: std::net::IpAddr) -> bool {
+    let normalized = match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    // 系统 DNS 可能为公网域名返回 TUN Fake-IP（198.18.0.0/15），仅对解析结果放行该网段；
+    // 字面量 URL `http://198.18.x.x/` 仍由 is_disallowed_redirect_url 拒绝。
+    if let std::net::IpAddr::V4(v4) = normalized {
+        let [a, b, _, _] = v4.octets();
+        if a == 198 && (b == 18 || b == 19) {
+            return false;
+        }
+    }
+    is_non_global_ip(normalized)
+}
+
+fn redirect_domain_resolves_disallowed(target: &url::Url, origin: Option<&url::Url>) -> bool {
+    if origin_is_loopback(origin) {
+        return false;
+    }
+    let Some(url::Host::Domain(host)) = target.host() else {
+        return false;
+    };
+    let port = target.port_or_known_default().unwrap_or(80);
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
+        // 本机 DNS 无法解析时不阻断代理下载。
+        return false;
+    };
+    addrs
+        .into_iter()
+        .any(|addr| is_disallowed_resolved_redirect_ip(addr.ip()))
+}
+
 fn is_disallowed_redirect_url(target: &url::Url, origin: Option<&url::Url>) -> bool {
     if !matches!(target.scheme(), "http" | "https") {
         return true;
@@ -951,14 +1011,8 @@ fn is_disallowed_redirect_url(target: &url::Url, origin: Option<&url::Url>) -> b
         return false;
     }
     // 仅允许本地回环测试场景下的同回环跳转，严禁公网源跳向内网/回环。
-    let origin_is_loopback = origin.is_some_and(|o| match o.host() {
-        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
-        Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-        None => false,
-    });
     let target_is_loopback = target_ip.is_some_and(|ip| ip.is_loopback()) || lower == "localhost";
-    !(origin_is_loopback && target_is_loopback)
+    !(origin_is_loopback(origin) && target_is_loopback)
 }
 
 fn fetch_redirect_policy() -> reqwest::redirect::Policy {
@@ -967,7 +1021,9 @@ fn fetch_redirect_policy() -> reqwest::redirect::Policy {
             return attempt.error("重定向次数过多");
         }
         let origin = attempt.previous().first();
-        if is_disallowed_redirect_url(attempt.url(), origin) {
+        if is_disallowed_redirect_url(attempt.url(), origin)
+            || redirect_domain_resolves_disallowed(attempt.url(), origin)
+        {
             return attempt.error("拒绝不安全的跨内网或非 HTTP(S) 重定向");
         }
         attempt.follow()
@@ -1011,6 +1067,7 @@ pub(crate) enum CopyError {
     Write(io::Error),
     Limit,
     Timeout,
+    Cancelled,
 }
 
 /// Stream up to the cap and check one extra byte to distinguish an exact fit from overflow.
@@ -1019,19 +1076,35 @@ pub(crate) fn copy_limited(
     writer: &mut impl Write,
     limit: u64,
 ) -> std::result::Result<u64, CopyError> {
-    copy_limited_until(reader, writer, limit, None)
+    copy_limited_until_cancel(reader, writer, limit, None, &|| false)
 }
 
 /// 带总截止时间校验的流式限长拷贝，避免慢速滴流无限重置单次读超时。
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn copy_limited_until(
     reader: &mut impl Read,
     writer: &mut impl Write,
     limit: u64,
     deadline: Option<Instant>,
 ) -> std::result::Result<u64, CopyError> {
+    copy_limited_until_cancel(reader, writer, limit, deadline, &|| false)
+}
+
+/// 带总截止时间与取消检查的流式限长拷贝。
+pub(crate) fn copy_limited_until_cancel(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    limit: u64,
+    deadline: Option<Instant>,
+    cancelled: &dyn Fn() -> bool,
+) -> std::result::Result<u64, CopyError> {
     let mut buffer = [0; 8192];
     let mut bytes = 0;
     loop {
+        if cancelled() {
+            return Err(CopyError::Cancelled);
+        }
         if deadline.is_some_and(|limit_at| Instant::now() >= limit_at) {
             return Err(CopyError::Timeout);
         }
@@ -1043,6 +1116,9 @@ pub(crate) fn copy_limited_until(
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(CopyError::Read(err)),
         };
+        if cancelled() {
+            return Err(CopyError::Cancelled);
+        }
         if deadline.is_some_and(|limit_at| Instant::now() >= limit_at) {
             return Err(CopyError::Timeout);
         }
@@ -1373,6 +1449,50 @@ mod tests {
         let local_target = url::Url::parse("http://127.0.0.1:18080/b").unwrap();
         assert!(!is_disallowed_redirect_url(
             &local_target,
+            Some(&local_origin)
+        ));
+    }
+
+    #[test]
+    fn resolved_redirect_ip_blocks_internal_and_allows_public_or_fake_ip() {
+        for bad in [
+            "127.0.0.1",
+            "::1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::ffff:127.0.0.1",
+            "fc00::1",
+            "fe80::1",
+        ] {
+            let ip: std::net::IpAddr = bad.parse().unwrap();
+            assert!(
+                is_disallowed_resolved_redirect_ip(ip),
+                "resolved IP {bad} should be blocked"
+            );
+        }
+        for good in ["1.1.1.1", "8.8.8.8", "198.18.0.1"] {
+            let ip: std::net::IpAddr = good.parse().unwrap();
+            assert!(
+                !is_disallowed_resolved_redirect_ip(ip),
+                "resolved IP {good} should be allowed"
+            );
+        }
+        // 字面量 198.18.x.x URL 仍须被拒绝。
+        let origin = url::Url::parse("https://public.example/sub").unwrap();
+        let fake_literal = url::Url::parse("http://198.18.0.1/configs").unwrap();
+        assert!(is_disallowed_redirect_url(&fake_literal, Some(&origin)));
+
+        let localhost_target = url::Url::parse("http://localhost:9097/configs").unwrap();
+        assert!(redirect_domain_resolves_disallowed(
+            &localhost_target,
+            Some(&origin)
+        ));
+        let local_origin = url::Url::parse("http://127.0.0.1:18080/a").unwrap();
+        assert!(!redirect_domain_resolves_disallowed(
+            &localhost_target,
             Some(&local_origin)
         ));
     }

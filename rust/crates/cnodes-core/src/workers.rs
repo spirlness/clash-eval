@@ -260,7 +260,13 @@ pub(crate) fn check_interface_dns<'a>(
 
 fn prepare(cfg: &Config, tun: &TunGuard) -> Result<()> {
     tun.disable()?;
-    std::thread::sleep(Duration::from_millis(1500));
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        tun.ensure_active()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+    tun.ensure_active()?;
 
     let target = cfg.get_str("network.control_target", "1.2.3.4:443");
     let probe_ms = net::control_probe(&target, Duration::from_millis(2500));

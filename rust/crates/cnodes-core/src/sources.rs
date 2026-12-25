@@ -119,10 +119,26 @@ pub fn fetch_all(
     outdir: &Path,
     workers: Option<usize>,
 ) -> Result<FetchStats> {
+    fetch_all_until(cfg, sources, outdir, workers, &|| false)
+}
+
+/// 可中断版本的批量订阅源下载。
+pub(crate) fn fetch_all_until(
+    cfg: &Config,
+    sources: &[(String, String)],
+    outdir: &Path,
+    workers: Option<usize>,
+    cancelled: &(impl Fn() -> bool + Sync),
+) -> Result<FetchStats> {
     let clients = net::FetchClients::new(cfg, None);
-    fetch_all_with(cfg, sources, outdir, workers, |url, directory, limit| {
-        clients.fetch_file(url, directory, limit)
-    })
+    fetch_all_with(
+        cfg,
+        sources,
+        outdir,
+        workers,
+        cancelled,
+        |url, directory, limit| clients.fetch_file_until(url, directory, limit, cancelled),
+    )
 }
 
 /// `fetcher` 返回已下载的原始临时文件与其字节数。
@@ -131,6 +147,7 @@ fn fetch_all_with<F>(
     sources: &[(String, String)],
     outdir: &Path,
     workers: Option<usize>,
+    cancelled: &(impl Fn() -> bool + Sync),
     fetcher: F,
 ) -> Result<FetchStats>
 where
@@ -189,9 +206,18 @@ where
             .into_par_iter()
             .flat_map_iter(|_| {
                 let mut local = Vec::new();
-                while let Some(&index) =
-                    order.get(cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                {
+                loop {
+                    if cancelled() {
+                        break;
+                    }
+                    let Some(&index) =
+                        order.get(cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    else {
+                        break;
+                    };
+                    if cancelled() {
+                        break;
+                    }
                     let (name, url) = &sources[index];
                     let file = &filenames[index];
                     let start = std::time::Instant::now();
@@ -221,6 +247,9 @@ where
             .collect()
     });
     drop(pool);
+    if cancelled() {
+        bail!("收到停机信号，取消订阅源下载");
+    }
     results.sort_unstable_by_key(|row| row.input_index);
     write_synced(
         &parent.join(index_name),
@@ -292,6 +321,7 @@ fn store_body(
             Err(CopyError::Read(err)) => return Err(err).context("gzip 解压失败"),
             Err(CopyError::Write(err)) => return Err(err).context("写入解压临时文件失败"),
             Err(CopyError::Timeout) => bail!("gzip 解压超时"),
+            Err(CopyError::Cancelled) => bail!("已中断"),
         };
         (decoded, size)
     } else {
@@ -455,6 +485,7 @@ mod tests {
             &sources,
             &dir.path().join("out"),
             Some(2),
+            &|| false,
             |url, staging, _| {
                 if url.ends_with('3') {
                     bail!("boom: {url}");
@@ -519,10 +550,17 @@ mod tests {
                 )
             })
             .collect();
-        let stats = fetch_all_with(&cfg, &inputs, &out, Some(4), |url, staging, _| {
-            let path = url.split('?').next().unwrap();
-            stage_bytes(staging, path.rsplit('/').next().unwrap().as_bytes())
-        })
+        let stats = fetch_all_with(
+            &cfg,
+            &inputs,
+            &out,
+            Some(4),
+            &|| false,
+            |url, staging, _| {
+                let path = url.split('?').next().unwrap();
+                stage_bytes(staging, path.rsplit('/').next().unwrap().as_bytes())
+            },
+        )
         .unwrap();
         assert_eq!(stats.ok, 5);
         let manifest = std::fs::read_to_string(root.path().join("sources.index.json")).unwrap();
@@ -611,19 +649,26 @@ mod tests {
             .iter()
             .map(|name| (name.to_string(), name.to_string()))
             .collect();
-        let stats = fetch_all_with(&cfg, &inputs, &out, Some(4), |url, staging, _| {
-            let bytes = match url {
-                "exact" => [gzip(b"abcd"), gzip(b"efgh")].concat(),
-                "over" => [gzip(b"abcdefgh"), gzip(b"i")].concat(),
-                "plain" => b"abcdefghi".to_vec(),
-                _ => {
-                    let mut broken = gzip(b"abc");
-                    broken.pop();
-                    broken
-                }
-            };
-            stage_bytes(staging, &bytes)
-        })
+        let stats = fetch_all_with(
+            &cfg,
+            &inputs,
+            &out,
+            Some(4),
+            &|| false,
+            |url, staging, _| {
+                let bytes = match url {
+                    "exact" => [gzip(b"abcd"), gzip(b"efgh")].concat(),
+                    "over" => [gzip(b"abcdefgh"), gzip(b"i")].concat(),
+                    "plain" => b"abcdefghi".to_vec(),
+                    _ => {
+                        let mut broken = gzip(b"abc");
+                        broken.pop();
+                        broken
+                    }
+                };
+                stage_bytes(staging, &bytes)
+            },
+        )
         .unwrap();
         assert_eq!((stats.ok, stats.fail, stats.bytes), (1, 3, 8));
         assert!(stats
@@ -641,6 +686,36 @@ mod tests {
         assert_eq!(std::fs::read(out.join("exact")).unwrap(), b"abcdefgh");
         assert_eq!(std::fs::read(out.join("over")).unwrap(), b"previous");
         assert_eq!(std::fs::read_dir(out).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn fetch_all_stops_early_when_cancelled() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("sources");
+        let cfg = cfg_with_root(root.path());
+        let inputs: Vec<_> = (0..4)
+            .map(|i| (format!("s{i}"), format!("http://example.invalid/{i}")))
+            .collect();
+        let cancelled = AtomicBool::new(false);
+        let calls = AtomicUsize::new(0);
+        let err = fetch_all_with(
+            &cfg,
+            &inputs,
+            &out,
+            Some(1),
+            &|| cancelled.load(Ordering::SeqCst),
+            |_, staging, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                cancelled.store(true, Ordering::SeqCst);
+                stage_bytes(staging, b"ok")
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("取消"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!root.path().join("sources.index.json").exists());
     }
 }
 
@@ -786,12 +861,19 @@ mod scheduling_tests {
         ];
         for i in 0..4 {
             let run = crate::state::new_run(&cfg, None)?;
-            let stats = fetch_all_with(&cfg, &items, &run.file("sources"), None, |url, dir, _| {
-                if url == "a" {
-                    bail!("offline")
-                }
-                Ok((tempfile::NamedTempFile::new_in(dir)?, 0))
-            })?;
+            let stats = fetch_all_with(
+                &cfg,
+                &items,
+                &run.file("sources"),
+                None,
+                &|| false,
+                |url, dir, _| {
+                    if url == "a" {
+                        bail!("offline")
+                    }
+                    Ok((tempfile::NamedTempFile::new_in(dir)?, 0))
+                },
+            )?;
             assert_eq!(stats.ok, 1);
             assert_eq!(stats.fail, usize::from(i < 3));
             let rows: serde_json::Value =
@@ -863,6 +945,7 @@ mod scheduling_tests {
             &items,
             &run.file("sources"),
             Some(1),
+            &|| false,
             |url, dir, _| {
                 seen.lock().unwrap().push(url.to_string());
                 Ok((tempfile::NamedTempFile::new_in(dir)?, 0))

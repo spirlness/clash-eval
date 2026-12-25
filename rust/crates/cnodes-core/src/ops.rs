@@ -227,6 +227,8 @@ pub fn read_summary(run: &Run) -> Result<Option<RunSummary>> {
 
 mod health;
 pub use health::{health, HealthReport};
+mod prune;
+pub use prune::{prune, PruneArgs, PruneCategory, PruneReport};
 
 fn elapsed_since(started_at: &str) -> u64 {
     DateTime::parse_from_rfc3339(started_at)

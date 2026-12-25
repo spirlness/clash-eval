@@ -305,7 +305,16 @@ netstat -ano | findstr "9099 7893"
 
 ## 文件保留与清理
 
-运行目录主要占用来自下载源与 `pool.json`，规模随成功下载数和候选量变化。可先按
+可使用 `cnodes prune` 安全预览和清理过期运行目录、手机端旧版本与已提交的电脑备份（默认 dry-run，不删除任何文件）：
+
+```powershell
+.\cnodes.cmd prune
+.\cnodes.cmd prune --apply --keep-runs 20 --keep-generations 5 --keep-backups 20 --min-age-mins 10
+```
+
+清理逻辑全程不跟随符号链接，并始终保留：活动手机版本（`.cnodes-current`）、最近一次成功维护、状态为 `running` 或摘要损坏的运行、未过期或损坏的 `checkpoint.json`、非 `committed` 的备份事务（及包含此类备份的运行），以及最近 `--min-age-mins` 分钟内修改过的目录。
+
+运行目录主要占用来自下载源与 `pool.json`，规模随成功下载数和候选量变化。也可先按
 创建时间列出目录，自定义名称也适用。
 
 ```powershell
