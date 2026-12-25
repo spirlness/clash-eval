@@ -33,8 +33,10 @@ function Wait-MaintenanceLock {
     }
 }
 if ($SkipReplay -and $ReplayOnly) { throw '-SkipReplay and -ReplayOnly cannot be used together' }
-if ($ReplayOnly -and $Suite -eq 'Fast') { throw '-ReplayOnly is not valid with -Suite Fast' }
-if ($SmokeShard -and $Suite -in 'Fast','Bench') { throw "-SmokeShard is not valid with -Suite $Suite" }
+if ($SkipReplay -and $Suite -ne 'CI') { throw '-SkipReplay is only valid with -Suite CI' }
+if ($ReplayOnly -and $Suite -ne 'CI') { throw '-ReplayOnly is only valid with -Suite CI' }
+if ($SmokeShard -and $Suite -ne 'CI') { throw '-SmokeShard is only valid with -Suite CI' }
+if ($BuildProfile -notin 'Auto','CandidateRelease' -and $Suite -ne 'CI') { throw "-BuildProfile $BuildProfile is only valid with -Suite CI" }
 Push-Location (Split-Path $PSScriptRoot -Parent)
 $names = @('CNODES_REJECT_IN_USER','CNODES_FAIL_SWITCH_LANES','CNODES_FAIL_HS','CNODES_SLOW_FIRST','CNODES_TIMEOUT_BURST','CNODES_FAIL_LANES','CNODES_CRASH_PHASE','CNODES_PRIMARY_FAULT','CNODES_CONFIG','CNODES_ROOT','CNODES_PROFILE','CNODES_BASELINE','CNODES_SAMPLES','CNODES_FAIL_SWITCH','CNODES_FAIL_SECONDARY','CNODES_FIXTURE_DELAY','CNODES_INTERRUPT_DELAY','CARGO_TARGET_DIR','CARGO_NET_OFFLINE','CNODES_MEASURE','CNODES_TEST_MIHOMO','CNODES_TEST_COUNTRY_MMDB')
 $previous = @{}
@@ -68,7 +70,7 @@ try {
     $report = if ($SmokeShard) { "rust/target/check-$Suite-$SmokeShard.json" } else { "rust/target/check-$Suite.json" }
     $smokePath = if ($SmokeShard) { "rust/target/smoke-$SmokeShard.jsonl" } else { "rust/target/smoke.jsonl" }
     New-Item -ItemType Directory -Force rust/target | Out-Null
-    $metadata = [ordered]@{suite=$Suite; profile=$profileDir; started=(Get-Date -Format o); passed=$false}
+    $metadata = [ordered]@{suite=$Suite; profile=$profileDir; started=(Get-Date -Format o); smokeCompleted=$false; passed=$false}
     if ($SmokeShard) { $metadata.shard = $SmokeShard }
     $metadata | ConvertTo-Json | Set-Content $report
     $manifest = @('--manifest-path','rust\Cargo.toml')
@@ -121,9 +123,10 @@ try {
         $fullReport = 'rust/target/check-Full.json'
         if (Test-Path -LiteralPath $fullReport) {
             $full = Get-Content -Raw $fullReport | ConvertFrom-Json
-            $reuse = $full.passed -and $full.candidate -eq $metadata.candidate -and $full.mihomo -eq $metadata.mihomo -and $full.countryDb -eq $metadata.countryDb
+            $reuse = ($full.passed -eq $true) -and ($full.smokeCompleted -eq $true) -and $full.candidate -eq $metadata.candidate -and $full.mihomo -eq $metadata.mihomo -and $full.countryDb -eq $metadata.countryDb
         }
         $metadata.reusedFullSmoke = $reuse
+        if ($reuse) { $metadata.smokeCompleted = $true }
     }
     if ($Suite -eq 'Bench') {
         if (!$Baseline) { $Baseline = 'rust/target/baselines/f180d29/cnodes.exe' }
@@ -158,6 +161,7 @@ try {
             @('rust/test-support/replay.cjs','--smoke')
         }
         Invoke-CheckedCommand node $replayArgs | Tee-Object -FilePath $smokePath
+        if (!$SmokeShard) { $metadata.smokeCompleted = $true }
     }
     if ($Suite -eq 'Live') {
         $liveArgs = @('run','--locked','--quiet','-p','cnodes-test-support') + $manifest +
