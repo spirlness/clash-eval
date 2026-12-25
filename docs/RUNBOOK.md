@@ -200,8 +200,9 @@ netstat -ano | findstr 59192    # 端口以 phone.port 为准
 安装计划任务（会修改当前用户的 Windows 任务计划，不需要管理员权限）：
 
 ```powershell
-.\cnodes.cmd ops install --daily-at 03:17              # 每日维护只更新手机端
-.\cnodes.cmd ops install --apply --daily-at 03:17      # 同时下发电脑端
+.\cnodes.cmd ops install --daily-at 03:17                        # 每日维护只更新手机端
+.\cnodes.cmd ops install --apply --daily-at 03:17                # 同时下发电脑端
+.\cnodes.cmd ops install --apply --daily-at 09:00 --every-hours 3 # 每日 09:00 起每 3 小时执行（09/12/15/18/21）
 .\cnodes.cmd ops status
 ```
 
@@ -210,7 +211,7 @@ netstat -ano | findstr 59192    # 端口以 phone.port 为准
 
 | 任务 | 触发 | 行为 |
 | --- | --- | --- |
-| `<prefix>-maintain` | 每日 `--daily-at` | `cnodes maintain`（安装时带 `--apply` 则加 `--apply`）；错过时间尽快补跑，失败最多重启 3 次 |
+| `<prefix>-maintain` | 每日 `--daily-at`（可叠加 `--every-hours 1–23` 在当天重复） | `cnodes maintain`（安装时带 `--apply` 则加 `--apply`）；错过时间尽快补跑，失败最多重启 3 次 |
 | `<prefix>-serve` | 用户登录时 | `cnodes serve`；安装后立即启动，失败最多重启 10 次 |
 
 两个任务都以当前用户身份、交互式登录方式运行：**用户未登录或机器睡眠时不执行**。

@@ -36,7 +36,7 @@ function Test-VbsMatch($actual) {
 
 function Get-OwnedTask($item) {
     # Only the root folder is used by this installer. Enumeration errors are fatal.
-    $tasks = @(Get-ScheduledTask | Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq $item.name })
+    $tasks = @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq $item.name })
     if (!$tasks.Count) { return }
     $task = $tasks[0]
     $actions = @($task.Actions)
@@ -65,20 +65,22 @@ function Write-Launcher($path, $text) {
 }
 
 function Register-Launcher($item, $replace) {
-    $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument ('"{0}" "{1}"' -f $plan.vbs_path, $item.path) -WorkingDirectory $plan.root
+    $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument ('"{0}" "{1}"' -f $plan.vbs_path, $item.path) -WorkingDirectory $plan.root -ErrorAction Stop
     if ($item.kind -eq 'serve') {
-        $trigger = New-ScheduledTaskTrigger -AtLogOn
+        $trigger = New-ScheduledTaskTrigger -AtLogOn -ErrorAction Stop
         $count = 10
         $interval = 1
         $limit = [TimeSpan]::Zero
     } else {
-        $trigger = New-ScheduledTaskTrigger -Daily -At $plan.time
+        $times = @($plan.times)
+        if (!$times.Count -and $plan.time) { $times = @($plan.time) }
+        $trigger = @($times | ForEach-Object { New-ScheduledTaskTrigger -Daily -At $_ -ErrorAction Stop })
         $count = 3
         $interval = 5
         $limit = New-TimeSpan -Hours 6
     }
-    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -RestartCount $count -RestartInterval (New-TimeSpan -Minutes $interval) -ExecutionTimeLimit $limit -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    Register-ScheduledTask -TaskPath '\' -TaskName $item.name -Action $action -Trigger $trigger -Settings $settings -Description ('cnodes ' + $item.kind) -Force:$replace | Out-Null
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -RestartCount $count -RestartInterval (New-TimeSpan -Minutes $interval) -ExecutionTimeLimit $limit -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ErrorAction Stop
+    Register-ScheduledTask -TaskPath '\' -TaskName $item.name -Action $action -Trigger $trigger -Settings $settings -Description ('cnodes ' + $item.kind) -Force:$replace -ErrorAction Stop | Out-Null
 }
 
 function Get-TaskEnginePids($taskName) {
@@ -109,7 +111,7 @@ function Get-TaskEnginePids($taskName) {
 function Get-ProcessTreeSnapshot($rootPids) {
     $roots = @($rootPids | Where-Object { $_ -gt 0 })
     if (!$roots.Count) { return @() }
-    $procs = @(Get-CimInstance -ClassName Win32_Process)
+    $procs = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)
     $byPid = @{}
     $children = @{}
     foreach ($p in $procs) {
@@ -163,7 +165,7 @@ function Get-AliveSnapshotEntries($snapshot) {
     $items = @($snapshot)
     if (!$items.Count) { return @() }
     $byPid = @{}
-    foreach ($p in @(Get-CimInstance -ClassName Win32_Process)) {
+    foreach ($p in @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)) {
         $byPid[[int]$p.ProcessId] = $p
     }
     $alive = [Collections.Generic.List[object]]::new()
@@ -216,7 +218,7 @@ function Stop-ProcessTreeResiduals($snapshot) {
 function Stop-RunningServiceTask($item, $task) {
     $rootPids = @(Get-TaskEnginePids $item.name)
     $tree = @(Get-ProcessTreeSnapshot $rootPids)
-    Stop-ScheduledTask -InputObject $task
+    Stop-ScheduledTask -InputObject $task -ErrorAction Stop
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 250
         $task = Get-OwnedTask $item
@@ -256,7 +258,7 @@ foreach ($item in $plan.items) {
             if ($vbsOld) {
                 $otherTask = $false
                 foreach ($taskName in @($plan.all_task_names)) {
-                    $hits = @(Get-ScheduledTask | Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq $taskName })
+                    $hits = @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq $taskName })
                     if ($hits.Count -gt 0) { $otherTask = $true; break }
                 }
                 if (!$otherTask) { throw ('存在未关联的静默脚本，请先检查 ' + $plan.vbs_path) }
@@ -270,13 +272,13 @@ foreach ($item in $plan.items) {
         if ($task.State -in 'Running','Queued') {
             Stop-RunningServiceTask $item $task
         }
-        Start-ScheduledTask -InputObject $task
+        Start-ScheduledTask -InputObject $task -ErrorAction Stop
         'started'
         return
     }
     $xml = $null
     if ($task) {
-        $xml = Export-ScheduledTask -TaskPath '\' -TaskName $item.name
+        $xml = Export-ScheduledTask -TaskPath '\' -TaskName $item.name -ErrorAction Stop
         if (!$xml) { throw '无法备份已有计划任务' }
     }
     $old[$item.name] = @{xml=$xml; text=$text}
@@ -303,7 +305,7 @@ try {
             Register-Launcher $item ([bool]$prior.xml)
             $changed += $item
         } elseif ($plan.mode -eq 'uninstall' -and $prior.xml) {
-            Unregister-ScheduledTask -TaskName $item.name -TaskPath '\' -Confirm:$false
+            Unregister-ScheduledTask -TaskName $item.name -TaskPath '\' -Confirm:$false -ErrorAction Stop
             $changed += $item
             if (Get-OwnedTask $item) { throw ('注销未完成 ' + $item.name) }
         }
@@ -334,9 +336,9 @@ try {
             $prior = $old[$item.name]
             $current = Get-OwnedTask $item
             if ($prior.xml) {
-                Register-ScheduledTask -TaskPath '\' -TaskName $item.name -Xml $prior.xml -Force | Out-Null
+                Register-ScheduledTask -TaskPath '\' -TaskName $item.name -Xml $prior.xml -Force -ErrorAction Stop | Out-Null
             } elseif ($current) {
-                Unregister-ScheduledTask -TaskPath '\' -TaskName $item.name -Confirm:$false
+                Unregister-ScheduledTask -TaskPath '\' -TaskName $item.name -Confirm:$false -ErrorAction Stop
             }
         } catch { $errors += $_.Exception.Message }
     }
@@ -370,5 +372,5 @@ if ($plan.mode -eq 'install') {
     if ($serveTask -and $serveTask.State -in 'Running','Queued') {
         Stop-RunningServiceTask $serveItem $serveTask
     }
-    Start-ScheduledTask -TaskPath '\' -TaskName $serveItem.name
+    Start-ScheduledTask -TaskPath '\' -TaskName $serveItem.name -ErrorAction Stop
 }

@@ -29,7 +29,7 @@ function New-Object {
     return Microsoft.PowerShell.Utility\New-Object -TypeName $TypeName
 }
 function Get-CimInstance {
-    param([string]$ClassName)
+    param([string]$ClassName, [string]$ErrorAction)
     if ($ClassName -eq 'Win32_Process') {
         return @($script:mockProcs.Values)
     }
@@ -45,28 +45,47 @@ function Stop-MockProcess($entry) {
 # Aliases outrank functions in command resolution, so this shadows the production
 # Stop-VerifiedProcess defined inside the management script block without editing it.
 Set-Alias -Name Stop-VerifiedProcess -Value Stop-MockProcess -Scope Script
-function Get-ScheduledTask { $tasks.Values }
-function New-ScheduledTaskAction($Execute,$Argument,$WorkingDirectory) {
+function Get-ScheduledTask {
+    param([string]$ErrorAction)
+    $tasks.Values
+}
+function New-ScheduledTaskAction($Execute,$Argument,$WorkingDirectory,$ErrorAction) {
     [pscustomobject]@{ Execute=$Execute; Arguments=$Argument; WorkingDirectory=$WorkingDirectory }
 }
-function New-ScheduledTaskTrigger { }
-function New-ScheduledTaskSettingsSet { }
-function Export-ScheduledTask($TaskPath,$TaskName) { $tasks[$TaskName] | ConvertTo-Json -Compress }
-function Register-ScheduledTask($TaskPath,$TaskName,$Action,$Xml,$Trigger,$Description,$Settings,[switch]$Force) {
+function New-ScheduledTaskTrigger {
+    param([switch]$AtLogOn, [switch]$Daily, [string]$At, [string]$ErrorAction)
+    [pscustomobject]@{ AtLogOn = [bool]$AtLogOn; Daily = [bool]$Daily; At = $At }
+}
+function New-ScheduledTaskSettingsSet {
+    param(
+        [switch]$StartWhenAvailable,
+        [string]$MultipleInstances,
+        [int]$RestartCount,
+        [TimeSpan]$RestartInterval,
+        [TimeSpan]$ExecutionTimeLimit,
+        [switch]$AllowStartIfOnBatteries,
+        [switch]$DontStopIfGoingOnBatteries,
+        [string]$ErrorAction
+    )
+}
+function Export-ScheduledTask($TaskPath,$TaskName,$ErrorAction) { $tasks[$TaskName] | ConvertTo-Json -Compress }
+function Register-ScheduledTask($TaskPath,$TaskName,$Action,$Xml,$Trigger,$Description,$Settings,[switch]$Force,$ErrorAction) {
+    if ($ErrorAction -ne 'Stop') { throw 'missing-error-action-stop-on-register' }
     if ($Xml) { $tasks[$TaskName] = $Xml | ConvertFrom-Json; return }
     if ($fail -eq $TaskName) { throw 'register-failed' }
-    $tasks[$TaskName]=[pscustomobject]@{TaskPath=$TaskPath;TaskName=$TaskName;Actions=$Action;State='Ready'}
+    $tasks[$TaskName]=[pscustomobject]@{TaskPath=$TaskPath;TaskName=$TaskName;Actions=$Action;Triggers=@($Trigger);State='Ready'}
 }
-function Unregister-ScheduledTask($TaskName,$TaskPath,$Confirm) {
+function Unregister-ScheduledTask($TaskName,$TaskPath,$Confirm,$ErrorAction) {
+    if ($ErrorAction -ne 'Stop') { throw 'missing-error-action-stop-on-unregister' }
     if ($fail -eq $TaskName) { throw 'remove-failed' }
     $tasks.Remove($TaskName)
 }
-function Start-ScheduledTask($TaskName,$TaskPath,$InputObject) {
+function Start-ScheduledTask($TaskName,$TaskPath,$InputObject,$ErrorAction) {
     if ($InputObject) { $TaskName=$InputObject.TaskName }
     $tasks[$TaskName].State='Running'
     $events.Add('start-'+$TaskName)
 }
-function Stop-ScheduledTask($InputObject) {
+function Stop-ScheduledTask($InputObject,$ErrorAction) {
     $InputObject.State='Ready'
     $events.Add('stop-'+$InputObject.TaskName)
     # Real Windows Task Scheduler stops only the EnginePID (wscript.exe) and leaves children alive.
@@ -102,6 +121,10 @@ if ($tasks.Count -or (Test-Path $serve.path) -or (Test-Path $maintain.path) -or 
 $fail=''
 Invoke-Management install
 if ($tasks.Count -ne 2 -or (Invoke-Management restart) -ne 'started') {throw 'restart'}
+$expectedTimes = @($spec.times)
+if (!$expectedTimes.Count -and $spec.time) { $expectedTimes = @($spec.time) }
+if (@($tasks[$maintain.name].Triggers).Count -ne $expectedTimes.Count) {throw 'wrong-trigger-count'}
+if ((@($tasks[$maintain.name].Triggers | ForEach-Object { $_.At }) -join ',') -ne ($expectedTimes -join ',')) {throw 'wrong-trigger-times'}
 if (!(Test-Path $spec.vbs_path)) {throw 'missing-vbs'}
 if ($tasks[$serve.name].Actions.Execute -ne 'wscript.exe' -or
     $tasks[$serve.name].Actions.Arguments -ne ('"{0}" "{1}"' -f $spec.vbs_path, $serve.path)) {

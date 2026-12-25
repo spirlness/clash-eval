@@ -73,7 +73,7 @@ Windows 日常推荐直接双击根目录的 `start.cmd` 打开交互式中文�
 | `sources` | 统计近期源健康，check 会实际下载 | `status` / `report` / `check` |
 | `resume` | 在原目录中续跑未完成的维护 | `--run` / `--apply` |
 | `maintain` | 恢复中断事务后执行 fetch → pool → scan → verify → phone → pc | `--sources` `--mode` `--throughput` `--apply` `--preview` `--bypass` |
-| `ops install` | 安装每日维护与登录启动服务任务 | `--apply` `--daily-at 03:17` |
+| `ops install` | 安装每日维护与登录启动服务任务 | `--apply` `--daily-at 03:17` `--every-hours 3` |
 | `ops restart-serve` | 按当前配置重启手机订阅任务，未安装时前台启动 | — |
 | `ops status` / `ops uninstall` | 查看 / 卸载本工具的计划任务 | — |
 | `prune` | 安全清理旧运行目录、手机旧版本与已完结备份（默认 dry-run） | `--apply` `--keep-runs` `--keep-generations` `--keep-backups` `--min-age-mins` |

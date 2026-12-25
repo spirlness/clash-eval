@@ -23,20 +23,32 @@ pub fn install(
     cfg: &Config,
     apply: bool,
     daily_at: &str,
+    every_hours: Option<u32>,
     config_path: Option<&Path>,
 ) -> Result<Installed> {
     ensure_windows()?;
-    let time = normalize_time(daily_at)?;
+    let times = daily_schedule_times(daily_at, every_hours)?;
     let prefix = task_prefix(cfg)?;
     let dir = cfg.path("paths.data", Some("data"))?.join("ops");
     std::fs::create_dir_all(&dir)?;
 
-    manage(cfg, "install", apply, &time, config_path)?;
+    manage(cfg, "install", apply, &times, config_path)?;
     let tasks = vec![format!("{prefix}-maintain"), format!("{prefix}-serve")];
-    log(format!(
-        "已安装计划任务 {}（每日 {time}）及 {}",
-        tasks[0], tasks[1]
-    ));
+    if let Some(hours) = every_hours.filter(|_| times.len() > 1) {
+        log(format!(
+            "已安装计划任务 {}（每日 {} 起每 {} 小时：{}）及 {}",
+            tasks[0],
+            times[0],
+            hours,
+            times.join("、"),
+            tasks[1]
+        ));
+    } else {
+        log(format!(
+            "已安装计划任务 {}（每日 {}）及 {}",
+            tasks[0], times[0], tasks[1]
+        ));
+    }
     Ok(Installed {
         tasks,
         directory: dir,
@@ -44,13 +56,13 @@ pub fn install(
 }
 
 pub fn uninstall(cfg: &Config) -> Result<()> {
-    manage(cfg, "uninstall", false, "", cfg.source.as_deref())?;
+    manage(cfg, "uninstall", false, &[], cfg.source.as_deref())?;
     log("计划任务与生成的启动脚本已卸载");
     Ok(())
 }
 
 pub fn restart_serve(cfg: &Config) -> Result<bool> {
-    match manage(cfg, "restart", false, "", cfg.source.as_deref())?.as_str() {
+    match manage(cfg, "restart", false, &[], cfg.source.as_deref())?.as_str() {
         "missing" => Ok(false),
         "started" => Ok(true),
         other => bail!("无法确认服务任务状态：{other}"),
@@ -114,7 +126,7 @@ fn task_plan(
     cfg: &Config,
     mode: &str,
     apply: bool,
-    time: &str,
+    times: &[String],
     config: Option<&Path>,
 ) -> Result<String> {
     let prefix = task_prefix(cfg)?;
@@ -167,7 +179,8 @@ fn task_plan(
     Ok(serde_json::json!({
         "mode": mode,
         "root": cfg.root,
-        "time": time,
+        "time": times.first().map(String::as_str).unwrap_or(""),
+        "times": times,
         "all_task_names": [format!("{prefix}-serve"), format!("{prefix}-maintain")],
         "vbs_path": dir.join("cnodes-silent.vbs"),
         "vbs_text": SILENT_VBS,
@@ -181,11 +194,11 @@ fn manage(
     cfg: &Config,
     mode: &str,
     apply: bool,
-    time: &str,
+    times: &[String],
     config: Option<&Path>,
 ) -> Result<String> {
     ensure_windows()?;
-    let plan = task_plan(cfg, mode, apply, time, config)?;
+    let plan = task_plan(cfg, mode, apply, times, config)?;
     run_with_plan(MANAGEMENT, &plan)
 }
 
@@ -228,6 +241,28 @@ pub fn normalize_time(raw: &str) -> Result<String> {
         bail!("时间格式应为 00:00–23:59：{raw}");
     }
     Ok(format!("{hour:02}:{minute:02}"))
+}
+
+/// 根据每日首次时间与可选小时步长生成当天内的全部触发时间（`HH:MM`）。
+pub fn daily_schedule_times(daily_at: &str, every_hours: Option<u32>) -> Result<Vec<String>> {
+    let start = normalize_time(daily_at)?;
+    let Some(step) = every_hours else {
+        return Ok(vec![start]);
+    };
+    if !(1..=23).contains(&step) {
+        bail!("--every-hours 应在 1 到 23 之间：{step}");
+    }
+    let mut parts = start.split(':');
+    let hour: u32 = parts.next().unwrap_or("0").parse()?;
+    let minute: u32 = parts.next().unwrap_or("0").parse()?;
+    let mut total = hour * 60 + minute;
+    let step_mins = step * 60;
+    let mut times = Vec::new();
+    while total < 24 * 60 {
+        times.push(format!("{:02}:{:02}", total / 60, total % 60));
+        total += step_mins;
+    }
+    Ok(times)
 }
 
 fn task_prefix(cfg: &Config) -> Result<String> {
@@ -424,6 +459,25 @@ mod tests {
     }
 
     #[test]
+    fn daily_schedule_times_expands_intervals_within_day() {
+        assert_eq!(
+            daily_schedule_times("09:00", Some(3)).unwrap(),
+            vec!["09:00", "12:00", "15:00", "18:00", "21:00"]
+        );
+        assert_eq!(
+            daily_schedule_times("9:00", Some(4)).unwrap(),
+            vec!["09:00", "13:00", "17:00", "21:00"]
+        );
+        assert_eq!(daily_schedule_times("03:17", None).unwrap(), vec!["03:17"]);
+        assert_eq!(
+            daily_schedule_times("22:30", Some(3)).unwrap(),
+            vec!["22:30"]
+        );
+        assert!(daily_schedule_times("09:00", Some(0)).is_err());
+        assert!(daily_schedule_times("09:00", Some(24)).is_err());
+    }
+
+    #[test]
     fn task_plan_includes_silent_vbs_and_legacy_scripts() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Config {
@@ -431,8 +485,10 @@ mod tests {
             source: None,
             data: crate::config::defaults(),
         };
-        let raw = task_plan(&cfg, "install", true, "03:17", None).unwrap();
+        let raw = task_plan(&cfg, "install", true, &["03:17".into()], None).unwrap();
         let plan: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(plan["time"].as_str(), Some("03:17"));
+        assert_eq!(plan["times"], serde_json::json!(["03:17"]));
         assert!(plan["vbs_path"]
             .as_str()
             .unwrap()
@@ -501,7 +557,8 @@ mod tests {
         };
         cfg.data["ops"]["task_prefix"] = serde_json::json!("custom");
         std::fs::create_dir_all(dir.path().join("data/ops")).unwrap();
-        let plan = task_plan(&cfg, "install", true, "03:17", None).unwrap();
+        let times = daily_schedule_times("09:00", Some(3)).unwrap();
+        let plan = task_plan(&cfg, "install", true, &times, None).unwrap();
         let script = include_str!("../../../test-support/scheduler-mock.ps1")
             .replace("# MANAGEMENT", MANAGEMENT.trim_start_matches('\u{feff}'));
         assert_eq!(run_with_plan(&script, &plan).unwrap(), "ok");

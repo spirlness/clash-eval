@@ -290,6 +290,9 @@ enum OpsCommand {
         /// 每日维护时间（HH:MM，本机时区）
         #[arg(long, default_value = "03:17")]
         daily_at: String,
+        /// 可选：从 --daily-at 起每隔 N 小时在当天重复执行一次（1–23）
+        #[arg(long)]
+        every_hours: Option<u32>,
     },
     /// 卸载本工具创建的计划任务
     Uninstall,
@@ -650,9 +653,19 @@ fn cmd_ops(cfg: &Config, command: OpsCommand, config_path: Option<&std::path::Pa
             }
             anyhow::bail!("已请求启动任务，但未确认订阅内容，请检查活动版本与服务日志")
         }
-        OpsCommand::Install { apply, daily_at } => {
+        OpsCommand::Install {
+            apply,
+            daily_at,
+            every_hours,
+        } => {
             let _lock = maintenance_lock::MaintenanceLock::acquire()?;
-            scheduler::install(cfg, apply, &daily_at, config_path.or(cfg.source.as_deref()))?;
+            scheduler::install(
+                cfg,
+                apply,
+                &daily_at,
+                every_hours,
+                config_path.or(cfg.source.as_deref()),
+            )?;
             Ok(())
         }
         OpsCommand::Uninstall => {
