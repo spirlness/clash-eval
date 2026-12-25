@@ -988,7 +988,7 @@ mod tests {
                 3,
                 2,
                 "20261210",
-                &HashSet::new()
+                &HashMap::new()
             )),
             ["current", "recent", "other-endpoint"],
         );
@@ -1000,7 +1000,7 @@ mod tests {
                 0,
                 2,
                 "20261210",
-                &HashSet::new()
+                &HashMap::new()
             )),
             ["current", "recent", "other-endpoint", "rotated"],
         );
@@ -1012,7 +1012,7 @@ mod tests {
                 1,
                 1,
                 "20261211",
-                &HashSet::new()
+                &HashMap::new()
             )),
             ["current"],
         );
@@ -1030,17 +1030,20 @@ mod tests {
             .collect();
         let subscribed = HashSet::from([identity_key(&nodes[0])]);
         let recent = HashSet::from([identity_key(&nodes[1])]);
-        let select = |items, sources: &HashSet<String>| {
+        let select = |items, sources: &HashMap<String, u64>| {
             apply_budget(items, &subscribed, &recent, 21, 1, "20261225", sources)
         };
-        let base = select(nodes.clone(), &HashSet::new());
+        let base = select(nodes.clone(), &HashMap::new());
         let keys: HashSet<_> = base.iter().map(identity_key).collect();
         for n in &mut nodes {
             if !keys.contains(&identity_key(n)) {
                 n.insert("_src".into(), json!("productive"));
             }
         }
-        let result = select(nodes.clone(), &HashSet::from(["productive".to_string()]));
+        let result = select(
+            nodes.clone(),
+            &HashMap::from([("productive".to_string(), 4000)]),
+        );
         assert_eq!(result.len(), 21);
         assert_eq!(result[..2], nodes[..2]);
         assert_eq!(
@@ -1050,7 +1053,111 @@ mod tests {
                 .count(),
             4
         );
-        assert_eq!(select(nodes, &HashSet::new()), base);
+        assert_eq!(select(nodes, &HashMap::new()), base);
+    }
+
+    #[test]
+    fn source_contribution_filters_weak_sources_and_weights_by_rate_and_output() {
+        let make = |passed: usize, tested: usize| history::SourceContribution { passed, tested };
+        // 偶发 1 次成功、0 次成功或通过率低于 50% 的弱源均被排除。
+        assert_eq!(make(0, 2).weight(), 0);
+        assert_eq!(make(1, 1).weight(), 0);
+        assert_eq!(make(1, 2).weight(), 0);
+        assert_eq!(make(2, 5).weight(), 0);
+        // 合格源按 passed * (passed / tested) * 1000 赋权，严格单调递增。
+        let w_2_4 = make(2, 4).weight();
+        let w_2_2 = make(2, 2).weight();
+        let w_6_7 = make(6, 7).weight();
+        let w_21_21 = make(21, 21).weight();
+        assert_eq!(w_2_4, 1000);
+        assert_eq!(w_2_2, 2000);
+        assert_eq!(w_6_7, 5142);
+        assert_eq!(w_21_21, 21000);
+        assert!(w_2_4 < w_2_2 && w_2_2 < w_6_7 && w_6_7 < w_21_21);
+
+        let rows: Vec<Node> = vec![
+            serde_json::from_value(json!({"_src": "weak", "_https_ok": true})).unwrap(),
+            serde_json::from_value(json!({"_src": "strong", "_https_ok": true})).unwrap(),
+            serde_json::from_value(json!({"_src": "strong", "_https_ok": true})).unwrap(),
+            serde_json::from_value(json!({"_src": "lowrate", "_https_ok": true})).unwrap(),
+            serde_json::from_value(json!({"_src": "lowrate", "_https_ok": true})).unwrap(),
+            serde_json::from_value(json!({"_src": "lowrate", "_https_ok": false})).unwrap(),
+            serde_json::from_value(json!({"_src": "lowrate", "_https_ok": false})).unwrap(),
+            serde_json::from_value(json!({"_src": "lowrate", "_https_ok": false})).unwrap(),
+        ];
+        let weights = history::source_weights(&rows);
+        assert_eq!(weights, HashMap::from([("strong".to_string(), 2000)]));
+    }
+
+    #[test]
+    fn weighted_quality_budget_allocates_proportionally_and_fills_small_high_yield_sources() {
+        let mut nodes: Vec<Node> = Vec::new();
+        for i in 0..2 {
+            nodes.push(
+                serde_json::from_value(json!({
+                    "server": format!("small{i}.example"), "port": 443, "_src": "small_star", "_why": "new"
+                }))
+                .unwrap(),
+            );
+        }
+        for i in 0..10 {
+            nodes.push(
+                serde_json::from_value(json!({
+                    "server": format!("mid{i}.example"), "port": 443, "_src": "mid_src", "_why": "new"
+                }))
+                .unwrap(),
+            );
+        }
+        for i in 0..10 {
+            nodes.push(
+                serde_json::from_value(json!({
+                    "server": format!("low{i}.example"), "port": 443, "_src": "low_src", "_why": "new"
+                }))
+                .unwrap(),
+            );
+        }
+        for i in 0..60 {
+            nodes.push(
+                serde_json::from_value(json!({
+                    "server": format!("other{i}.example"), "port": 443, "_src": "neutral", "_why": "new"
+                }))
+                .unwrap(),
+            );
+        }
+        let subscribed = HashSet::from([identity_key(&nodes[70])]);
+        let recent = HashSet::from([identity_key(&nodes[71])]);
+        // max_profiles = 32 -> remaining = 31 -> slots = 6；
+        // small_star(w=20000) 只有 2 个端点应全部吃满，其余 4 个名额按权重向 mid_src(w=6000) 倾斜，优于 low_src(w=2000)。
+        let weights = HashMap::from([
+            ("small_star".to_string(), 20_000),
+            ("mid_src".to_string(), 6_000),
+            ("low_src".to_string(), 2_000),
+        ]);
+        let first = apply_budget(
+            nodes.clone(),
+            &subscribed,
+            &recent,
+            32,
+            1,
+            "20261225",
+            &weights,
+        );
+        let second = apply_budget(nodes, &subscribed, &recent, 32, 1, "20261225", &weights);
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 32);
+        // 前 8 项 = subscribed(1) + recent(1) + 加权优先槽位(6)。
+        let priority_slice = &first[..8];
+        let count_in = |items: &[Node], src: &str| {
+            items
+                .iter()
+                .filter(|n| nstr(n, "_src") == Some(src))
+                .count()
+        };
+        assert_eq!(count_in(priority_slice, "small_star"), 2);
+        assert_eq!(count_in(priority_slice, "mid_src"), 3);
+        assert_eq!(count_in(priority_slice, "low_src"), 1);
+        assert!(first.iter().any(|n| subscribed.contains(&identity_key(n))));
+        assert!(first.iter().any(|n| recent.contains(&identity_key(n))));
     }
 
     #[test]
@@ -1091,7 +1198,7 @@ mod tests {
             5,
             4,
             "20261210",
-            &HashSet::new(),
+            &HashMap::new(),
         );
         assert_eq!(nodes.len(), 5);
         assert_eq!(

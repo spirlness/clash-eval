@@ -13,22 +13,21 @@ fn replay_quality_budget() {
     };
     let previous = get_run("CNODES_BUDGET_PREVIOUS");
     let current = get_run("CNODES_BUDGET_CURRENT");
-    let verified = |run: &Run| {
-        node_objects(read_json(&run.file("verified.json"), Value::Null).unwrap())
-            .into_iter()
-            .filter(util::https_verified)
-            .collect::<Vec<_>>()
-    };
-    let prior = verified(&previous);
-    let good: HashSet<_> = verified(&current).iter().map(identity_key).collect();
-    assert!(!prior.is_empty() && !good.is_empty());
-    let productive: HashSet<_> = prior
+    let verified_all =
+        |run: &Run| node_objects(read_json(&run.file("verified.json"), Value::Null).unwrap());
+    let prior_all = verified_all(&previous);
+    let prior: Vec<_> = prior_all
         .iter()
-        .filter_map(|n| nstr(n, "_src"))
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .filter(|n| util::https_verified(n))
         .collect();
-    let recent: HashSet<_> = prior.iter().map(identity_key).collect();
+    let good: HashSet<_> = verified_all(&current)
+        .iter()
+        .filter(|n| util::https_verified(n))
+        .map(identity_key)
+        .collect();
+    assert!(!prior.is_empty() && !good.is_empty());
+    let productive = history::source_weights(&prior_all);
+    let recent: HashSet<_> = prior.iter().map(|n| identity_key(n)).collect();
     let sub = util::load_yaml(&previous.file("pc-preview.yaml")).unwrap();
     let sub = node_objects(sub["proxies"].clone());
     let subscribed: HashSet<_> = sub
@@ -51,23 +50,30 @@ fn replay_quality_budget() {
     }
     let name = current.name();
     let day = name.get(..8).unwrap();
-    let choose = |sources: &HashSet<String>| {
+    let choose = |sources: &HashMap<String, u64>| {
         apply_budget(cleaned.clone(), &subscribed, &recent, 6144, 4, day, sources)
             .iter()
             .map(identity_key)
             .collect::<HashSet<_>>()
     };
-    let a = choose(&HashSet::new());
+    let a = choose(&HashMap::new());
     let b = choose(&productive);
     assert_eq!(a.len(), b.len());
     for protected in [&subscribed, &recent] {
         assert!(a.intersection(protected).all(|key| b.contains(key)));
     }
-    println!("budget={} changed={} known={} available={} baseline_hits={} candidate_hits={} lost={} gained={}",
-        a.len(), a.difference(&b).count(),good.len(),seen.intersection(&good).count(),
-        a.intersection(&good).count(), b.intersection(&good).count(),
+    println!(
+        "budget={} qualified_sources={} changed={} known={} available={} baseline_hits={} candidate_hits={} lost={} gained={}",
+        a.len(),
+        productive.len(),
+        a.difference(&b).count(),
+        good.len(),
+        seen.intersection(&good).count(),
+        a.intersection(&good).count(),
+        b.intersection(&good).count(),
         a.intersection(&good).filter(|k| !b.contains(*k)).count(),
-        b.intersection(&good).filter(|k| !a.contains(*k)).count());
+        b.intersection(&good).filter(|k| !a.contains(*k)).count()
+    );
 }
 
 #[test]
