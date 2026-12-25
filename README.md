@@ -76,6 +76,7 @@ Windows 日常推荐直接双击根目录的 `start.cmd` 打开交互式中文�
 | `ops install` | 安装每日维护与登录启动服务任务 | `--apply` `--daily-at 03:17` |
 | `ops restart-serve` | 按当前配置重启手机订阅任务，未安装时前台启动 | — |
 | `ops status` / `ops uninstall` | 查看 / 卸载本工具的计划任务 | — |
+| `prune` | 安全清理旧运行目录、手机旧版本与已完结备份（默认 dry-run） | `--apply` `--keep-runs` `--keep-generations` `--keep-backups` `--min-age-mins` |
 
 配置依次取显式 `--config`、`CNODES_CONFIG` 和 `config/settings.yaml`。根目录由
 `CNODES_ROOT` 或当前目录决定。用 `CNODES_EXE` 可覆盖 `cnodes.cmd` 选择的二进制，
@@ -83,7 +84,7 @@ Windows 日常推荐直接双击根目录的 `start.cmd` 打开交互式中文�
 
 `--run` 分两类：`fetch` / `maintain` 每次**新建**运行目录（`--run` 只用于命名，重名
 自动追加 `-2` / `-3`）；`pool` / `geo` / `scan` / `verify` / `build-pc` /
-`build-phone` **默认按目录创建时间取最近一次**，`--run` 可指定已有运行；`serve` / `status` / `ops` 不接受
+`build-phone` **默认按目录创建时间取最近一次**，`--run` 可指定已有运行；`init` / `serve` / `daemon` / `status` / `ops` / `prune` 不接受
 `--run`。
 
 `maintain` 创建运行目录后，正常完成或报错退出都会写 `<run>/summary.json`。`status` 据此显示维护
@@ -91,7 +92,7 @@ Windows 日常推荐直接双击根目录的 `start.cmd` 打开交互式中文�
 
 `build-pc --apply` 与 `maintain --apply` 会下发新电脑订阅。`build-pc` 和 `maintain`
 启动时会自动恢复未完成的下发事务，即使是 dry-run 也可能将线上文件恢复为旧版本。
-`scan`、`verify`、`build-pc` 和 `maintain` 共用跨进程锁，已有命令运行时会报忙退出。
+`scan`、`verify`、`build-pc`、`maintain`、`resume` 与 `prune --apply` 共用跨进程锁，已有命令运行时会报忙退出。
 `scan` / `verify` 默认临时关闭 TUN。`--bypass interface|process` 保持 TUN 开启，旁路不可用时中止。`--bypass auto` 在旁路不可用时可临时关闭 TUN，退出前核对恢复结果。恢复失败会返回非零，下一次持锁运行会重试。
 
 ## 数据流

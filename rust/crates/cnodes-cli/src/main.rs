@@ -242,15 +242,15 @@ enum Command {
         #[command(subcommand)]
         command: OpsCommand,
     },
-    /// 安全清理过期运行目录、手机旧版本与已提交备份（默认仅预览）
+    /// 安全清理过期运行目录、手机旧版本与已完结备份（默认仅预览）
     Prune {
-        /// 保留最近 N 个运行目录（另行保护最近成功维护、运行中、有效检查点与 pending 备份）
+        /// 保留最近 N 个运行目录（另行保护最近成功维护、运行中、活跃手动阶段、有效检查点与未完结备份）
         #[arg(long, default_value_t = 20)]
         keep_runs: usize,
         /// 保留最近 N 个手机发布版本（活动版本始终保留）
         #[arg(long, default_value_t = 5)]
         keep_generations: usize,
-        /// 保留最近 N 个已提交的电脑下发备份（非 committed 一律保留）
+        /// 保留最近 N 个已完结（committed/restored）的电脑下发备份（pending 与异常备份一律保留）
         #[arg(long, default_value_t = 20)]
         keep_backups: usize,
         /// 最小修改时间保护窗口（分钟），避免误删刚写入目录
@@ -527,10 +527,10 @@ fn dispatch(
                 if !first {
                     return false;
                 }
-                util::log("收到 Ctrl-C，正在优雅停止守护服务...");
+                util::log("收到停机信号，正在优雅停止守护服务...");
                 true
             }) {
-                bail!("无法安装守护模式 Ctrl-C 处理器");
+                bail!("无法安装守护模式停机信号处理器");
             }
             let daemon_args = DaemonArgs {
                 serve: ServeArgs {
@@ -602,6 +602,9 @@ fn cmd_prune(cfg: &Config, args: cnodes_core::ops::PruneArgs) -> Result<()> {
             count,
             util::human_bytes(cat.bytes)
         ));
+        for err in &cat.failed {
+            util::log(format!("  !! {label}清理失败：{err}"));
+        }
     };
     util::log(format!("== 磁盘清理{mode} =="));
     print_cat("运行目录", &report.runs);
@@ -613,6 +616,12 @@ fn cmd_prune(cfg: &Config, args: cnodes_core::ops::PruneArgs) -> Result<()> {
             report.total_candidates(),
             util::human_bytes(report.total_bytes())
         ));
+    }
+    if report.total_failed() > 0 {
+        bail!(
+            "有 {} 项清理失败，请检查文件占用或权限",
+            report.total_failed()
+        );
     }
     Ok(())
 }

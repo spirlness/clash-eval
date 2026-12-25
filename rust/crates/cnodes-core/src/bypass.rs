@@ -332,12 +332,13 @@ pub fn bind_socket_v4(sock: &Socket, target: SocketAddrV4, bind: &OutboundBind) 
 
 /// 为进程规则旁路准备独立命名的临时内核可执行文件（例如 `coretest/cnodes-mihomo.exe`）。
 pub fn stage_distinct_core_binary(cfg: &Config) -> Result<PathBuf> {
-    let source = crate::core::resolve_exe_file(cfg).ok_or_else(|| {
-        match crate::core::resolve_exe_path(cfg) {
+    let source = crate::core::resolve_exe_file(cfg)
+        .ok_or_else(|| match crate::core::resolve_exe_path(cfg) {
             Some(path) => anyhow::anyhow!("未找到内核可执行文件：{}", path.display()),
             None => anyhow::anyhow!("未配置 clash.exe"),
-        }
-    })?;
+        })?
+        .canonicalize()
+        .context("无法解析内核可执行文件的真实路径")?;
     let coretest = cfg.path("paths.coretest", Some("coretest"))?;
     std::fs::create_dir_all(&coretest)?;
     let alias_name = if cfg!(windows) {
@@ -347,10 +348,10 @@ pub fn stage_distinct_core_binary(cfg: &Config) -> Result<PathBuf> {
     };
     let alias = coretest.join(alias_name);
 
-    if alias.is_file() && source.canonicalize()? == alias.canonicalize()? {
+    if alias.is_file() && source == alias.canonicalize()? {
         return Ok(alias);
     }
-    if alias.exists() {
+    if alias.symlink_metadata().is_ok() {
         std::fs::remove_file(&alias)
             .with_context(|| format!("清理旧进程旁路内核失败：{}", alias.display()))?;
     }
@@ -851,5 +852,36 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
         let alias = stage_distinct_core_binary(&cfg).unwrap();
         assert!(alias.is_file());
         assert!(alias.starts_with(root.path().join("coretest")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_distinct_core_binary_canonicalizes_relative_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let real_dir = root.path().join("cellar/bin");
+        let link_dir = root.path().join("local/bin");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let real_bin = real_dir.join("mihomo");
+        std::fs::write(&real_bin, b"#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&real_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rel_link = link_dir.join("mihomo");
+        symlink("../../cellar/bin/mihomo", &rel_link).unwrap();
+
+        let mut data = config::defaults();
+        data["clash"]["exe"] = json!(rel_link.to_string_lossy().to_string());
+        let cfg = Config {
+            data,
+            source: None,
+            root: root.path().into(),
+        };
+        let alias = stage_distinct_core_binary(&cfg).unwrap();
+        assert!(
+            !alias.symlink_metadata().unwrap().file_type().is_symlink(),
+            "阶段产物不应是悬空相对软链"
+        );
+        assert_eq!(std::fs::read(&alias).unwrap(), b"#!/bin/sh\necho ok\n");
     }
 }

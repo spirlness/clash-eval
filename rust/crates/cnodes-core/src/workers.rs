@@ -36,6 +36,7 @@ pub(crate) fn with_direct_session<T>(
 ) -> Result<T> {
     use crate::bypass::{self, ActiveBypass, BypassMode, BypassSessionGuard};
 
+    check()?;
     let mode = BypassMode::parse(&cfg.get_str("network.bypass_mode", "disable_tun"))?;
     let target = cfg.get_str("network.control_target", "1.2.3.4:443");
     let min_ms = cfg.get_f64("network.control_min_ms", 1500.0);
@@ -84,7 +85,7 @@ pub(crate) fn with_direct_session<T>(
                 false,
             )
         }
-        BypassMode::Auto => try_auto_bypass(cfg, &target, min_ms, probe_timeout)?,
+        BypassMode::Auto => try_auto_bypass(cfg, &target, min_ms, probe_timeout, check)?,
     };
 
     let core_guard = CorePool::default();
@@ -128,6 +129,7 @@ fn try_auto_bypass(
     target: &str,
     min_ms: f64,
     probe_timeout: Duration,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<(
     Arc<TunGuard>,
     Option<crate::bypass::BypassSessionGuard>,
@@ -135,6 +137,7 @@ fn try_auto_bypass(
 )> {
     use crate::bypass::{self, ActiveBypass, BypassSessionGuard};
 
+    check()?;
     if net::tun_state(cfg) == Some(false) {
         let probe_ms = net::control_probe_with_bind(target, probe_timeout, None);
         if probe_ms >= min_ms {
@@ -149,6 +152,7 @@ fn try_auto_bypass(
         }
     }
 
+    check()?;
     let mut fallback_reasons = Vec::new();
     match bypass::resolve_outbound_bind(cfg) {
         Ok(bind) => {
@@ -175,6 +179,7 @@ fn try_auto_bypass(
         Err(err) => fallback_reasons.push(format!("物理网卡不可用({err:#})")),
     }
 
+    check()?;
     match bypass::stage_distinct_core_binary(cfg).and_then(|alias| {
         bypass::check_process_rules(cfg, &alias)?;
         Ok(alias)
@@ -206,6 +211,7 @@ fn try_auto_bypass(
         Err(err) => fallback_reasons.push(format!("进程规则未就绪({err:#})")),
     }
 
+    check()?;
     log(format!(
         "免关 TUN 旁路未就绪（{}），自动回退至临时关闭 TUN 模式",
         fallback_reasons.join("；")
@@ -258,15 +264,19 @@ pub(crate) fn check_interface_dns<'a>(
     Ok(())
 }
 
-fn prepare(cfg: &Config, tun: &TunGuard) -> Result<()> {
-    tun.disable()?;
-    let deadline = Instant::now() + Duration::from_millis(1500);
+fn sleep_while_active(tun: &TunGuard, total: Duration) -> Result<()> {
+    let deadline = Instant::now() + total;
     while Instant::now() < deadline {
         tun.ensure_active()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         std::thread::sleep(remaining.min(Duration::from_millis(50)));
     }
-    tun.ensure_active()?;
+    tun.ensure_active()
+}
+
+fn prepare(cfg: &Config, tun: &TunGuard) -> Result<()> {
+    tun.disable()?;
+    sleep_while_active(tun, Duration::from_millis(1500))?;
 
     let target = cfg.get_str("network.control_target", "1.2.3.4:443");
     let probe_ms = net::control_probe(&target, Duration::from_millis(2500));
@@ -352,5 +362,47 @@ mod tests {
         tun.finish(Ok(())).unwrap();
         assert_eq!(thread.join().unwrap(), [false, true]);
         assert!(!journal.exists());
+    }
+
+    #[test]
+    fn sleep_while_active_aborts_promptly_when_cancelled() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            data: crate::config::defaults(),
+            root: root.path().into(),
+            source: None,
+        };
+        let tun = Arc::new(TunGuard::new_bypass(&cfg, DirectPath::Interface).unwrap());
+        let tun_bg = Arc::clone(&tun);
+        let started = Instant::now();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            tun_bg.cancel();
+        });
+        let err = sleep_while_active(&tun, Duration::from_secs(5)).unwrap_err();
+        h.join().unwrap();
+        assert!(err.to_string().contains("取消"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn with_direct_session_checks_cancellation_before_bypass_probes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut data = crate::config::defaults();
+        data["network"]["bypass_mode"] = serde_json::json!("auto");
+        data["network"]["control_target"] = serde_json::json!("127.0.0.1:1");
+        let cfg = Config {
+            data,
+            root: root.path().into(),
+            source: None,
+        };
+        let run = Run {
+            path: root.path().into(),
+        };
+        let started = Instant::now();
+        let err =
+            with_direct_session(&cfg, &run, &|| bail!("收到停机信号"), |_, _| Ok(())).unwrap_err();
+        assert!(err.to_string().contains("停机信号"), "{err}");
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 }

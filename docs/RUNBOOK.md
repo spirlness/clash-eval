@@ -37,8 +37,7 @@ $run = '<fetch 输出中的运行目录名称>'
 
 `scan` 和 `verify` 需要 Clash 控制器可用。它们会临时关闭 TUN，然后恢复并核对原状态。
 `build-pc --apply` 需要 Clash Verge 正在运行，且配置中的 `clash.runtime` 指向可读的现有
-配置，以便下发失败时恢复。四个命令 `scan`、`verify`、`build-pc`（含预览）和
-`maintain` 共用 Windows 跨进程锁。遇到「另一个 cnodes 进程正在维护 Clash」时，
+配置，以便下发失败时恢复。`scan`、`verify`、`build-pc`（含预览）、`maintain`、`resume` 与 `prune --apply` 共用跨进程维护锁。遇到「另一个 cnodes 进程正在维护 Clash」时，
 等待当前命令结束再重试。
 
 按国家扫描：先 `.\cnodes.cmd geo --run $run --country HK`，再
@@ -104,7 +103,7 @@ proxypool 类项目的入口、YAML/URI 并行拉取的方式、以及为什么 
 `.cnodes-generations/` 下。
 
 旧版平铺目录会在首次成功发布前继续提供服务。完整的旧版本会保留在本机。如需腾出空间，
-在没有构建和服务请求时，按 `.cnodes-current` 的内容识别并保留活动目录，再清理较旧版本。
+优先使用 [cnodes prune](#文件保留与清理) 安全清理过期版本（自动保留 `.cnodes-current` 指向的活动版本）。
 
 ## 下发与回滚
 
@@ -190,7 +189,7 @@ netstat -ano | findstr 59192    # 端口以 phone.port 为准
 
 守护模式下，`--dir`、`--token` 与实际监听端口同时用于 HTTP 服务和后续维护发布。相对目录按启动时的工作目录解析。`--bind` 只控制监听地址，订阅主机仍由 `phone.host` 决定。覆盖参数不改写配置文件。续跑时仍须使用与原运行一致的有效配置，自动令牌从已有文件读取，变更令牌后旧检查点将无法通过校验。已有二维码需要等下一次成功发布才会更新。使用 `--run-on-start` 可立即启动维护。
 
-按 `Ctrl-C` 后，守护进程停止调度。正在进行的下载或解析可能需要等到当前阶段结束。程序在切换阶段、发布手机订阅和下发电脑配置前检查停机信号，已开始的下发事务会完成或回滚。正常处理中断时退出码为 130。
+收到 `Ctrl-C`、Unix `SIGTERM`/`SIGHUP` 或 Windows 控制台关闭/关机事件后，守护进程停止调度并进入优雅收尾：订阅源下载与解压会在源与数据块间尽快取消（单次在途阻塞读仍受 `fetch.timeout` 约束），程序在切换阶段、旁路探测、发布手机订阅和下发电脑配置前均检查停机信号，已开始的下发事务会完成或回滚。正常处理停机信号时退出码为 130。
 
 ### Windows 计划任务
 
@@ -231,7 +230,7 @@ netstat -ano | findstr 59192    # 端口以 phone.port 为准
 - 手机端口没有监听，活动订阅缺失、无效或与 HTTP 返回内容不一致。
 - 控制器访问失败，或电脑订阅无法读取、解析。
 
-`status --json` 中的 `alerts` 是告警数量，`reasons` 返回故障类别，依次检查维护或端口、手机 HTTP、控制器、电脑订阅。仅端口监听不足以确认发布成功。
+`status --json` 中的 `alerts` 是告警数量，`reasons` 返回故障类别，依次检查维护或端口、手机 HTTP（同时校验 `shadowrocket-sub.txt` 与非空 `clash.yaml`）、控制器、电脑订阅；`daemon` 返回脱敏后的守护状态快照（含 `alive` 存活判定，无快照时为 `null`）。仅端口监听不足以确认发布成功。
 
 卸载（只删除本工具创建的两个任务与生成的 `data/ops/*.cmd`，不动其他任务和进程）：
 
@@ -305,14 +304,14 @@ netstat -ano | findstr "9099 7893"
 
 ## 文件保留与清理
 
-可使用 `cnodes prune` 安全预览和清理过期运行目录、手机端旧版本与已提交的电脑备份（默认 dry-run，不删除任何文件）：
+可使用 `cnodes prune` 安全预览和清理过期运行目录、手机端旧版本与已完结（`committed`/`restored`）的电脑备份（默认 dry-run，不删除任何文件）：
 
 ```powershell
 .\cnodes.cmd prune
 .\cnodes.cmd prune --apply --keep-runs 20 --keep-generations 5 --keep-backups 20 --min-age-mins 10
 ```
 
-清理逻辑全程不跟随符号链接，并始终保留：活动手机版本（`.cnodes-current`）、最近一次成功维护、状态为 `running` 或摘要损坏的运行、未过期或损坏的 `checkpoint.json`、非 `committed` 的备份事务（及包含此类备份的运行），以及最近 `--min-age-mins` 分钟内修改过的目录。
+清理逻辑全程不跟随符号链接及 Windows 重解析点（含 NTFS Junction），并始终保留：活动手机版本（`.cnodes-current`）、最近一次正式成功维护（忽略 `preview` 运行）、状态为 `running` 或摘要损坏的运行、正在运行或近期更新的手动分步阶段（`stage-*.json` / `logs/maintain.log`）、未过期或损坏的 `checkpoint.json`、`pending`/异常备份事务（含旧版嵌套运行目录中的备份），以及最近 `--min-age-mins` 分钟内修改过的目录。
 
 运行目录主要占用来自下载源与 `pool.json`，规模随成功下载数和候选量变化。也可先按
 创建时间列出目录，自定义名称也适用。

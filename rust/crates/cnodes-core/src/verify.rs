@@ -711,6 +711,8 @@ fn lpt_queue(sel: &mut [Node]) -> Vec<(usize, &mut Node)> {
 fn build_proxy_client(mixed_port: i64) -> Result<reqwest::blocking::Client> {
     let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{mixed_port}"))?;
     Ok(reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .proxy(proxy)
         .timeout(Duration::from_secs(12))
         .pool_max_idle_per_host(0)

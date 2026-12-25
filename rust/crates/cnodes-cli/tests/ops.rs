@@ -946,3 +946,62 @@ fn prune_defaults_to_dry_run_and_apply_protects_pending_state() {
     assert!(!b_committed.exists());
     assert!(b_pending.exists());
 }
+
+#[test]
+fn status_reports_sanitized_daemon_snapshot_in_text_and_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config/settings.yaml");
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cfg_path,
+        "clash:\n  controller: http://127.0.0.1:1\nphone:\n  port: 2\n",
+    )
+    .unwrap();
+    let ops_dir = tmp.path().join("data/ops");
+    std::fs::create_dir_all(&ops_dir).unwrap();
+    // 使用大 PID 模拟已异常退出（未写 state=stopped）的守护快照。
+    std::fs::write(
+        ops_dir.join("daemon-status.json"),
+        r#"{
+            "state": "sleeping",
+            "pid": 999999999,
+            "schedule": "every 6h",
+            "runs_completed": 4,
+            "runs_failed": 1,
+            "last_status": "error",
+            "last_run_at": "2026-12-24T00:00:00Z",
+            "next_run_at": "2026-12-24T06:00:00Z",
+            "sub_url": "http://127.0.0.1:59192/TOPSECRET/shadowrocket-sub.txt",
+            "last_error": "TOPSECRET_ERR"
+        }"#,
+    )
+    .unwrap();
+
+    let text = binary()
+        .env("CNODES_ROOT", tmp.path())
+        .env_remove("CNODES_CONFIG")
+        .args(["status"])
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(stdout.contains("守护进程：state=sleeping"), "{stdout}");
+    assert!(stdout.contains("最近=error"), "{stdout}");
+    assert!(stdout.contains("快照陈旧"), "{stdout}");
+    assert!(!stdout.contains("TOPSECRET"), "{stdout}");
+
+    let json_out = binary()
+        .env("CNODES_ROOT", tmp.path())
+        .env_remove("CNODES_CONFIG")
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let raw = String::from_utf8(json_out.stdout).unwrap();
+    assert!(!raw.contains("TOPSECRET"), "{raw}");
+    assert!(raw.contains(r#""state":"sleeping""#), "{raw}");
+    assert!(raw.contains(r#""last_status":"error""#), "{raw}");
+    assert!(raw.contains(r#""alive":false"#), "{raw}");
+    assert!(!raw.contains("sub_url"), "{raw}");
+    assert!(!raw.contains("last_error"), "{raw}");
+}

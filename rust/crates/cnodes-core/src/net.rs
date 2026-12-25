@@ -852,13 +852,14 @@ impl FetchClients {
                     if cancelled() {
                         bail!("已中断");
                     }
+                    let terminal_redirect = error.is_redirect();
                     let terminal_not_found = *label == "proxy"
                         && matches!(
                             error.status(),
                             Some(reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE)
                         );
                     errors.push(format!("{label}:{}", failure_kind(&error)));
-                    if terminal_not_found {
+                    if terminal_redirect || terminal_not_found {
                         break;
                     }
                     continue;
@@ -904,6 +905,8 @@ fn failure_kind(error: &reqwest::Error) -> String {
     // URLs may include private tokens. Keep diagnostics limited to the error category.
     if let Some(status) = error.status() {
         format!("HTTP {}", status.as_u16())
+    } else if error.is_redirect() {
+        "不安全的重定向或次数过多".into()
     } else if error.is_timeout() {
         "超时".into()
     } else if error.is_connect() {
@@ -916,54 +919,20 @@ fn failure_kind(error: &reqwest::Error) -> String {
 }
 
 fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, c, _] = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                || (a == 100 && (64..=127).contains(&b)) // CGNAT 100.64.0.0/10
-                || (a == 192 && b == 0 && c == 0)
-                || (a == 192 && b == 0 && c == 2)
-                || (a == 198 && (b == 18 || b == 19)) // Fake-IP / benchmark
-                || (a == 198 && b == 51 && c == 100)
-                || (a == 203 && b == 0 && c == 113)
-                || a >= 240
-        }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_non_global_ip(std::net::IpAddr::V4(v4));
-            }
-            let seg0 = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
-                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
-        }
-    }
+    !crate::parsing::public_endpoint(ip)
 }
 
 fn origin_is_loopback(origin: Option<&url::Url>) -> bool {
     origin.is_some_and(|o| match o.host() {
         Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
         Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Domain(d)) => d.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
         None => false,
     })
 }
 
-fn is_disallowed_resolved_redirect_ip(ip: std::net::IpAddr) -> bool {
-    let normalized = match ip {
-        std::net::IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(std::net::IpAddr::V4)
-            .unwrap_or(std::net::IpAddr::V6(v6)),
-        v4 => v4,
-    };
+fn is_disallowed_resolved_ip(ip: std::net::IpAddr) -> bool {
+    let normalized = ip.to_canonical();
     // 系统 DNS 可能为公网域名返回 TUN Fake-IP（198.18.0.0/15），仅对解析结果放行该网段；
     // 字面量 URL `http://198.18.x.x/` 仍由 is_disallowed_redirect_url 拒绝。
     if let std::net::IpAddr::V4(v4) = normalized {
@@ -975,21 +944,93 @@ fn is_disallowed_resolved_redirect_ip(ip: std::net::IpAddr) -> bool {
     is_non_global_ip(normalized)
 }
 
-fn redirect_domain_resolves_disallowed(target: &url::Url, origin: Option<&url::Url>) -> bool {
-    if origin_is_loopback(origin) {
-        return false;
+fn resolve_safe_direct_addrs_with<F>(
+    host: &str,
+    lookup: F,
+) -> std::result::Result<Vec<SocketAddr>, String>
+where
+    F: FnOnce(&str) -> io::Result<Vec<SocketAddr>>,
+{
+    let trimmed = host.trim_end_matches('.');
+    let addrs = lookup(trimmed).map_err(|err| format!("DNS 解析失败：{err}"))?;
+    if addrs.is_empty() {
+        return Err("DNS 解析结果为空".to_string());
     }
-    let Some(url::Host::Domain(host)) = target.host() else {
-        return false;
-    };
-    let port = target.port_or_known_default().unwrap_or(80);
-    let Ok(addrs) = (host, port).to_socket_addrs() else {
-        // 本机 DNS 无法解析时不阻断代理下载。
-        return false;
-    };
-    addrs
-        .into_iter()
-        .any(|addr| is_disallowed_resolved_redirect_ip(addr.ip()))
+    // 公网来源跳转到 localhost 已在重定向策略层被拒绝；此处仅放行纯回环解析的 localhost（本地测试）。
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        if addrs.iter().all(|addr| addr.ip().is_loopback()) {
+            return Ok(addrs);
+        }
+        return Err("localhost 解析到非回环地址".to_string());
+    }
+    if addrs
+        .iter()
+        .any(|addr| is_disallowed_resolved_ip(addr.ip()))
+    {
+        return Err("拒绝解析到非公网地址的域名".to_string());
+    }
+    Ok(addrs)
+}
+
+type ResolveResult =
+    std::result::Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>>;
+type ResolveSlot = std::sync::Mutex<(Option<ResolveResult>, Option<std::task::Waker>)>;
+
+struct SafeDirectDnsResolver;
+
+struct BlockingResolveFuture {
+    slot: std::sync::Arc<ResolveSlot>,
+}
+
+impl std::future::Future for BlockingResolveFuture {
+    type Output = ResolveResult;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(result) = guard.0.take() {
+            std::task::Poll::Ready(result)
+        } else {
+            guard.1 = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+    }
+}
+
+impl reqwest::dns::Resolve for SafeDirectDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let slot: std::sync::Arc<ResolveSlot> =
+            std::sync::Arc::new(std::sync::Mutex::new((None, None)));
+        let bg = std::sync::Arc::clone(&slot);
+        let spawned = std::thread::Builder::new()
+            .name("cnodes-fetch-dns".into())
+            .spawn(move || {
+                let outcome: ResolveResult = resolve_safe_direct_addrs_with(&host, |h| {
+                    (h, 0).to_socket_addrs().map(Iterator::collect)
+                })
+                .map(|addrs| Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+                .map_err(|msg| -> Box<dyn std::error::Error + Send + Sync> {
+                    Box::new(io::Error::new(io::ErrorKind::PermissionDenied, msg))
+                });
+                let waker = {
+                    let mut guard = bg.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.0 = Some(outcome);
+                    guard.1.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            });
+        if let Err(err) = spawned {
+            return Box::pin(std::future::ready(Err(
+                Box::new(err) as Box<dyn std::error::Error + Send + Sync>
+            )));
+        }
+        Box::pin(BlockingResolveFuture { slot })
+    }
 }
 
 fn is_disallowed_redirect_url(target: &url::Url, origin: Option<&url::Url>) -> bool {
@@ -1021,9 +1062,7 @@ fn fetch_redirect_policy() -> reqwest::redirect::Policy {
             return attempt.error("重定向次数过多");
         }
         let origin = attempt.previous().first();
-        if is_disallowed_redirect_url(attempt.url(), origin)
-            || redirect_domain_resolves_disallowed(attempt.url(), origin)
-        {
+        if is_disallowed_redirect_url(attempt.url(), origin) {
             return attempt.error("拒绝不安全的跨内网或非 HTTP(S) 重定向");
         }
         attempt.follow()
@@ -1033,8 +1072,10 @@ fn fetch_redirect_policy() -> reqwest::redirect::Policy {
 fn build_fetch_client(proxy: Option<&str>, timeout: Duration) -> reqwest::Result<Client> {
     let builder = match proxy {
         // `.proxy()` 会自动关闭系统代理；显式代理优先且不叠加环境代理。
+        // 代理模式下由代理端执行 DNS 解析，避免通过本机直连 DNS 泄漏或无超时阻塞。
         Some(proxy) => Client::builder().proxy(Proxy::all(proxy)?),
-        None => direct_builder(),
+        // 直连模式挂接自定义 DNS 解析器：单次解析校验并钉住 IP，根除 DNS Rebinding（TOCTOU）。
+        None => direct_builder().dns_resolver(std::sync::Arc::new(SafeDirectDnsResolver)),
     };
     // 关闭自动 gzip：Python 的 fetch 返回服务器原始字节，由 sources 判断 magic。
     builder
@@ -1070,28 +1111,8 @@ pub(crate) enum CopyError {
     Cancelled,
 }
 
-/// Stream up to the cap and check one extra byte to distinguish an exact fit from overflow.
-pub(crate) fn copy_limited(
-    reader: &mut impl Read,
-    writer: &mut impl Write,
-    limit: u64,
-) -> std::result::Result<u64, CopyError> {
-    copy_limited_until_cancel(reader, writer, limit, None, &|| false)
-}
-
-/// 带总截止时间校验的流式限长拷贝，避免慢速滴流无限重置单次读超时。
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn copy_limited_until(
-    reader: &mut impl Read,
-    writer: &mut impl Write,
-    limit: u64,
-    deadline: Option<Instant>,
-) -> std::result::Result<u64, CopyError> {
-    copy_limited_until_cancel(reader, writer, limit, deadline, &|| false)
-}
-
-/// 带总截止时间与取消检查的流式限长拷贝。
+/// 带总截止时间与取消检查的流式限长拷贝，避免慢速滴流无限重置单次读超时，
+/// 并多读一字节以区分恰好达限与超限。
 pub(crate) fn copy_limited_until_cancel(
     reader: &mut impl Read,
     writer: &mut impl Write,
@@ -1427,12 +1448,15 @@ mod tests {
         for bad in [
             "http://127.0.0.1:9097/configs",
             "http://[::1]:9097/configs",
+            "http://0.1.2.3/",
             "http://192.168.1.1/",
             "http://10.0.0.1/",
             "http://172.16.0.1/",
             "http://169.254.169.254/latest/meta-data",
             "http://100.64.0.1/",
+            "http://198.18.0.1/configs",
             "http://localhost:8080/",
+            "http://localhost.:8080/",
             "http://printer.local/",
             "file:///etc/passwd",
         ] {
@@ -1444,18 +1468,21 @@ mod tests {
         }
         let ok = url::Url::parse("https://cdn.example.net/list.yaml").unwrap();
         assert!(!is_disallowed_redirect_url(&ok, Some(&origin)));
-        // 本地回环来源之间允许跳转（便于本地单元测试）。
+        // 本地回环来源之间允许跳转（便于本地单元测试），但仍拒绝跳转到非回环私网。
         let local_origin = url::Url::parse("http://127.0.0.1:18080/a").unwrap();
         let local_target = url::Url::parse("http://127.0.0.1:18080/b").unwrap();
+        let lan_target = url::Url::parse("http://192.168.1.1/admin").unwrap();
         assert!(!is_disallowed_redirect_url(
             &local_target,
             Some(&local_origin)
         ));
+        assert!(is_disallowed_redirect_url(&lan_target, Some(&local_origin)));
     }
 
     #[test]
-    fn resolved_redirect_ip_blocks_internal_and_allows_public_or_fake_ip() {
+    fn safe_direct_dns_resolver_blocks_internal_and_pins_public_or_fake_ip() {
         for bad in [
+            "0.1.2.3",
             "127.0.0.1",
             "::1",
             "10.0.0.1",
@@ -1466,34 +1493,89 @@ mod tests {
             "::ffff:127.0.0.1",
             "fc00::1",
             "fe80::1",
+            "100::1",
+            "2001:db8::1",
         ] {
             let ip: std::net::IpAddr = bad.parse().unwrap();
             assert!(
-                is_disallowed_resolved_redirect_ip(ip),
+                is_disallowed_resolved_ip(ip),
                 "resolved IP {bad} should be blocked"
             );
+            let err = resolve_safe_direct_addrs_with("evil.example", |_| {
+                Ok(vec![SocketAddr::new(ip, 0)])
+            });
+            assert!(err.is_err(), "resolver must reject {bad}");
         }
         for good in ["1.1.1.1", "8.8.8.8", "198.18.0.1"] {
             let ip: std::net::IpAddr = good.parse().unwrap();
             assert!(
-                !is_disallowed_resolved_redirect_ip(ip),
+                !is_disallowed_resolved_ip(ip),
                 "resolved IP {good} should be allowed"
             );
+            let pinned = resolve_safe_direct_addrs_with("public.example", |_| {
+                Ok(vec![SocketAddr::new(ip, 0)])
+            })
+            .unwrap();
+            assert_eq!(pinned, vec![SocketAddr::new(ip, 0)]);
         }
-        // 字面量 198.18.x.x URL 仍须被拒绝。
-        let origin = url::Url::parse("https://public.example/sub").unwrap();
-        let fake_literal = url::Url::parse("http://198.18.0.1/configs").unwrap();
-        assert!(is_disallowed_redirect_url(&fake_literal, Some(&origin)));
+        // 混合返回公网与内网地址时必须拒绝（防止多记录绕过）。
+        assert!(resolve_safe_direct_addrs_with("mixed.example", |_| {
+            Ok(vec![
+                "1.1.1.1:0".parse().unwrap(),
+                "127.0.0.1:0".parse().unwrap(),
+            ])
+        })
+        .is_err());
+        // 空解析结果或 DNS 失败必须 fail-closed。
+        assert!(resolve_safe_direct_addrs_with("empty.example", |_| Ok(Vec::new())).is_err());
+        assert!(resolve_safe_direct_addrs_with("fail.example", |_| {
+            Err(io::Error::other("nxdomain"))
+        })
+        .is_err());
+        // localhost 仅允许全部解析为回环。
+        assert!(resolve_safe_direct_addrs_with("localhost", |_| {
+            Ok(vec!["127.0.0.1:0".parse().unwrap()])
+        })
+        .is_ok());
+        assert!(resolve_safe_direct_addrs_with("localhost", |_| {
+            Ok(vec!["192.168.1.1:0".parse().unwrap()])
+        })
+        .is_err());
+    }
 
-        let localhost_target = url::Url::parse("http://localhost:9097/configs").unwrap();
-        assert!(redirect_domain_resolves_disallowed(
-            &localhost_target,
-            Some(&origin)
-        ));
-        let local_origin = url::Url::parse("http://127.0.0.1:18080/a").unwrap();
-        assert!(!redirect_domain_resolves_disallowed(
-            &localhost_target,
-            Some(&local_origin)
-        ));
+    #[test]
+    fn copy_limited_until_cancel_aborts_mid_stream() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ChunkedReader {
+            chunks: usize,
+            cancel: std::sync::Arc<AtomicBool>,
+        }
+        impl Read for ChunkedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.chunks == 0 {
+                    return Ok(0);
+                }
+                self.chunks -= 1;
+                if self.chunks == 2 {
+                    self.cancel.store(true, Ordering::SeqCst);
+                }
+                let n = buf.len().min(4);
+                buf[..n].fill(b'a');
+                Ok(n)
+            }
+        }
+
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let mut reader = ChunkedReader {
+            chunks: 4,
+            cancel: std::sync::Arc::clone(&cancel),
+        };
+        let mut out = Vec::new();
+        let res = copy_limited_until_cancel(&mut reader, &mut out, 1024, None, &|| {
+            cancel.load(Ordering::SeqCst)
+        });
+        assert!(matches!(res, Err(CopyError::Cancelled)));
+        assert_eq!(out.len(), 4);
     }
 }

@@ -70,6 +70,7 @@ impl DirectWorkerClient {
         });
         let client = reqwest::blocking::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .proxy(proxy)
             .timeout(timeout)
             .pool_max_idle_per_host(0)

@@ -138,9 +138,9 @@ fn print_status(
     log("== 无人值守 ==");
     log(format!("  HTTP 内容与活动版本一致 {http}"));
     if let Some(d) = daemon.and_then(Value::as_object) {
+        let state = d.get("state").and_then(Value::as_str).unwrap_or("-");
         let mut line = format!(
-            "  守护进程：state={} pid={} 计划={} 成功={} 失败={}",
-            d.get("state").map_or("-", |v| v.as_str().unwrap_or("-")),
+            "  守护进程：state={state} pid={} 计划={} 成功={} 失败={}",
             d.get("pid").map_or_else(|| "-".to_string(), value_string),
             d.get("schedule").map_or("-", |v| v.as_str().unwrap_or("-")),
             d.get("runs_completed")
@@ -148,8 +148,29 @@ fn print_status(
             d.get("runs_failed")
                 .map_or_else(|| "0".to_string(), value_string),
         );
-        if let Some(next) = d.get("next_run_at").and_then(Value::as_str) {
+        if let Some(last_status) = d
+            .get("last_status")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            line.push_str(&format!(" 最近={last_status}"));
+        }
+        if let Some(last_run) = d
+            .get("last_run_at")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            line.push_str(&format!(" 上次={last_run}"));
+        }
+        if let Some(next) = d
+            .get("next_run_at")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             line.push_str(&format!(" 下次={next}"));
+        }
+        if state != "stopped" && d.get("alive").and_then(Value::as_bool) == Some(false) {
+            line.push_str(" [进程已退出，快照陈旧]");
         }
         log(line);
     }
@@ -309,7 +330,7 @@ fn http_matches_file(
     }
     let mut body = Vec::new();
     response
-        .take(expected.len() as u64 + 1)
+        .take(expected.len().saturating_add(1) as u64)
         .read_to_end(&mut body)?;
     Ok(body == expected)
 }
@@ -323,6 +344,7 @@ fn phone_http_client() -> Result<&'static reqwest::blocking::Client> {
     let built = reqwest::blocking::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
         .timeout(Duration::from_secs(3))
         .build()?;
     let _ = PHONE_HTTP_CLIENT.set(built);
@@ -360,15 +382,68 @@ pub fn phone_http(cfg: &Config) -> Result<bool> {
     let clash_path = active.join("clash.yaml");
     if clash_path.is_file() {
         let clash_expected = std::fs::read(&clash_path)?;
-        if !http_matches_file(
-            client,
-            &format!("http://127.0.0.1:{port}{prefix}/clash.yaml"),
-            &clash_expected,
-        )? {
+        if clash_expected.is_empty()
+            || !http_matches_file(
+                client,
+                &format!("http://127.0.0.1:{port}{prefix}/clash.yaml"),
+                &clash_expected,
+            )?
+        {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+fn process_alive(pid: u32) -> Option<bool> {
+    if pid == 0 {
+        return Some(false);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat_path = format!("/proc/{pid}/stat");
+        match std::fs::read_to_string(&stat_path) {
+            Ok(stat) => {
+                // `/proc/<pid>/stat` 格式为 `<pid> (<comm>) <state> ...`，跳过可能含空格的 comm。
+                let state = stat
+                    .rsplit_once(')')
+                    .and_then(|(_, rest)| rest.trim_start().chars().next());
+                Some(state != Some('Z'))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        // SAFETY: 仅申请查询权限打开指定 PID 句柄并交由 OwnedHandle 自动释放。
+        unsafe {
+            let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if raw.is_null() {
+                return Some(
+                    std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED),
+                );
+            }
+            let handle = OwnedHandle::from_raw_handle(raw);
+            let mut code = 0u32;
+            (GetExitCodeProcess(handle.as_raw_handle(), &mut code) != 0)
+                .then_some(code == STILL_ACTIVE)
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .ok()
+            .map(|st| st.success())
+    }
 }
 
 fn read_daemon_status(cfg: &Config) -> Option<Value> {
@@ -377,9 +452,24 @@ fn read_daemon_status(cfg: &Config) -> Option<Value> {
         .ok()?
         .join("ops")
         .join("daemon-status.json");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
     let Value::Object(raw) = util::read_json(&path, Value::Null).ok()? else {
         return None;
     };
+    let state = raw
+        .get("state")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
     let mut safe = Map::new();
     for key in [
         "state",
@@ -394,6 +484,17 @@ fn read_daemon_status(cfg: &Config) -> Option<Value> {
         if let Some(val) = raw.get(key) {
             safe.insert(key.to_string(), val.clone());
         }
+    }
+    let alive = if state == "stopped" {
+        Some(false)
+    } else {
+        raw.get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|p| u32::try_from(p).ok())
+            .and_then(process_alive)
+    };
+    if let Some(is_alive) = alive {
+        safe.insert("alive".to_string(), Value::Bool(is_alive));
     }
     Some(Value::Object(safe))
 }
@@ -658,6 +759,9 @@ mod tests {
         assert!(phone_http(&cfg).unwrap());
         mismatch.store(true, Ordering::SeqCst);
         assert!(!phone_http(&cfg).unwrap());
+        // 空 clash.yaml 文件即便 HTTP 也返回空串也必须判定为异常。
+        std::fs::write(out.join("clash.yaml"), "").unwrap();
+        assert!(!phone_http(&cfg).unwrap());
         stop.store(true, Ordering::SeqCst);
         handle.join().unwrap();
     }
@@ -667,11 +771,17 @@ mod tests {
         let (dir, cfg) = temp_config();
         assert!(read_daemon_status(&cfg).is_none());
         let path = dir.path().join("data/ops/daemon-status.json");
+
+        // 空对象缺少有效 state 时应返回 None。
+        util::write_json(&path, &serde_json::json!({})).unwrap();
+        assert!(read_daemon_status(&cfg).is_none());
+
+        let current_pid = std::process::id();
         util::write_json(
             &path,
             &serde_json::json!({
                 "state": "sleeping",
-                "pid": 1234,
+                "pid": current_pid,
                 "schedule": "every 6h",
                 "runs_completed": 3,
                 "runs_failed": 1,
@@ -691,8 +801,27 @@ mod tests {
         assert!(!text.contains("clash_url"));
         assert!(!text.contains("last_error"));
         assert_eq!(safe["state"], "sleeping");
-        assert_eq!(safe["pid"], 1234);
+        assert_eq!(safe["pid"], current_pid);
+        assert_eq!(safe["alive"], true);
         assert_eq!(safe["runs_completed"], 3);
         assert_eq!(safe["runs_failed"], 1);
+
+        // 进程已退出但快照未写 stopped 时，alive 必须为 false。
+        util::write_json(
+            &path,
+            &serde_json::json!({"state": "sleeping", "pid": 999_999_999u32}),
+        )
+        .unwrap();
+        let stale = read_daemon_status(&cfg).unwrap();
+        assert_eq!(stale["alive"], false);
+
+        // stopped 状态始终标记 alive=false。
+        util::write_json(
+            &path,
+            &serde_json::json!({"state": "stopped", "pid": current_pid}),
+        )
+        .unwrap();
+        let stopped = read_daemon_status(&cfg).unwrap();
+        assert_eq!(stopped["alive"], false);
     }
 }

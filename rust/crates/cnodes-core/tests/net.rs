@@ -658,3 +658,104 @@ fn fetch_short_circuits_direct_fallback_on_proxy_404_and_410() {
         assert_eq!(target.requests().len(), 1);
     }
 }
+
+#[test]
+fn fetch_blocks_unsafe_redirects_end_to_end_and_stops_fallback() {
+    let secret = MockServer::start(|_| (200, "secret-controller".to_string()));
+    let secret_port = secret
+        .base_url
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+
+    for location in [
+        format!("http://127.0.0.1:{secret_port}/configs"),
+        format!("http://localhost:{secret_port}/configs"),
+        "http://0.1.2.3/internal".to_string(),
+        "http://192.168.1.1/admin".to_string(),
+    ] {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let proxy_url = format!("http://{}", server.server_addr());
+        let loc_bg = location.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let handle = thread::spawn(move || {
+            if let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(5)) {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let resp = Response::empty(302)
+                    .with_header(Header::from_bytes("Location", loc_bg.as_str()).unwrap());
+                let _ = req.respond(resp);
+            }
+        });
+        let cfg = test_config(&closed_port_url(), &proxy_url, true);
+        let err = net::fetch(
+            "http://public.invalid/sub",
+            &cfg,
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap_err()
+        .to_string();
+        handle.join().unwrap();
+        assert!(
+            err.contains("不安全的重定向"),
+            "redirect to {location} should fail as unsafe redirect, got: {err}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(
+            !err.contains("direct:"),
+            "unsafe redirect on proxy must be terminal without falling back to direct: {err}"
+        );
+    }
+    assert!(
+        secret.requests().is_empty(),
+        "internal target must never receive redirected traffic"
+    );
+
+    // 直连回环来源重定向到非回环私网仍必须拦截，但同回环跳转到 localhost 允许通过。
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let port = addr.port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::SeqCst) {
+            let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(20)) else {
+                continue;
+            };
+            let resp = match req.url() {
+                "/to-lan" => Response::from_string("")
+                    .with_status_code(302)
+                    .with_header(Header::from_bytes("Location", "http://192.168.1.1/").unwrap()),
+                "/to-localhost" => Response::from_string("").with_status_code(302).with_header(
+                    Header::from_bytes("Location", format!("http://localhost:{port}/final"))
+                        .unwrap(),
+                ),
+                "/final" => Response::from_string("loopback-ok").with_status_code(200),
+                _ => Response::from_string("").with_status_code(404),
+            };
+            let _ = req.respond(resp);
+        }
+    });
+    let cfg = test_config(&closed_port_url(), "", false);
+    let lan_err = net::fetch(
+        &format!("http://{addr}/to-lan"),
+        &cfg,
+        Some(Duration::from_secs(5)),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(lan_err.contains("不安全的重定向"), "{lan_err}");
+
+    let body = net::fetch(
+        &format!("http://{addr}/to-localhost"),
+        &cfg,
+        Some(Duration::from_secs(5)),
+    )
+    .expect("loopback -> localhost redirect should work via SafeDirectDnsResolver");
+    assert_eq!(body, b"loopback-ok");
+
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+}

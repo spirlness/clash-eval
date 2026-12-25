@@ -2,6 +2,7 @@ use super::*;
 
 const CF_TRACE_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 const IPAPI_EXIT_URL: &str = "http://ip-api.com/json/?fields=countryCode,city,query,isp";
+const MAX_EXIT_RESPONSE_BYTES: u64 = 16 * 1024;
 
 struct ExitInfo {
     exit: Value,
@@ -9,6 +10,17 @@ struct ExitInfo {
     city: Option<Value>,
     ip: Value,
     isp: Value,
+}
+
+fn read_limited_text(resp: reqwest::blocking::Response) -> Result<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    resp.take(MAX_EXIT_RESPONSE_BYTES + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_EXIT_RESPONSE_BYTES {
+        bail!("出口探测响应超过 {MAX_EXIT_RESPONSE_BYTES} 字节");
+    }
+    Ok(String::from_utf8(buf)?)
 }
 
 fn valid_exit_cc(cc: &str) -> bool {
@@ -53,7 +65,7 @@ fn probe_exit_with_urls(
     // 避免破坏 replay.cjs 的请求数契约并防止死节点额外等待。
     let resp = client.get(cf_url).timeout(Duration::from_secs(10)).send()?;
     if resp.status().is_success() {
-        if let Ok(text) = resp.text() {
+        if let Ok(text) = read_limited_text(resp) {
             let mut loc: Option<String> = None;
             let mut ip: Option<String> = None;
             for line in text.lines() {
@@ -98,14 +110,14 @@ fn ipapi_exit_with_url(
         if cancelled() {
             bail!("已中断");
         }
-        // 本 workspace 的 reqwest 未启用 json feature，手动解析响应文本。
+        // 本 workspace 的 reqwest 未启用 json feature，手动限长读取并解析响应文本。
         let parsed = client
             .get(url)
             .timeout(Duration::from_secs(8))
             .send()
             .and_then(|resp| resp.error_for_status())
-            .and_then(|resp| resp.text())
             .map_err(anyhow::Error::from)
+            .and_then(read_limited_text)
             .and_then(|text| serde_json::from_str::<Value>(&text).map_err(anyhow::Error::from))
             .and_then(|value| {
                 let map = value
@@ -118,11 +130,19 @@ fn ipapi_exit_with_url(
                     .map(|s| s.trim().to_ascii_uppercase())
                     .filter(|s| valid_exit_cc(s))
                     .ok_or_else(|| anyhow!("ip-api 未返回有效 countryCode"))?;
+                let opt_str = |key: &str| {
+                    map.get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| Value::String(s.to_string()))
+                        .unwrap_or(Value::Null)
+                };
                 Ok(ExitInfo {
                     exit: Value::String(cc),
-                    city: Some(map.get("city").cloned().unwrap_or(Value::Null)),
-                    ip: map.get("query").cloned().unwrap_or(Value::Null),
-                    isp: map.get("isp").cloned().unwrap_or(Value::Null),
+                    city: Some(opt_str("city")),
+                    ip: opt_str("query"),
+                    isp: opt_str("isp"),
                 })
             });
         match parsed {
@@ -139,9 +159,10 @@ fn ipapi_exit_with_url(
 }
 
 fn exit_client(mixed_port: i64) -> Result<reqwest::blocking::Client> {
-    // GLOBAL 在建立代理连接时生效，每个节点的探测都使用新连接。
+    // GLOBAL 在建立代理连接时生效，每个节点的探测都使用新连接；禁止跟随不可信代理返回的重定向。
     Ok(reqwest::blocking::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .proxy(reqwest::Proxy::all(format!(
             "http://127.0.0.1:{mixed_port}"
         ))?)
@@ -766,5 +787,96 @@ mod tests {
         });
         assert!(err.is_err());
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn probe_exit_rejects_oversized_responses_and_normalizes_non_string_ipapi_fields() {
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let huge = format!("ip=1.2.3.4\nloc=JP\n{}\n", "x".repeat(20 * 1024));
+        let weird_ipapi = json!({
+            "countryCode": "jp",
+            "city": {"nested": true},
+            "query": 12345,
+            "isp": "  GoodISP  "
+        })
+        .to_string();
+        let (cf_url, _, cf_h) = spawn_responder(vec![(200, huge.clone())]);
+        let (ipapi_url, _, ipapi_h) = spawn_responder(vec![(200, weird_ipapi)]);
+        let info = probe_exit_with_urls(
+            &client,
+            &cf_url,
+            &ipapi_url,
+            Duration::from_millis(10),
+            &|| false,
+        )
+        .unwrap();
+        cf_h.join().unwrap();
+        ipapi_h.join().unwrap();
+        assert_eq!(info.exit, json!("JP"));
+        assert_eq!(info.city, Some(Value::Null));
+        assert_eq!(info.ip, Value::Null);
+        assert_eq!(info.isp, json!("GoodISP"));
+
+        // 超大 ip-api 响应也必须拒绝。
+        let (cf_url2, _, cf_h2) = spawn_responder(vec![(200, "loc=XX\n".into())]);
+        let (ipapi_url2, _, ipapi_h2) = spawn_responder(vec![(200, huge.clone()), (200, huge)]);
+        assert!(probe_exit_with_urls(
+            &client,
+            &cf_url2,
+            &ipapi_url2,
+            Duration::from_millis(10),
+            &|| false,
+        )
+        .is_err());
+        cf_h2.join().unwrap();
+        ipapi_h2.join().unwrap();
+    }
+
+    #[test]
+    fn probe_exit_does_not_follow_redirects() {
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let target = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let target_addr = target.server_addr().to_ip().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_bg = Arc::clone(&target_hits);
+        let target_bg = Arc::clone(&target);
+        let target_h = std::thread::spawn(move || {
+            if let Ok(req) = target_bg.recv() {
+                target_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = req.respond(tiny_http::Response::from_string("loc=US\n"));
+            }
+        });
+
+        let redirector = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let redir_addr = redirector.server_addr().to_ip().unwrap();
+        let redir_bg = Arc::clone(&redirector);
+        let redir_h = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok(req) = redir_bg.recv() else { break };
+                let resp = tiny_http::Response::empty(302).with_header(
+                    tiny_http::Header::from_bytes("Location", format!("http://{target_addr}/hit"))
+                        .unwrap(),
+                );
+                let _ = req.respond(resp);
+            }
+        });
+
+        let url = format!("http://{redir_addr}/probe");
+        assert!(
+            probe_exit_with_urls(&client, &url, &url, Duration::from_millis(10), &|| false)
+                .is_err()
+        );
+        redir_h.join().unwrap();
+        target.unblock();
+        target_h.join().unwrap();
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
     }
 }

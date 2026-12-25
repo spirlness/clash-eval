@@ -233,7 +233,14 @@ where
                     let result =
                         fetcher(url, staging.path(), max_download).and_then(|(raw, bytes)| {
                             row.downloaded_bytes = Some(bytes);
-                            store_body(raw, bytes, &outdir.join(file), staging.path(), max_decoded)
+                            store_body(
+                                raw,
+                                bytes,
+                                &outdir.join(file),
+                                staging.path(),
+                                max_decoded,
+                                cancelled,
+                            )
                         });
                     match result {
                         Ok(bytes) => row.written_bytes = Some(bytes),
@@ -303,7 +310,11 @@ fn store_body(
     target: &Path,
     staging: &Path,
     limit: u64,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<u64> {
+    if cancelled() {
+        bail!("已中断");
+    }
     let mut signature = [0; 2];
     if bytes >= 2 {
         raw.rewind().context("读取下载临时文件失败")?;
@@ -315,7 +326,13 @@ fn store_body(
         let mut decoder = flate2::read::MultiGzDecoder::new(raw.as_file_mut());
         let mut decoded =
             tempfile::NamedTempFile::new_in(staging).context("创建解压临时文件失败")?;
-        let size = match net::copy_limited(&mut decoder, &mut decoded, limit) {
+        let size = match net::copy_limited_until_cancel(
+            &mut decoder,
+            &mut decoded,
+            limit,
+            None,
+            cancelled,
+        ) {
             Ok(size) => size,
             Err(CopyError::Limit) => bail!("解压后内容超过 {limit} 字节"),
             Err(CopyError::Read(err)) => return Err(err).context("gzip 解压失败"),
@@ -330,6 +347,9 @@ fn store_body(
         }
         (raw, bytes)
     };
+    if cancelled() {
+        bail!("已中断");
+    }
     complete
         .as_file()
         .sync_all()
@@ -716,6 +736,28 @@ mod tests {
         assert!(err.to_string().contains("取消"), "{err}");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(!root.path().join("sources.index.json").exists());
+    }
+
+    #[test]
+    fn store_body_cancels_gzip_decompression_without_persisting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let staging = root.path().join("staging");
+        let out = root.path().join("sources");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let gz = gzip(&vec![b'x'; 64 * 1024]);
+        let (raw, bytes) = stage_bytes(&staging, &gz).unwrap();
+        let checks = AtomicUsize::new(0);
+        let target = out.join("big");
+        // 前几次检查放行，进入解压循环后触发取消。
+        let err = store_body(raw, bytes, &target, &staging, 1024 * 1024, &|| {
+            checks.fetch_add(1, Ordering::SeqCst) >= 2
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("已中断"), "{err}");
+        assert!(!target.exists());
     }
 }
 

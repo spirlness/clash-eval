@@ -275,9 +275,24 @@ pub fn run_config_test(
     }
 }
 
-/// `run_config_test` 的可失败版本：启动失败、等待失败与超时都返回 `Err`，
-/// 与 Python 版抛出 `FileNotFoundError` / `TimeoutExpired` 的行为一致，
-/// 避免把超时输出误当成 `proxy N:` 校验错误而误删节点。
+fn is_executable_in_path(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn find_in_path_env(
     name: &Path,
     path_env: Option<&std::ffi::OsStr>,
@@ -311,7 +326,7 @@ fn find_in_path_env(
         }
         if !use_pathext {
             let p = dir.join(name);
-            if p.is_file() {
+            if is_executable_in_path(&p) {
                 return Some(p);
             }
             continue;
@@ -330,18 +345,11 @@ fn find_in_path_env(
                 return Some(p);
             }
         }
-        if name.extension().is_none() {
-            let p = dir.join(name);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
     }
     None
 }
 
-/// 展开环境变量并解析 `clash.exe` 对应的实际文件路径（支持绝对路径、相对仓库根路径与 `PATH` 裸命令）。
-pub(crate) fn resolve_exe_file(cfg: &Config) -> Option<PathBuf> {
+fn resolve_exe(cfg: &Config, require_existing: bool) -> Option<PathBuf> {
     let raw = cfg.get_str("clash.exe", "");
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -350,51 +358,38 @@ pub(crate) fn resolve_exe_file(cfg: &Config) -> Option<PathBuf> {
     let expanded = crate::config::expand_vars(trimmed);
     let candidate = PathBuf::from(&expanded);
     if candidate.is_absolute() {
-        return candidate.is_file().then_some(candidate);
+        return (!require_existing || candidate.is_file()).then_some(candidate);
     }
     if expanded.contains(['/', '\\']) {
         let p = cfg.root.join(candidate);
-        return p.is_file().then_some(p);
+        return (!require_existing || p.is_file()).then_some(p);
     }
     let in_root = cfg.root.join(&candidate);
     if in_root.is_file() {
         return Some(in_root);
     }
-    find_in_path_env(
+    let found = find_in_path_env(
         &candidate,
         std::env::var_os("PATH").as_deref(),
         std::env::var_os("PATHEXT").as_deref(),
         cfg!(windows),
-    )
+    );
+    if require_existing {
+        found
+    } else {
+        found.or(Some(candidate))
+    }
+}
+
+/// 展开环境变量并解析 `clash.exe` 对应的实际文件路径（支持绝对路径、相对仓库根路径与 `PATH` 裸命令）。
+pub(crate) fn resolve_exe_file(cfg: &Config) -> Option<PathBuf> {
+    resolve_exe(cfg, true)
 }
 
 /// 展开环境变量并解析 `clash.exe` 路径；含路径分隔符、相对仓库根存在或命中 `PATH` 时返回实际路径，
 /// 否则保留裸命令名以兼容 `PATH` 查找。
 pub(crate) fn resolve_exe_path(cfg: &Config) -> Option<PathBuf> {
-    let raw = cfg.get_str("clash.exe", "");
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let expanded = crate::config::expand_vars(trimmed);
-    let candidate = PathBuf::from(&expanded);
-    if candidate.is_absolute() {
-        return Some(candidate);
-    }
-    if expanded.contains(['/', '\\']) {
-        return Some(cfg.root.join(candidate));
-    }
-    let in_root = cfg.root.join(&candidate);
-    if in_root.is_file() {
-        return Some(in_root);
-    }
-    find_in_path_env(
-        &candidate,
-        std::env::var_os("PATH").as_deref(),
-        std::env::var_os("PATHEXT").as_deref(),
-        cfg!(windows),
-    )
-    .or(Some(candidate))
+    resolve_exe(cfg, false)
 }
 
 fn resolve_core_exe(cfg: &Config) -> String {
@@ -404,6 +399,9 @@ fn resolve_core_exe(cfg: &Config) -> String {
         .unwrap_or_default()
 }
 
+/// `run_config_test` 的可失败版本：启动失败、等待失败与超时都返回 `Err`，
+/// 与 Python 版抛出 `FileNotFoundError` / `TimeoutExpired` 的行为一致，
+/// 避免把超时输出误当成 `proxy N:` 校验错误而误删节点。
 fn config_test(
     cfg: &Config,
     path: &Path,
@@ -2083,21 +2081,43 @@ mod tests {
     fn find_in_path_env_handles_dirs_and_pathext() {
         let dir1 = tempfile::tempdir().unwrap();
         let dir2 = tempfile::tempdir().unwrap();
+        let dir3 = tempfile::tempdir().unwrap();
         // 同名目录应被跳过。
         std::fs::create_dir(dir1.path().join("mihomo")).unwrap();
-        std::fs::write(dir2.path().join("mihomo"), b"bin").unwrap();
-        let path_env = std::env::join_paths([dir1.path(), dir2.path()]).unwrap();
+        // dir2 放入不可执行普通文件，dir3 放入可执行文件；Unix 下应跳过 dir2。
+        let non_exec = dir2.path().join("mihomo");
+        let exec = dir3.path().join("mihomo");
+        std::fs::write(&non_exec, b"not-exec").unwrap();
+        std::fs::write(&exec, b"bin").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path_env = std::env::join_paths([dir1.path(), dir2.path(), dir3.path()]).unwrap();
 
+        let expected = if cfg!(unix) { &exec } else { &non_exec };
         assert_eq!(
             find_in_path_env(Path::new("mihomo"), Some(&path_env), None, false),
-            Some(dir2.path().join("mihomo"))
+            Some(expected.clone())
         );
         assert_eq!(
             find_in_path_env(Path::new("missing-core"), Some(&path_env), None, false),
             None
         );
 
-        // use_pathext=true 时应优先匹配带扩展名的可执行文件。
+        // use_pathext=true 时不把无扩展名普通文件当成可执行程序。
+        assert_eq!(
+            find_in_path_env(
+                Path::new("mihomo"),
+                Some(&path_env),
+                Some(std::ffi::OsStr::new(".com;.exe")),
+                true,
+            ),
+            None
+        );
+        // 写入带 PATHEXT 的可执行文件后应准确命中。
         std::fs::write(dir2.path().join("mihomo.exe"), b"exe").unwrap();
         assert_eq!(
             find_in_path_env(
