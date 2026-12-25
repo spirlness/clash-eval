@@ -7,10 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-25
+
 ### Added
 
 - 新增 `cnodes prune`：默认 dry-run，安全清理旧运行目录、手机端旧版本与已完结（`committed`/`restored`）的电脑备份；支持 `--apply` `--keep-runs` `--keep-generations` `--keep-backups` `--min-age-mins`，保护 `.cnodes-current` 指向的活动版本、未完结备份、正在运行或近期活跃的 `stage-*.json` 与 `logs/maintain.log`，拒绝跟随符号链接与 Windows NTFS junction/重解析点，部分删除失败时逐类报告并以非零退出。`--apply` 与其他维护命令共用跨进程锁。
 - `cnodes status` 复用手机端 HTTP 连接并检查 `clash.yaml`，读取守护状态快照时显示 `last_status`、`last_run_at`，进程已退出时提示 `[进程已退出，快照陈旧]`（Linux `/proc`、Windows `OpenProcess`、其他 Unix `kill -0`）；`status --json` 增加 `daemon` 字段。
+- 新增单内核并发路由模式（`temp_core.routing_mode: auto`，基于 `mode: rule` + `IN-USER` 规则与末尾 `MATCH,REJECT` 兜底，异常时自动回退至传统 `global` 多进程模式），并支持提前复测与提前出口探测重叠调度。
+- Windows `ops` 原生支持 `wscript.exe` 无窗口静默计划任务（`cnodes-silent.vbs`），并兼容旧版 `cmd.exe` 任务校验与孤儿脚本拦截。
+- 新增 8 个上游筛选候选订阅源，同步清理失效源并整理 `config/sources.txt` 与 `docs/SOURCES.md`。
 
 ### Changed
 
@@ -18,12 +23,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 直连 HTTP 客户端通过自定义 DNS 解析器在同一次查询中校验并固定公网地址，消除 DNS Rebinding 与检查/使用不一致（TOCTOU）窗口；`is_non_global_ip` 与解析模块的公网判定合并，补充 `0.0.0.0/8` 与 IPv6 特殊地址段；被拦截的重定向视为终止错误，代理客户端不再对重定向目标做本机直连解析。
 - 出口 IP 探测限制响应体为 16 KiB 并规范化 `ip-api` 字段，探测、直连 worker 与验证代理客户端一律禁用自动重定向。
 - 重构 `PATH` 可执行文件解析：Unix 校验执行位，移除 Windows 无扩展名回退，合并重复实现；旁路内核暂存先规范化源路径，修复相对符号链接失效并清理残留别名。
+- 性能优化：下载阶段缩短默认超时、支持 `gzip` 解压与大源优先调度；`pool` 改为按路径顺序分批并行解析并复用连接标识；`scan`/`verify` 引入双核 LPT 握手复测、TCP 域名去重解析、近期有效节点重试索引、代理/直连客户端复用及热路径分配优化。
+- 加固电脑端下发复核与内核池容错：细化 `delay` 探测错误分类、提交前读回核对期望 `mode`/TUN/分组，隔离内核池按物理槽位独立降级，并补齐 TCP+UDP 端口预留与 Windows 私有 Job Object 进程回收。
+- 以 `maxminddb` 与 `subtle` 替换自研 MMDB 解析及恒定时间比较；将 Live 验收、样本冻结与规则测试迁移至 Rust（`cnodes-test-support`）并移除 Python 验收依赖；升级工作区依赖 `base64`（`0.23.1`）、`socket2`（`0.6.7`）与 `zip`（`9.10.0`）。
 
 ### Fixed
 
 - 修复无效候选源告警、TCP 探测取消响应迟缓与出口探测回退问题。
 - 修复 `prune` 在 Windows 重解析点、嵌套旧版运行备份、时钟回拨/溢出场景下的保护漏判，并避免符号链接占用保留名额。
 - 适配 Rust 1.101 新增的 `clippy::unnecessary_lazy_evaluations` 与 Windows 平台 `clippy::needless_bool` 告警。
+- 修复两轮代码审查发现的 39 项安全、并发中断、跨平台与规范问题（含下发事务 Windows 路径匹配与旧版嵌套事务倒序恢复、Unix 维护锁路径统一、计划任务 `restart-serve` 精确清理子进程树防止假重启等）。
 
 ## [1.1.0] - 2026-12-19
 
