@@ -30,7 +30,8 @@
    所有公开订阅源与 `proxypool` 聚合结果均被视为不可信外部输入：
    - 下载与 gzip 解压均受 `fetch.max_download_bytes`（默认 8 MiB）和 `fetch.max_decoded_bytes`（默认 16 MiB）大小上限保护，先写入暂存文件并校验后才原子替换；
    - 解析阶段默认拒绝携带 `skip-cert-verify: true` 的新增节点；
-   - 上游提供的“可用性/测速结论”不直接参与下发，所有新节点必须在隔离的临时 `mihomo` 内核中通过真实 HTTPS 连通性校验（`_https_ok == true`）才允许进入构建阶段。
+   - 上游提供的“可用性/测速结论”不直接参与下发，所有新节点必须在隔离的临时 `mihomo` 内核中通过真实 HTTPS 连通性校验（`_https_ok == true`）才允许进入构建阶段；
+   - 直连下载的 DNS 解析、公网地址判定与连接共用同一次查询结果（防 DNS Rebinding / SSRF），每次重定向重新校验，命中内网、回环、链路本地、`0.0.0.0/8` 或 IPv6 特殊地址即拒绝；出口探测响应体上限 16 KiB 且不跟随重定向。
 3. **临时内核一次性随机密钥与离线 GeoIP**
    - 临时 `mihomo` 内核默认密钥 `temp_core.secret` 为空（支持 `"auto"`），每次启动主/辅临时内核时均通过操作系统 CSPRNG（`ring::rand::SystemRandom`）生成独立的 32 位十六进制随机密钥，防止本机恶意进程或网页预测弱口令操控临时控制器；
    - `geo` 阶段默认使用纯本地 `coretest/Country.mmdb` 内存离线查询节点服务器国别（`geo.online_fallback` 默认 `false`），避免向外部明文 HTTP 服务批量泄漏节点 IP 清单。

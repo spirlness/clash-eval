@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 新增 `cnodes prune`：默认 dry-run，安全清理旧运行目录、手机端旧版本与已完结（`committed`/`restored`）的电脑备份；支持 `--apply` `--keep-runs` `--keep-generations` `--keep-backups` `--min-age-mins`，保护 `.cnodes-current` 指向的活动版本、未完结备份、正在运行或近期活跃的 `stage-*.json` 与 `logs/maintain.log`，拒绝跟随符号链接与 Windows NTFS junction/重解析点，部分删除失败时逐类报告并以非零退出。`--apply` 与其他维护命令共用跨进程锁。
+- `cnodes status` 复用手机端 HTTP 连接并检查 `clash.yaml`，读取守护状态快照时显示 `last_status`、`last_run_at`，进程已退出时提示 `[进程已退出，快照陈旧]`（Linux `/proc`、Windows `OpenProcess`、其他 Unix `kill -0`）；`status --json` 增加 `daemon` 字段。
+
+### Changed
+
+- 停机信号统一由 `ctrlc` 的 `termination` 特性处理：`Ctrl-C`、Unix `SIGTERM`/`SIGHUP` 与 Windows 控制台关闭/关机事件均触发优雅停机，订阅下载、gzip 解压落盘、验证与稳定期等待、直连会话探测均可及时取消。
+- 直连 HTTP 客户端通过自定义 DNS 解析器在同一次查询中校验并固定公网地址，消除 DNS Rebinding 与检查/使用不一致（TOCTOU）窗口；`is_non_global_ip` 与解析模块的公网判定合并，补充 `0.0.0.0/8` 与 IPv6 特殊地址段；被拦截的重定向视为终止错误，代理客户端不再对重定向目标做本机直连解析。
+- 出口 IP 探测限制响应体为 16 KiB 并规范化 `ip-api` 字段，探测、直连 worker 与验证代理客户端一律禁用自动重定向。
+- 重构 `PATH` 可执行文件解析：Unix 校验执行位，移除 Windows 无扩展名回退，合并重复实现；旁路内核暂存先规范化源路径，修复相对符号链接失效并清理残留别名。
+
+### Fixed
+
+- 修复无效候选源告警、TCP 探测取消响应迟缓与出口探测回退问题。
+- 修复 `prune` 在 Windows 重解析点、嵌套旧版运行备份、时钟回拨/溢出场景下的保护漏判，并避免符号链接占用保留名额。
+- 适配 Rust 1.101 新增的 `clippy::unnecessary_lazy_evaluations` 与 Windows 平台 `clippy::needless_bool` 告警。
+
 ## [1.1.0] - 2026-12-19
 
 ### Added
