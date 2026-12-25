@@ -174,20 +174,11 @@ fn snapshot(run: &Run) -> Result<Value> {
     let sources = util::read_json(&run.file("sources.index.json"), Value::Null)?;
     if let Some(rows) = sources.as_array() {
         let mut failures = BTreeMap::<&str, usize>::new();
-        for error in rows.iter().filter_map(|r| r["error"].as_str()) {
-            let kind = if error.contains("HTTP 4") || error.contains("HTTP 5") {
-                "http"
-            } else if error.contains("超时") {
-                "timeout"
-            } else if error.contains("连接失败") {
-                "connect"
-            } else if error.contains("gzip") {
-                "decode"
-            } else if error.contains("超过") {
-                "limit"
-            } else {
-                "other"
-            };
+        for kind in rows
+            .iter()
+            .filter_map(crate::sources::index_row_error_kind)
+            .map(crate::net::FetchErrorKind::as_str)
+        {
             *failures.entry(kind).or_default() += 1;
         }
         out["fetch_errors"] = json!(failures);
@@ -371,5 +362,31 @@ mod tests {
         );
         assert!(!out.to_string().contains("LEAK-SECRET"));
         assert!(!out.to_string().contains("evil.example"));
+    }
+
+    #[test]
+    fn fetch_errors_prefer_structured_kind_with_legacy_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let run = Run {
+            path: temp.path().into(),
+        };
+        util::write_json(
+            &run.file("sources.index.json"),
+            &json!([
+                {"file": "ok", "error": null, "elapsed_ms": 10},
+                {"file": "typed", "error": "custom text", "error_kind": "connect", "elapsed_ms": 20},
+                {"file": "unknown_kind", "error": "proxy:超时", "error_kind": "LEAK", "elapsed_ms": 30},
+                {"file": "legacy", "error": "proxy:HTTP 503", "elapsed_ms": 40},
+                {"file": "limit", "error": "too big", "error_kind": "limit", "elapsed_ms": 50}
+            ]),
+        )
+        .unwrap();
+        let out = snapshot(&run).unwrap();
+        assert_eq!(out["fetch_attempted"], 5);
+        assert_eq!(
+            out["fetch_errors"],
+            json!({"connect": 1, "http": 1, "limit": 1, "timeout": 1})
+        );
+        assert!(!out.to_string().contains("LEAK"));
     }
 }

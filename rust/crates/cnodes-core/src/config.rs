@@ -375,6 +375,13 @@ impl Config {
             &self.data,
         )?)
     }
+
+    /// 显式关闭订阅下载退避、故障熔断与共享超时，强制完整尝试所有源。
+    pub fn disable_fetch_guards(&mut self) {
+        self.data["fetch"]["backoff"] = false.into();
+        self.data["fetch"]["outage_guard"] = false.into();
+        self.data["fetch"]["total_timeout_ms"] = 0.into();
+    }
 }
 pub fn validate_bypass_mode(mode: &str) -> Result<()> {
     match mode.trim().to_ascii_lowercase().as_str() {
@@ -452,7 +459,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
         }
     }
     let limits = cfg.concurrency()?;
-    if cfg.get_i64("fetch.total_timeout_ms", 0) > 86_400_000 {
+    if !(0..=86_400_000).contains(&cfg.get_i64("fetch.total_timeout_ms", 0)) {
         bail!("fetch.total_timeout_ms 应在 0 到 86400000 之间")
     }
     if limits.verify.workers == 0 || limits.pc.recheck_workers == 0 {
@@ -546,4 +553,37 @@ fn invalid_routing_mode_and_direct_concurrency_are_rejected() {
         cfg.data[section][key] = serde_json::json!(bad);
         assert!(validate(&cfg).is_err(), "{section}.{key}={bad} 应被拒绝");
     }
+}
+
+#[test]
+fn fetch_total_timeout_ms_rejects_negative_and_overflow_and_guards_reset() {
+    let base = || Config {
+        data: defaults(),
+        source: None,
+        root: ".".into(),
+    };
+    for bad in [-1, -100, 86_400_001] {
+        let mut cfg = base();
+        cfg.data["fetch"]["total_timeout_ms"] = serde_json::json!(bad);
+        assert!(
+            validate(&cfg).is_err(),
+            "fetch.total_timeout_ms={bad} 应被拒绝"
+        );
+    }
+    for ok in [0, 500, 86_400_000] {
+        let mut cfg = base();
+        cfg.data["fetch"]["total_timeout_ms"] = serde_json::json!(ok);
+        assert!(
+            validate(&cfg).is_ok(),
+            "fetch.total_timeout_ms={ok} 应被允许"
+        );
+    }
+    let mut cfg = base();
+    cfg.data["fetch"]["backoff"] = serde_json::json!(true);
+    cfg.data["fetch"]["outage_guard"] = serde_json::json!(true);
+    cfg.data["fetch"]["total_timeout_ms"] = serde_json::json!(1500);
+    cfg.disable_fetch_guards();
+    assert!(!cfg.get_bool("fetch.backoff", true));
+    assert!(!cfg.get_bool("fetch.outage_guard", true));
+    assert_eq!(cfg.get_i64("fetch.total_timeout_ms", 1), 0);
 }

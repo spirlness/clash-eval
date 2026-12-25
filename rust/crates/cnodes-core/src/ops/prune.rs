@@ -78,28 +78,34 @@ pub fn prune(cfg: &Config, args: &PruneArgs) -> Result<PruneReport> {
         backups: prune_backups(cfg, args, now)?,
     };
     if args.apply {
-        for (cat, phone) in [
-            (&mut report.runs, false),
-            (&mut report.generations, true),
-            (&mut report.backups, false),
-        ] {
-            for path in &cat.candidates {
-                if phone {
-                    let out = cfg.path("paths.output", Some("output/shadowrocket"))?;
-                    let active = crate::phone_output::active_dir(&out)?.canonicalize()?;
-                    if is_path_symlink_or_reparse(path) || path.canonicalize()? == active {
-                        cat.protected += 1;
-                        continue;
-                    }
-                }
-                match fs::remove_dir_all(path) {
-                    Ok(()) => cat.removed += 1,
-                    Err(err) => cat.failed.push(format!("{}: {err}", path.display())),
-                }
-            }
+        remove_candidates(&mut report.runs, |_| Ok(false))?;
+        if !report.generations.candidates.is_empty() {
+            let out = cfg.path("paths.output", Some("output/shadowrocket"))?;
+            remove_candidates(&mut report.generations, |path| {
+                let active = crate::phone_output::active_dir_canonical(&out)?;
+                Ok(is_path_symlink_or_reparse(path) || path.canonicalize()? == active)
+            })?;
         }
+        remove_candidates(&mut report.backups, |_| Ok(false))?;
     }
     Ok(report)
+}
+
+fn remove_candidates(
+    cat: &mut PruneCategory,
+    is_protected: impl Fn(&Path) -> Result<bool>,
+) -> Result<()> {
+    for path in &cat.candidates {
+        if is_protected(path)? {
+            cat.protected += 1;
+            continue;
+        }
+        match fs::remove_dir_all(path) {
+            Ok(()) => cat.removed += 1,
+            Err(err) => cat.failed.push(format!("{}: {err}", path.display())),
+        }
+    }
+    Ok(())
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
@@ -400,9 +406,7 @@ fn prune_generations(cfg: &Config, args: &PruneArgs, now: SystemTime) -> Result<
         cat.protected += 1;
         return Ok(cat);
     }
-    let active = crate::phone_output::active_dir(&out)?
-        .canonicalize()
-        .context("无法解析活动手机发布目录")?;
+    let active = crate::phone_output::active_dir_canonical(&out)?;
 
     let mut entries: Vec<(Option<SystemTime>, PathBuf)> = Vec::new();
     for entry in fs::read_dir(&versions_dir)? {
@@ -419,7 +423,7 @@ fn prune_generations(cfg: &Config, args: &PruneArgs, now: SystemTime) -> Result<
         let is_gen = path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("generation-"));
+            .is_some_and(crate::phone_output::is_generation_name);
         if !is_gen {
             continue;
         }

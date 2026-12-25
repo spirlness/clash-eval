@@ -38,18 +38,69 @@ impl std::fmt::Display for BatchFailure {
 }
 impl std::error::Error for BatchFailure {}
 
-// 仅双路径一致的连接错误有资格触发保护。HTTP 状态、超时及内容错误均继续。
-fn both_unreachable(error: &str) -> bool {
+const OUTAGE_MIN_ROWS: usize = 3;
+
+fn is_outage<T>(rows: &[T], unreachable: impl Fn(&T) -> bool) -> bool {
+    rows.len() >= OUTAGE_MIN_ROWS && rows.iter().all(unreachable)
+}
+
+/// 兼容缺少结构化字段的历史 `sources.index.json` 记录。
+fn legacy_both_unreachable(error: &str) -> bool {
     matches!(
         error,
         "proxy:连接失败 / direct:连接失败" | "direct:连接失败 / proxy:连接失败"
     )
 }
+
+/// 兼容缺少 `error_kind` 字段的历史 `sources.index.json` 记录。
+fn legacy_fetch_error_kind(error: &str) -> net::FetchErrorKind {
+    if error.contains("HTTP 4") || error.contains("HTTP 5") {
+        net::FetchErrorKind::Http
+    } else if error.contains("超时") {
+        net::FetchErrorKind::Timeout
+    } else if error.contains("连接失败") {
+        net::FetchErrorKind::Connect
+    } else if error.contains("gzip") {
+        net::FetchErrorKind::Decode
+    } else if error.contains("超过") {
+        net::FetchErrorKind::Limit
+    } else {
+        net::FetchErrorKind::Other
+    }
+}
+
+/// 解析 `sources.index.json` 单行的错误分类，优先使用结构化 `error_kind`，缺失或未知时回退旧文本匹配。
+pub(crate) fn index_row_error_kind(row: &serde_json::Value) -> Option<net::FetchErrorKind> {
+    if row["error"].is_null() {
+        return None;
+    }
+    if let Some(kind) = row["error_kind"]
+        .as_str()
+        .and_then(net::FetchErrorKind::parse)
+    {
+        return Some(kind);
+    }
+    row["error"].as_str().map(legacy_fetch_error_kind)
+}
+
+// 仅双路径一致的连接错误有资格触发保护。HTTP 状态、超时及内容错误均继续。
+fn row_both_unreachable(row: &serde_json::Value) -> bool {
+    if let Some(flag) = row["both_unreachable"].as_bool() {
+        return flag;
+    }
+    // 新版结构化记录省略 `both_unreachable: false`，存在有效 `error_kind` 时不再回退旧文本匹配。
+    if row["error_kind"]
+        .as_str()
+        .and_then(net::FetchErrorKind::parse)
+        .is_some()
+    {
+        return false;
+    }
+    row["error"].as_str().is_some_and(legacy_both_unreachable)
+}
+
 fn outage_rows(rows: &[serde_json::Value]) -> bool {
-    rows.len() >= 3
-        && rows
-            .iter()
-            .all(|r| r["error"].as_str().is_some_and(both_unreachable))
+    is_outage(rows, row_both_unreachable)
 }
 
 /// 读取源清单（使用当前本地日期展开 URL 中的日期占位符）；无法读取时返回空列表。
@@ -267,6 +318,8 @@ where
                             downloaded_bytes: None,
                             written_bytes: None,
                             error: None,
+                            error_kind: None,
+                            both_unreachable: false,
                         };
                         let result =
                             fetcher(url, staging.path(), max_download).and_then(|(raw, bytes)| {
@@ -282,7 +335,15 @@ where
                             });
                         match result {
                             Ok(bytes) => row.written_bytes = Some(bytes),
-                            Err(error) => row.error = Some(format!("{error:#}")),
+                            Err(error) => {
+                                if let Some(typed) = error.downcast_ref::<net::FetchError>() {
+                                    row.error_kind = Some(typed.kind);
+                                    row.both_unreachable = typed.both_unreachable;
+                                } else {
+                                    row.error_kind = Some(net::FetchErrorKind::Other);
+                                }
+                                row.error = Some(format!("{error:#}"));
+                            }
                         }
                         row.elapsed_ms = start.elapsed().as_millis() as u64;
                         local.push(row);
@@ -300,7 +361,9 @@ where
             .iter()
             .copied()
             .filter(|&i| {
-                weights.get(&filenames[i]).is_some_and(|w| w.0 > 0)
+                weights
+                    .get(&filenames[i])
+                    .is_some_and(SourceWeight::has_data)
                     && url::Url::parse(&sources[i].1)
                         .ok()
                         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
@@ -313,10 +376,7 @@ where
             let mut first = trusted[..3].to_vec();
             first.extend(order.drain(..worker_count.saturating_sub(3)));
             results = batch(&first);
-            let all_down = |rows: &[SourceResult<'_>]| {
-                rows.iter()
-                    .all(|r| r.error.as_deref().is_some_and(both_unreachable))
-            };
+            let all_down = |rows: &[SourceResult<'_>]| is_outage(rows, |r| r.both_unreachable);
             if !cancelled() && all_down(&results) {
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 results.extend(batch(&trusted[3..]));
@@ -343,10 +403,7 @@ where
     .context("写入订阅源下载索引失败")?;
 
     let mut stats = FetchStats::default();
-    let outage = results.len() >= 3
-        && results
-            .iter()
-            .all(|r| r.error.as_deref().is_some_and(both_unreachable));
+    let outage = is_outage(&results, |r| r.both_unreachable);
     for row in results {
         let name = row.name;
         match row.error {
@@ -389,6 +446,10 @@ struct SourceResult<'a> {
     downloaded_bytes: Option<u64>,
     written_bytes: Option<u64>,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_kind: Option<net::FetchErrorKind>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    both_unreachable: bool,
 }
 
 fn store_body(
@@ -421,16 +482,36 @@ fn store_body(
             cancelled,
         ) {
             Ok(size) => size,
-            Err(CopyError::Limit) => bail!("解压后内容超过 {limit} 字节"),
-            Err(CopyError::Read(err)) => return Err(err).context("gzip 解压失败"),
+            Err(CopyError::Limit) => {
+                return Err(net::FetchError::new(
+                    net::FetchErrorKind::Limit,
+                    format!("解压后内容超过 {limit} 字节"),
+                )
+                .into());
+            }
+            Err(CopyError::Read(err)) => {
+                return Err(net::FetchError::new(
+                    net::FetchErrorKind::Decode,
+                    format!("gzip 解压失败: {err}"),
+                )
+                .into());
+            }
             Err(CopyError::Write(err)) => return Err(err).context("写入解压临时文件失败"),
-            Err(CopyError::Timeout) => bail!("gzip 解压超时"),
+            Err(CopyError::Timeout) => {
+                return Err(
+                    net::FetchError::new(net::FetchErrorKind::Timeout, "gzip 解压超时").into(),
+                );
+            }
             Err(CopyError::Cancelled) => bail!("已中断"),
         };
         (decoded, size)
     } else {
         if bytes > limit {
-            bail!("订阅内容超过 {limit} 字节");
+            return Err(net::FetchError::new(
+                net::FetchErrorKind::Limit,
+                format!("订阅内容超过 {limit} 字节"),
+            )
+            .into());
         }
         (raw, bytes)
     };
@@ -848,8 +929,24 @@ mod tests {
     }
 }
 
-/// 读取最近一次存在 `sources.index.json` 的运行，提取各源 `(字节数, 耗时)` 用于大源优先排程。
-fn latest_source_weights(cfg: &Config) -> HashMap<String, (u64, u64)> {
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SourceWeight {
+    bytes: u64,
+    elapsed_ms: u64,
+}
+
+impl SourceWeight {
+    fn has_data(&self) -> bool {
+        self.bytes > 0
+    }
+
+    fn schedule_key(self) -> (u64, u64, u64) {
+        (self.elapsed_ms / 1000, self.bytes, self.elapsed_ms)
+    }
+}
+
+/// 读取最近一次存在 `sources.index.json` 的运行，提取各源字节数与耗时用于大源优先排程。
+fn latest_source_weights(cfg: &Config) -> HashMap<String, SourceWeight> {
     use serde_json::Value;
 
     let mut weights = HashMap::new();
@@ -870,9 +967,11 @@ fn latest_source_weights(cfg: &Config) -> HashMap<String, (u64, u64)> {
                 .as_u64()
                 .or_else(|| row["downloaded_bytes"].as_u64())
                 .unwrap_or(0);
-            let elapsed = row["elapsed_ms"].as_u64().unwrap_or(0);
+            let elapsed_ms = row["elapsed_ms"].as_u64().unwrap_or(0);
             if row["error"].is_null() {
-                weights.entry(file.to_string()).or_insert((bytes, elapsed));
+                weights
+                    .entry(file.to_string())
+                    .or_insert(SourceWeight { bytes, elapsed_ms });
             }
         }
         if !weights.is_empty() {
@@ -886,14 +985,14 @@ fn latest_source_weights(cfg: &Config) -> HashMap<String, (u64, u64)> {
 fn lpt_schedule_order(
     mut indices: Vec<usize>,
     filenames: &[String],
-    weights: &HashMap<String, (u64, u64)>,
+    weights: &HashMap<String, SourceWeight>,
 ) -> Vec<usize> {
     indices.sort_by(|&a, &b| {
-        let wa = weights.get(&filenames[a]).copied().unwrap_or((0, 0));
-        let wb = weights.get(&filenames[b]).copied().unwrap_or((0, 0));
+        let wa = weights.get(&filenames[a]).copied().unwrap_or_default();
+        let wb = weights.get(&filenames[b]).copied().unwrap_or_default();
         // 优先调度历史慢源。同一耗时档保留大文件优先和稳定的下标顺序。
-        (wb.1 / 1000, wb)
-            .cmp(&(wa.1 / 1000, wa))
+        wb.schedule_key()
+            .cmp(&wa.schedule_key())
             .then_with(|| a.cmp(&b))
     });
     indices
@@ -1022,7 +1121,12 @@ mod scheduling_tests {
                     if recover && url.ends_with("/4") {
                         return Ok((tempfile::NamedTempFile::new_in(dir)?, 0));
                     }
-                    bail!("proxy:连接失败 / direct:连接失败")
+                    Err(net::FetchError::new(
+                        net::FetchErrorKind::Connect,
+                        "proxy:连接失败 / direct:连接失败",
+                    )
+                    .with_both_unreachable()
+                    .into())
                 },
             );
             if recover {
@@ -1048,9 +1152,27 @@ mod scheduling_tests {
     fn duration_bucket_precedes_file_size() {
         let names = ["large".into(), "slow".into(), "fast".into()];
         let weights = HashMap::from([
-            ("large".into(), (5000, 300)),
-            ("slow".into(), (50, 4300)),
-            ("fast".into(), (70, 40)),
+            (
+                "large".into(),
+                SourceWeight {
+                    bytes: 5000,
+                    elapsed_ms: 300,
+                },
+            ),
+            (
+                "slow".into(),
+                SourceWeight {
+                    bytes: 50,
+                    elapsed_ms: 4300,
+                },
+            ),
+            (
+                "fast".into(),
+                SourceWeight {
+                    bytes: 70,
+                    elapsed_ms: 40,
+                },
+            ),
         ]);
         assert_eq!(
             lpt_schedule_order(vec![0, 1, 2], &names, &weights),
@@ -1177,5 +1299,55 @@ mod scheduling_tests {
         assert_eq!(names, vec!["small", "medium", "huge", "tied", "fresh"]);
         assert_eq!(indexes, vec![1, 2, 3, 4, 5]);
         Ok(())
+    }
+
+    #[test]
+    fn index_row_helpers_distinguish_structured_and_legacy_rows() {
+        let structured_true = serde_json::json!({
+            "error": "custom text",
+            "error_kind": "connect",
+            "both_unreachable": true
+        });
+        assert_eq!(
+            index_row_error_kind(&structured_true),
+            Some(net::FetchErrorKind::Connect)
+        );
+        assert!(row_both_unreachable(&structured_true));
+
+        // 新版结构化记录省略了 both_unreachable: false，即使文案恰好匹配旧字符串也不应误判。
+        let structured_omitted_false = serde_json::json!({
+            "error": "proxy:连接失败 / direct:连接失败",
+            "error_kind": "connect"
+        });
+        assert_eq!(
+            index_row_error_kind(&structured_omitted_false),
+            Some(net::FetchErrorKind::Connect)
+        );
+        assert!(!row_both_unreachable(&structured_omitted_false));
+
+        // 未知 error_kind 时回退旧文本兼容路径。
+        let unknown_kind = serde_json::json!({
+            "error": "proxy:连接失败 / direct:连接失败",
+            "error_kind": "unknown_value"
+        });
+        assert_eq!(
+            index_row_error_kind(&unknown_kind),
+            Some(net::FetchErrorKind::Connect)
+        );
+        assert!(row_both_unreachable(&unknown_kind));
+
+        // 缺少 error_kind 的历史记录回退旧文本匹配。
+        let legacy_outage = serde_json::json!({
+            "error": "direct:连接失败 / proxy:连接失败"
+        });
+        assert_eq!(
+            index_row_error_kind(&legacy_outage),
+            Some(net::FetchErrorKind::Connect)
+        );
+        assert!(row_both_unreachable(&legacy_outage));
+
+        let ok_row = serde_json::json!({"error": null});
+        assert_eq!(index_row_error_kind(&ok_row), None);
+        assert!(!row_both_unreachable(&ok_row));
     }
 }

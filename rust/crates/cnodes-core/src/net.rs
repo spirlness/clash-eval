@@ -8,7 +8,7 @@ use std::net::{SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use reqwest::blocking::{Client, ClientBuilder, Response};
 use reqwest::{Method, Proxy};
@@ -793,10 +793,129 @@ fn fractional_fetch_timeout() {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FetchErrorKind {
+    Http,
+    Timeout,
+    Connect,
+    Decode,
+    Limit,
+    Other,
+}
+
+impl FetchErrorKind {
+    const ALL: &[Self] = &[
+        Self::Http,
+        Self::Timeout,
+        Self::Connect,
+        Self::Decode,
+        Self::Limit,
+        Self::Other,
+    ];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Timeout => "timeout",
+            Self::Connect => "connect",
+            Self::Decode => "decode",
+            Self::Limit => "limit",
+            Self::Other => "other",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|kind| kind.as_str() == s)
+    }
+
+    fn priority(self) -> u8 {
+        match self {
+            Self::Http => 5,
+            Self::Timeout => 4,
+            Self::Connect => 3,
+            Self::Decode => 2,
+            Self::Limit => 1,
+            Self::Other => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FetchError {
+    pub message: String,
+    pub kind: FetchErrorKind,
+    pub both_unreachable: bool,
+}
+
+impl FetchError {
+    pub(crate) fn new(kind: FetchErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind,
+            both_unreachable: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_both_unreachable(mut self) -> Self {
+        self.both_unreachable = true;
+        self
+    }
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FetchError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteLabel {
+    Proxy,
+    Direct,
+    Total,
+}
+
+impl RouteLabel {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Proxy => "proxy",
+            Self::Direct => "direct",
+            Self::Total => "total",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RouteFailure {
+    label: RouteLabel,
+    kind: FetchErrorKind,
+    reason: String,
+}
+
+impl RouteFailure {
+    fn new(label: RouteLabel, kind: FetchErrorKind, reason: impl Into<String>) -> Self {
+        Self {
+            label,
+            kind,
+            reason: reason.into(),
+        }
+    }
+
+    fn format_message(&self) -> String {
+        format!("{}:{}", self.label.as_str(), self.reason)
+    }
+}
+
+type RouteClient = std::result::Result<Client, RouteFailure>;
+
 pub(crate) struct FetchClients {
     total_timeout: Option<Duration>,
     timeout: Duration,
-    order: Vec<(&'static str, std::result::Result<Client, String>)>,
+    order: Vec<(RouteLabel, RouteClient)>,
 }
 
 impl FetchClients {
@@ -810,20 +929,24 @@ impl FetchClients {
             .filter(|value| util::truthy(value))
             .map(util::value_string);
         let proxy_first = cfg.get_bool("network.fetch_proxy_first", true);
-        let direct = build_fetch_client(None, timeout).map_err(|err| failure_kind(&err));
+        let direct = build_fetch_client(None, timeout)
+            .map_err(|err| route_failure(RouteLabel::Direct, &err));
         let order = match (proxy_first, proxy) {
             (true, Some(p)) => {
-                let proxied =
-                    build_fetch_client(Some(&p), timeout).map_err(|err| failure_kind(&err));
-                vec![("proxy", proxied), ("direct", direct)]
+                let proxied = build_fetch_client(Some(&p), timeout)
+                    .map_err(|err| route_failure(RouteLabel::Proxy, &err));
+                vec![(RouteLabel::Proxy, proxied), (RouteLabel::Direct, direct)]
             }
             (false, Some(p)) => {
-                let proxied =
-                    build_fetch_client(Some(&p), timeout).map_err(|err| failure_kind(&err));
-                vec![("direct", direct), ("proxy", proxied)]
+                let proxied = build_fetch_client(Some(&p), timeout)
+                    .map_err(|err| route_failure(RouteLabel::Proxy, &err));
+                vec![(RouteLabel::Direct, direct), (RouteLabel::Proxy, proxied)]
             }
             // 与 Python 一致：没有代理时两种顺序都退化成（可能重复的）直连尝试。
-            (_, None) => vec![("direct", direct.clone()), ("direct", direct)],
+            (_, None) => vec![
+                (RouteLabel::Direct, direct.clone()),
+                (RouteLabel::Direct, direct),
+            ],
         };
         let ms = cfg.get_i64("fetch.total_timeout_ms", 0);
         let total_timeout = (ms > 0).then(|| Duration::from_millis(ms as u64));
@@ -863,16 +986,16 @@ impl FetchClients {
         cancelled: &dyn Fn() -> bool,
         mut sink: impl FnMut() -> io::Result<W>,
     ) -> Result<(W, u64)> {
-        let mut errors = Vec::new();
+        let mut errors: Vec<RouteFailure> = Vec::new();
         let start = Instant::now();
-        for (label, client_result) in &self.order {
+        for &(label, ref client_result) in &self.order {
             if cancelled() {
                 bail!("已中断");
             }
             let client = match client_result {
                 Ok(client) => client,
-                Err(kind) => {
-                    errors.push(format!("{label}:{kind}"));
+                Err(failure) => {
+                    errors.push(failure.clone());
                     continue;
                 }
             };
@@ -880,7 +1003,11 @@ impl FetchClients {
                 total.saturating_sub(start.elapsed()).min(self.timeout)
             });
             if budget.is_zero() {
-                errors.push("total:超时".into());
+                errors.push(RouteFailure::new(
+                    RouteLabel::Total,
+                    FetchErrorKind::Timeout,
+                    "超时",
+                ));
                 break;
             }
             let deadline = Instant::now() + budget;
@@ -891,12 +1018,12 @@ impl FetchClients {
                         bail!("已中断");
                     }
                     let terminal_redirect = error.is_redirect();
-                    let terminal_not_found = *label == "proxy"
+                    let terminal_not_found = label == RouteLabel::Proxy
                         && matches!(
                             error.status(),
                             Some(reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE)
                         );
-                    errors.push(format!("{label}:{}", failure_kind(&error)));
+                    errors.push(route_failure(label, &error));
                     if terminal_redirect || terminal_not_found {
                         break;
                     }
@@ -907,7 +1034,11 @@ impl FetchClients {
                 .content_length()
                 .is_some_and(|length| length > limit)
             {
-                bail!("下载响应超过 {limit} 字节（Content-Length）");
+                return Err(FetchError::new(
+                    FetchErrorKind::Limit,
+                    format!("下载响应超过 {limit} 字节（Content-Length）"),
+                )
+                .into());
             }
             let mut output = sink().context("创建下载临时文件失败")?;
             match copy_limited_until_cancel(
@@ -919,41 +1050,79 @@ impl FetchClients {
             ) {
                 Ok(bytes) => return Ok((output, bytes)),
                 Err(CopyError::Cancelled) => bail!("已中断"),
-                Err(CopyError::Limit) => bail!("下载响应超过 {limit} 字节"),
+                Err(CopyError::Limit) => {
+                    return Err(FetchError::new(
+                        FetchErrorKind::Limit,
+                        format!("下载响应超过 {limit} 字节"),
+                    )
+                    .into());
+                }
                 Err(CopyError::Write(err)) => return Err(err).context("写入下载临时文件失败"),
-                Err(CopyError::Timeout) => errors.push(format!("{label}:超时")),
+                Err(CopyError::Timeout) => {
+                    errors.push(RouteFailure::new(label, FetchErrorKind::Timeout, "超时"))
+                }
                 Err(CopyError::Read(err)) => {
-                    let reason = if err.kind() == io::ErrorKind::TimedOut {
-                        "超时".into()
+                    let failure = if err.kind() == io::ErrorKind::TimedOut {
+                        RouteFailure::new(label, FetchErrorKind::Timeout, "超时")
                     } else {
                         err.get_ref()
                             .and_then(|source| source.downcast_ref::<reqwest::Error>())
-                            .map(failure_kind)
-                            .unwrap_or_else(|| "读响应体失败".into())
+                            .map(|source| route_failure(label, source))
+                            .unwrap_or_else(|| {
+                                RouteFailure::new(label, FetchErrorKind::Other, "读响应体失败")
+                            })
                     };
-                    errors.push(format!("{label}:{reason}"));
+                    errors.push(failure);
                 }
             }
         }
-        Err(anyhow!(errors.join(" / ")))
+        Err(aggregate_route_errors(errors).into())
     }
 }
 
-fn failure_kind(error: &reqwest::Error) -> String {
-    // URLs may include private tokens. Keep diagnostics limited to the error category.
-    if let Some(status) = error.status() {
-        format!("HTTP {}", status.as_u16())
-    } else if error.is_redirect() {
-        "不安全的重定向或次数过多".into()
-    } else if error.is_timeout() {
-        "超时".into()
-    } else if error.is_connect() {
-        "连接失败".into()
-    } else if error.is_builder() {
-        "请求或代理配置无效".into()
-    } else {
-        "HTTP 传输失败".into()
+fn aggregate_route_errors(errors: Vec<RouteFailure>) -> FetchError {
+    let has_proxy = errors.iter().any(|e| e.label == RouteLabel::Proxy);
+    let has_direct = errors.iter().any(|e| e.label == RouteLabel::Direct);
+    let both_unreachable =
+        has_proxy && has_direct && errors.iter().all(|e| e.kind == FetchErrorKind::Connect);
+    let kind = errors
+        .iter()
+        .map(|e| e.kind)
+        .max_by_key(|k| k.priority())
+        .unwrap_or(FetchErrorKind::Other);
+    let message = errors
+        .iter()
+        .map(RouteFailure::format_message)
+        .collect::<Vec<_>>()
+        .join(" / ");
+    FetchError {
+        message,
+        kind,
+        both_unreachable,
     }
+}
+
+fn route_failure(label: RouteLabel, error: &reqwest::Error) -> RouteFailure {
+    // URLs may include private tokens. Keep diagnostics limited to the error category.
+    let (kind, reason) = if let Some(status) = error.status() {
+        let kind = if status.is_client_error() || status.is_server_error() {
+            FetchErrorKind::Http
+        } else {
+            FetchErrorKind::Other
+        };
+        (kind, format!("HTTP {}", status.as_u16()))
+    } else if error.is_redirect() {
+        (FetchErrorKind::Other, "不安全的重定向或次数过多".into())
+    } else if error.is_timeout() {
+        (FetchErrorKind::Timeout, "超时".into())
+    } else if error.is_connect() {
+        (FetchErrorKind::Connect, "连接失败".into())
+    } else if error.is_builder() {
+        (FetchErrorKind::Other, "请求或代理配置无效".into())
+    } else {
+        (FetchErrorKind::Other, "HTTP 传输失败".into())
+    };
+    RouteFailure::new(label, kind, reason)
 }
 
 fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
@@ -1615,5 +1784,94 @@ mod tests {
         });
         assert!(matches!(res, Err(CopyError::Cancelled)));
         assert_eq!(out.len(), 4);
+    }
+
+    #[test]
+    fn fetch_error_kind_serde_matches_as_str_and_parse() {
+        for &kind in FetchErrorKind::ALL {
+            assert_eq!(
+                serde_json::to_value(kind).unwrap(),
+                serde_json::json!(kind.as_str())
+            );
+            assert_eq!(FetchErrorKind::parse(kind.as_str()), Some(kind));
+        }
+        assert_eq!(FetchErrorKind::parse("unknown"), None);
+        assert_eq!(FetchErrorKind::parse(""), None);
+    }
+
+    #[test]
+    fn aggregate_route_errors_computes_priority_and_both_unreachable() {
+        let cases = [
+            (
+                vec![
+                    RouteFailure::new(RouteLabel::Proxy, FetchErrorKind::Connect, "连接失败"),
+                    RouteFailure::new(RouteLabel::Direct, FetchErrorKind::Connect, "连接失败"),
+                ],
+                FetchErrorKind::Connect,
+                true,
+                "proxy:连接失败 / direct:连接失败",
+            ),
+            (
+                vec![
+                    RouteFailure::new(RouteLabel::Direct, FetchErrorKind::Connect, "连接失败"),
+                    RouteFailure::new(RouteLabel::Proxy, FetchErrorKind::Connect, "连接失败"),
+                ],
+                FetchErrorKind::Connect,
+                true,
+                "direct:连接失败 / proxy:连接失败",
+            ),
+            (
+                vec![
+                    RouteFailure::new(RouteLabel::Direct, FetchErrorKind::Connect, "连接失败"),
+                    RouteFailure::new(RouteLabel::Direct, FetchErrorKind::Connect, "连接失败"),
+                ],
+                FetchErrorKind::Connect,
+                false,
+                "direct:连接失败 / direct:连接失败",
+            ),
+            (
+                vec![
+                    RouteFailure::new(RouteLabel::Proxy, FetchErrorKind::Connect, "连接失败"),
+                    RouteFailure::new(RouteLabel::Total, FetchErrorKind::Timeout, "超时"),
+                ],
+                FetchErrorKind::Timeout,
+                false,
+                "proxy:连接失败 / total:超时",
+            ),
+            (
+                vec![
+                    RouteFailure::new(RouteLabel::Proxy, FetchErrorKind::Connect, "连接失败"),
+                    RouteFailure::new(RouteLabel::Direct, FetchErrorKind::Timeout, "超时"),
+                ],
+                FetchErrorKind::Timeout,
+                false,
+                "proxy:连接失败 / direct:超时",
+            ),
+            (
+                vec![
+                    RouteFailure::new(RouteLabel::Proxy, FetchErrorKind::Http, "HTTP 503"),
+                    RouteFailure::new(RouteLabel::Direct, FetchErrorKind::Timeout, "超时"),
+                ],
+                FetchErrorKind::Http,
+                false,
+                "proxy:HTTP 503 / direct:超时",
+            ),
+            (
+                vec![
+                    RouteFailure::new(RouteLabel::Proxy, FetchErrorKind::Other, "HTTP 传输失败"),
+                    RouteFailure::new(RouteLabel::Direct, FetchErrorKind::Connect, "连接失败"),
+                ],
+                FetchErrorKind::Connect,
+                false,
+                "proxy:HTTP 传输失败 / direct:连接失败",
+            ),
+            (vec![], FetchErrorKind::Other, false, ""),
+        ];
+        for (errors, expected_kind, expected_both, expected_msg) in cases {
+            let agg = aggregate_route_errors(errors);
+            assert_eq!(agg.kind, expected_kind);
+            assert_eq!(agg.both_unreachable, expected_both);
+            assert_eq!(agg.message, expected_msg);
+        }
     }
 }

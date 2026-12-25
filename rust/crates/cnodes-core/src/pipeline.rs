@@ -37,9 +37,7 @@ impl Mode {
             cfg.data["network"]["bypass_mode"] = serde_json::json!(bypass);
         }
         if self == Self::Full {
-            cfg.data["fetch"]["backoff"] = false.into();
-            cfg.data["fetch"]["outage_guard"] = false.into();
-            cfg.data["fetch"]["total_timeout_ms"] = 0.into();
+            cfg.disable_fetch_guards();
         }
         if self == Self::Quick {
             cfg.data["scan"]["max_profiles"] =

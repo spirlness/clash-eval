@@ -9,15 +9,19 @@ mod budget;
 mod cache;
 mod exit;
 mod handshake;
+mod history;
+mod retention;
 #[cfg(test)]
 mod retry_bench;
-use budget::{apply_budget, recent_verified, RecentVerified};
+use budget::apply_budget;
 use cache::*;
 #[cfg(test)]
 use exit::exit_burst;
 use exit::{probe_exits, unknown_exit};
 #[cfg(test)]
 use handshake::retry_recent;
+use history::{recent_verified, RecentVerified};
+use retention::Retention;
 use std::collections::{HashMap, HashSet};
 
 use std::path::Path;
@@ -285,6 +289,7 @@ pub(crate) struct PreparedCandidates {
     tcp_c: Vec<Node>,
     udp_c: Vec<Node>,
     recent: RecentVerified,
+    retention: Retention,
     raw_candidates: usize,
 }
 
@@ -314,11 +319,11 @@ pub(crate) fn prepare_candidates(
         cleaned.push(q);
     }
     let raw_candidates = cleaned.len();
-    let mut recent = recent_verified(cfg);
+    let (mut recent, mut retention) = recent_verified(cfg);
     if !cfg.get_bool("scan.quality_budget", false) {
         recent.productive.clear();
     }
-    recent.retention.candidates = recent.retention.good.intersection(&seen).count();
+    retention.record_candidates(&seen);
     drop(seen);
     let max_profiles = cfg.get_i64("scan.max_profiles", 6144).max(0) as usize;
     let max_per_endpoint = cfg.get_i64("scan.max_profiles_per_endpoint", 4).max(0) as usize;
@@ -355,13 +360,14 @@ pub(crate) fn prepare_candidates(
             before - cleaned.len()
         ));
     }
-    recent.retention.selected = recent.retention.count(&cleaned);
+    retention.record_selected(&cleaned);
     let (udp_c, tcp_c): (Vec<_>, Vec<_>) = cleaned.into_iter().partition(is_udp);
     log(format!("清洗后 TCP {} + UDP {}", tcp_c.len(), udp_c.len()));
     Ok(PreparedCandidates {
         tcp_c,
         udp_c,
         recent,
+        retention,
         raw_candidates,
     })
 }
@@ -375,15 +381,7 @@ pub(crate) fn run_in_window(
     tun: &crate::tun::TunGuard,
 ) -> Result<Vec<Node>> {
     let started = Instant::now();
-    let result = scan_with_tun(
-        cfg,
-        run_dir,
-        &prepared.tcp_c,
-        &prepared.udp_c,
-        cores,
-        tun,
-        (&prepared.recent, prepared.raw_candidates),
-    );
+    let result = scan_with_tun(cfg, run_dir, &prepared, cores, tun);
     write_window(run_dir, "scan", "扫描", started);
     result
 }
@@ -402,15 +400,7 @@ pub fn run(cfg: &Config, run_dir: &Run, args: &ScanArgs) -> Result<Vec<Node>> {
     let prepared = prepare_candidates(cfg, run_dir, args)?;
 
     with_direct(cfg, run_dir, "scan", "扫描", |cores, tun| {
-        scan_with_tun(
-            cfg,
-            run_dir,
-            &prepared.tcp_c,
-            &prepared.udp_c,
-            cores,
-            tun,
-            (&prepared.recent, prepared.raw_candidates),
-        )
+        scan_with_tun(cfg, run_dir, &prepared, cores, tun)
     })
 }
 
@@ -442,13 +432,15 @@ fn recent_failures<'a>(
 fn scan_with_tun(
     cfg: &Config,
     run_dir: &Run,
-    tcp_c: &[Node],
-    udp_c: &[Node],
+    prepared: &PreparedCandidates,
     core_guard: &CorePool,
     tun: &crate::tun::TunGuard,
-    budget: (&RecentVerified, usize),
 ) -> Result<Vec<Node>> {
-    let (recent, raw_candidates) = budget;
+    let tcp_c = prepared.tcp_c.as_slice();
+    let udp_c = prepared.udp_c.as_slice();
+    let recent = &prepared.recent;
+    let retention = &prepared.retention;
+    let raw_candidates = prepared.raw_candidates;
     // --- TCP 探测（带缓存） -------------------------------------------------
     let cache_path = run_dir.file("tcp-cache.json");
     let cache = load_tcp_cache(&cache_path)?;
@@ -553,14 +545,14 @@ fn scan_with_tun(
         push_sample(&mut nodes, &mut meta, node.clone(), None, None);
     }
     let submitted = nodes.len();
-    let prior_submitted = recent.retention.count(&nodes);
+    let prior_submitted = retention.count(&nodes);
     log(format!("握手样本 {}", nodes.len()));
     if nodes.is_empty() {
         log("没有可达候选，本次扫描为空");
         let empty = json!({"candidates":tcp_c.len()+udp_c.len(),"raw_candidates":raw_candidates,
             "tcp_retries":tcp_retries,"tcp_recovered":tcp_recovered,"tcp_ms":tcp_ms,"tcp_attempts":todo.len(),"tcp_passed":fresh.len(),"passed":0,
             "tcp_workers_configured":tcp_workers,"tcp_workers":net::effective_tcp_workers(tcp_workers,todo.len()),"latency_ms":latency,"unknown_exits":0,
-            "retention":recent.retention.record(0,0,0),"init_failures":0});
+            "retention":retention.record(0,0,0),"init_failures":0});
         write_json(&run_dir.file("scan-metrics.json"), &empty)?;
         write_json(&run_dir.file("scan.json"), &Value::Array(Vec::new()))?;
         return Ok(Vec::new());
@@ -605,7 +597,7 @@ fn scan_with_tun(
 
     let launch_ms = launch_started.elapsed().as_millis();
     let attempts = core_nodes.len();
-    let prior_accepted = recent.retention.count(&core_nodes);
+    let prior_accepted = retention.count(&core_nodes);
     let (report, early) = exit::overlap(cfg, core_guard, tun, attempts, |tx| {
         handshake::measure(cfg, run_dir, core_nodes, core_guard, tun, recent, tx)
     })?;
@@ -691,7 +683,7 @@ fn scan_with_tun(
         }
     }
     let mut metrics = json!({
-        "retention":recent.retention.record(prior_submitted,prior_accepted,recent.retention.count(&ok)),
+        "retention":retention.record(prior_submitted,prior_accepted,retention.count(&ok)),
         "handshake_fallbacks":usize::from(fallback),"refine_peak":refine_peak,"overlapped_refinements":overlap,"retried_handshakes":retried,"recovered_handshakes":rescued,
         "exit_retries":exit_retries,"unknown_exits":ok.iter().filter(|n|unknown_exit(n)).count(),
         "handshake_latency_ms":handshake_latency,"handshake_attempts":attempts,
@@ -911,7 +903,7 @@ mod tests {
         let mut profile = json!({"type":"trojan", "server":"Node.example", "port":"443",
             "password":"same", "network":"tcp", "_https_ok":true});
         write_json(&run.file("verified.json"), &json!([profile])).unwrap();
-        let recent = recent_verified(&cfg);
+        let (recent, _) = recent_verified(&cfg);
         profile["server"] = json!("node.example");
         profile["port"] = json!(443);
         let mut node = profile.as_object().unwrap().clone();
@@ -1063,12 +1055,12 @@ mod tests {
 
     #[test]
     fn retention_is_a_partition_and_contains_no_credentials() {
-        let prior = budget::Retention {
-            baseline: Some("r1".into()),
-            good: (0..15).map(|i| format!("SENSITIVE{i}")).collect(),
-            candidates: 13,
-            selected: 10,
-        };
+        let prior = retention::Retention::for_test(
+            Some("r1".into()),
+            (0..15).map(|i| format!("SENSITIVE{i}")).collect(),
+            13,
+            10,
+        );
         let trace = prior.record(9, 8, 4);
         assert_eq!(trace["previous_verified"], 15);
         assert_eq!(trace["missing_from_candidates"], 2);

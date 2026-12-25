@@ -458,9 +458,7 @@ fn dispatch(
         )?,
         Command::Sources { action } if action == "check" => {
             let mut cfg = cfg.clone();
-            cfg.data["fetch"]["backoff"] = false.into();
-            cfg.data["fetch"]["outage_guard"] = false.into();
-            cfg.data["fetch"]["total_timeout_ms"] = 0.into();
+            cfg.disable_fetch_guards();
             cmd_fetch(&cfg, FetchArgs::default())?;
         }
         Command::Sources { action } => {

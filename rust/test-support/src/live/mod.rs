@@ -92,7 +92,8 @@ fn validate(cfg: &Value, sources: &str, expected: Option<usize>) -> Result<()> {
                 .iter()
                 .all(|&(site, code)| required[site].as_f64() == Some(f64::from(code)))
             && cfg["scan"].is_object()
-            && cfg["scan"].get("max_profiles").is_none_or(|v| v == 6144),
+            && cfg["scan"].get("max_profiles").is_none_or(|v| v == 6144)
+            && cfg["scan"].get("quality_budget").is_none_or(|v| v == false),
         "unexpected validation settings"
     );
     let count = sources
@@ -416,6 +417,7 @@ fn preflight_checks_budget_sites_and_source_count() {
     for (section, key, value) in [
         ("network", "control_min_ms", json!(1499)),
         ("scan", "max_profiles", json!(6143)),
+        ("scan", "quality_budget", json!(true)),
         ("fetch", "backoff", json!(true)),
         ("fetch", "outage_guard", json!(true)),
         ("fetch", "total_timeout_ms", json!(500)),

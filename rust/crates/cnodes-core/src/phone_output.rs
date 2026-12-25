@@ -78,6 +78,16 @@ pub fn active_dir(root: &Path) -> Result<PathBuf> {
     Ok(directory)
 }
 
+pub(crate) fn is_generation_name(name: &str) -> bool {
+    name.starts_with(GENERATION_PREFIX)
+}
+
+pub(crate) fn active_dir_canonical(root: &Path) -> Result<PathBuf> {
+    active_dir(root)?
+        .canonicalize()
+        .context("无法解析活动手机发布目录")
+}
+
 pub(crate) fn is_private(name: &str) -> bool {
     name.eq_ignore_ascii_case(CURRENT)
         || name.eq_ignore_ascii_case(GENERATIONS)
