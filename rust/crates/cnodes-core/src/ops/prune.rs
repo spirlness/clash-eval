@@ -78,12 +78,20 @@ pub fn prune(cfg: &Config, args: &PruneArgs) -> Result<PruneReport> {
         backups: prune_backups(cfg, args, now)?,
     };
     if args.apply {
-        for cat in [
-            &mut report.runs,
-            &mut report.generations,
-            &mut report.backups,
+        for (cat, phone) in [
+            (&mut report.runs, false),
+            (&mut report.generations, true),
+            (&mut report.backups, false),
         ] {
             for path in &cat.candidates {
+                if phone {
+                    let out = cfg.path("paths.output", Some("output/shadowrocket"))?;
+                    let active = crate::phone_output::active_dir(&out)?.canonicalize()?;
+                    if is_path_symlink_or_reparse(path) || path.canonicalize()? == active {
+                        cat.protected += 1;
+                        continue;
+                    }
+                }
                 match fs::remove_dir_all(path) {
                     Ok(()) => cat.removed += 1,
                     Err(err) => cat.failed.push(format!("{}: {err}", path.display())),
@@ -554,6 +562,28 @@ mod tests {
             write_json(&dir.join(JOURNAL_NAME), &serde_json::json!({"state": st})).unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn unpublished_build_is_never_a_prune_candidate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(tmp.path());
+        let out = tmp.path().join("output/shadowrocket");
+        let staged = crate::phone_output::stage(&out).unwrap();
+        let active =
+            crate::phone_output::publish(&out, crate::phone_output::stage(&out).unwrap()).unwrap();
+        let args = PruneArgs {
+            keep_generations: 1,
+            min_age_secs: 0,
+            apply: true,
+            ..Default::default()
+        };
+        let result = prune(&cfg, &args).unwrap();
+        assert!(result.generations.candidates.is_empty());
+        assert!(staged.path().is_dir());
+        assert_eq!(crate::phone_output::active_dir(&out).unwrap(), active);
+        let published = crate::phone_output::publish(&out, staged).unwrap();
+        assert_eq!(crate::phone_output::active_dir(&out).unwrap(), published);
     }
 
     #[test]

@@ -314,7 +314,12 @@ pub(crate) fn prepare_candidates(
         cleaned.push(q);
     }
     let raw_candidates = cleaned.len();
-    let recent = recent_verified(cfg);
+    let mut recent = recent_verified(cfg);
+    if !cfg.get_bool("scan.quality_budget", false) {
+        recent.productive.clear();
+    }
+    recent.retention.candidates = recent.retention.good.intersection(&seen).count();
+    drop(seen);
     let max_profiles = cfg.get_i64("scan.max_profiles", 6144).max(0) as usize;
     let max_per_endpoint = cfg.get_i64("scan.max_profiles_per_endpoint", 4).max(0) as usize;
     if !args.all && !cleaned.is_empty() && (max_profiles > 0 || max_per_endpoint > 0) {
@@ -336,6 +341,7 @@ pub(crate) fn prepare_candidates(
             max_profiles,
             max_per_endpoint,
             &util::today(),
+            &recent.productive,
         );
         let selected_endpoints = cleaned
             .iter()
@@ -349,6 +355,7 @@ pub(crate) fn prepare_candidates(
             before - cleaned.len()
         ));
     }
+    recent.retention.selected = recent.retention.count(&cleaned);
     let (udp_c, tcp_c): (Vec<_>, Vec<_>) = cleaned.into_iter().partition(is_udp);
     log(format!("清洗后 TCP {} + UDP {}", tcp_c.len(), udp_c.len()));
     Ok(PreparedCandidates {
@@ -468,7 +475,12 @@ fn scan_with_tun(
     let probes: Vec<(&str, net::TcpProbe)> = if todo.is_empty() {
         Vec::new()
     } else {
-        let todo_refs: Vec<(&str, &Node)> = todo.iter().map(|(k, n)| (k.as_str(), *n)).collect();
+        let mut todo_refs: Vec<(&str, &Node)> =
+            todo.iter().map(|(k, n)| (k.as_str(), *n)).collect();
+        // Change dispatch order only. Keep original retry, output and tie-break order.
+        if !recent.slow.is_empty() {
+            todo_refs.sort_by_key(|(k, _)| !recent.slow.contains(*k));
+        }
         net::tcp_probe_batch(
             &todo_refs,
             tcp_timeout,
@@ -541,13 +553,14 @@ fn scan_with_tun(
         push_sample(&mut nodes, &mut meta, node.clone(), None, None);
     }
     let submitted = nodes.len();
+    let prior_submitted = recent.retention.count(&nodes);
     log(format!("握手样本 {}", nodes.len()));
     if nodes.is_empty() {
         log("没有可达候选，本次扫描为空");
         let empty = json!({"candidates":tcp_c.len()+udp_c.len(),"raw_candidates":raw_candidates,
             "tcp_retries":tcp_retries,"tcp_recovered":tcp_recovered,"tcp_ms":tcp_ms,"tcp_attempts":todo.len(),"tcp_passed":fresh.len(),"passed":0,
             "tcp_workers_configured":tcp_workers,"tcp_workers":net::effective_tcp_workers(tcp_workers,todo.len()),"latency_ms":latency,"unknown_exits":0,
-            "init_failures":0});
+            "retention":recent.retention.record(0,0,0),"init_failures":0});
         write_json(&run_dir.file("scan-metrics.json"), &empty)?;
         write_json(&run_dir.file("scan.json"), &Value::Array(Vec::new()))?;
         return Ok(Vec::new());
@@ -592,6 +605,7 @@ fn scan_with_tun(
 
     let launch_ms = launch_started.elapsed().as_millis();
     let attempts = core_nodes.len();
+    let prior_accepted = recent.retention.count(&core_nodes);
     let (report, early) = exit::overlap(cfg, core_guard, tun, attempts, |tx| {
         handshake::measure(cfg, run_dir, core_nodes, core_guard, tun, recent, tx)
     })?;
@@ -677,6 +691,7 @@ fn scan_with_tun(
         }
     }
     let mut metrics = json!({
+        "retention":recent.retention.record(prior_submitted,prior_accepted,recent.retention.count(&ok)),
         "handshake_fallbacks":usize::from(fallback),"refine_peak":refine_peak,"overlapped_refinements":overlap,"retried_handshakes":retried,"recovered_handshakes":rescued,
         "exit_retries":exit_retries,"unknown_exits":ok.iter().filter(|n|unknown_exit(n)).count(),
         "handshake_latency_ms":handshake_latency,"handshake_attempts":attempts,
@@ -980,7 +995,8 @@ mod tests {
                 &recent_keys,
                 3,
                 2,
-                "20261210"
+                "20261210",
+                &HashSet::new()
             )),
             ["current", "recent", "other-endpoint"],
         );
@@ -991,7 +1007,8 @@ mod tests {
                 &recent_keys,
                 0,
                 2,
-                "20261210"
+                "20261210",
+                &HashSet::new()
             )),
             ["current", "recent", "other-endpoint", "rotated"],
         );
@@ -1002,12 +1019,66 @@ mod tests {
                 &recent_keys,
                 1,
                 1,
-                "20261211"
+                "20261211",
+                &HashSet::new()
             )),
             ["current"],
         );
     }
 
+    #[test]
+    fn contribution_budget_is_bounded_and_keeps_priorities() {
+        let mut nodes: Vec<Node> = (0..80)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "server":format!("n{i}.example"),"port":443,"_src":"neutral","_why":"new"
+                }))
+                .unwrap()
+            })
+            .collect();
+        let subscribed = HashSet::from([identity_key(&nodes[0])]);
+        let recent = HashSet::from([identity_key(&nodes[1])]);
+        let select = |items, sources: &HashSet<String>| {
+            apply_budget(items, &subscribed, &recent, 21, 1, "20261225", sources)
+        };
+        let base = select(nodes.clone(), &HashSet::new());
+        let keys: HashSet<_> = base.iter().map(identity_key).collect();
+        for n in &mut nodes {
+            if !keys.contains(&identity_key(n)) {
+                n.insert("_src".into(), json!("productive"));
+            }
+        }
+        let result = select(nodes.clone(), &HashSet::from(["productive".to_string()]));
+        assert_eq!(result.len(), 21);
+        assert_eq!(result[..2], nodes[..2]);
+        assert_eq!(
+            result
+                .iter()
+                .filter(|n| !keys.contains(&identity_key(n)))
+                .count(),
+            4
+        );
+        assert_eq!(select(nodes, &HashSet::new()), base);
+    }
+
+    #[test]
+    fn retention_is_a_partition_and_contains_no_credentials() {
+        let prior = budget::Retention {
+            baseline: Some("r1".into()),
+            good: (0..15).map(|i| format!("SENSITIVE{i}")).collect(),
+            candidates: 13,
+            selected: 10,
+        };
+        let trace = prior.record(9, 8, 4);
+        assert_eq!(trace["previous_verified"], 15);
+        assert_eq!(trace["missing_from_candidates"], 2);
+        assert_eq!(trace["excluded_by_budget"], 3);
+        assert_eq!(trace["tcp_failed"], 1);
+        assert_eq!(trace["core_rejected"], 1);
+        assert_eq!(trace["handshake_failed"], 4);
+        assert_eq!(trace["scan_passed"], 4);
+        assert!(!trace.to_string().contains("SENSITIVE"));
+    }
     #[test]
     fn oversubscribed_budget_reserves_slots_for_alternative_credentials() {
         let candidates = (0..10)
@@ -1028,6 +1099,7 @@ mod tests {
             5,
             4,
             "20261210",
+            &HashSet::new(),
         );
         assert_eq!(nodes.len(), 5);
         assert_eq!(

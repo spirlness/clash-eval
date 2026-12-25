@@ -2,6 +2,74 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Read-only replay. Only judge known positives, never treat untested alternatives as failures.
+#[test]
+#[ignore = "requires local run directories in CNODES_BUDGET_PREVIOUS and CNODES_BUDGET_CURRENT"]
+fn replay_quality_budget() {
+    let get_run = |key| Run {
+        path: std::env::var_os(key)
+            .expect("set both replay run directories")
+            .into(),
+    };
+    let previous = get_run("CNODES_BUDGET_PREVIOUS");
+    let current = get_run("CNODES_BUDGET_CURRENT");
+    let verified = |run: &Run| {
+        node_objects(read_json(&run.file("verified.json"), Value::Null).unwrap())
+            .into_iter()
+            .filter(util::https_verified)
+            .collect::<Vec<_>>()
+    };
+    let prior = verified(&previous);
+    let good: HashSet<_> = verified(&current).iter().map(identity_key).collect();
+    assert!(!prior.is_empty() && !good.is_empty());
+    let productive: HashSet<_> = prior
+        .iter()
+        .filter_map(|n| nstr(n, "_src"))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let recent: HashSet<_> = prior.iter().map(identity_key).collect();
+    let sub = util::load_yaml(&previous.file("pc-preview.yaml")).unwrap();
+    let sub = node_objects(sub["proxies"].clone());
+    let subscribed: HashSet<_> = sub
+        .iter()
+        .filter_map(clean_node)
+        .map(|n| identity_key(&n))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut cleaned = Vec::new();
+    for row in collect_candidates(&current, &ScanArgs::default(), &sub).unwrap() {
+        let Some(mut node) = clean_node(&row) else {
+            continue;
+        };
+        if is_valid(&node, true) && seen.insert(identity_key(&node)) {
+            for key in ["_src", "_why"] {
+                node.insert(key.into(), row.get(key).cloned().unwrap_or(Value::Null));
+            }
+            cleaned.push(node);
+        }
+    }
+    let name = current.name();
+    let day = name.get(..8).unwrap();
+    let choose = |sources: &HashSet<String>| {
+        apply_budget(cleaned.clone(), &subscribed, &recent, 6144, 4, day, sources)
+            .iter()
+            .map(identity_key)
+            .collect::<HashSet<_>>()
+    };
+    let a = choose(&HashSet::new());
+    let b = choose(&productive);
+    assert_eq!(a.len(), b.len());
+    for protected in [&subscribed, &recent] {
+        assert!(a.intersection(protected).all(|key| b.contains(key)));
+    }
+    println!("budget={} changed={} known={} available={} baseline_hits={} candidate_hits={} lost={} gained={}",
+        a.len(), a.difference(&b).count(),good.len(),seen.intersection(&good).count(),
+        a.intersection(&good).count(), b.intersection(&good).count(),
+        a.intersection(&good).filter(|k| !b.contains(*k)).count(),
+        b.intersection(&good).filter(|k| !a.contains(*k)).count());
+}
+
 #[test]
 #[ignore = "offline release microbenchmark, run explicitly with --ignored --nocapture"]
 fn compare_retry_scheduling() {

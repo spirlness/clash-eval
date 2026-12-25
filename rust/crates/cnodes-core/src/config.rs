@@ -55,12 +55,15 @@ const DEFAULTS_JSON: &str = r#"{
   },
   "fetch": {
     "backoff": false,
+    "outage_guard": false,
+    "total_timeout_ms": 0,
     "workers": 6,
     "timeout": 15,
     "max_download_bytes": 8388608,
     "max_decoded_bytes": 16777216
   },
   "scan": {
+    "quality_budget": false,
     "max_profiles": 6144,
     "max_profiles_per_endpoint": 4,
     "tcp_workers": 200,
@@ -449,6 +452,9 @@ pub fn validate(cfg: &Config) -> Result<()> {
         }
     }
     let limits = cfg.concurrency()?;
+    if cfg.get_i64("fetch.total_timeout_ms", 0) > 86_400_000 {
+        bail!("fetch.total_timeout_ms 应在 0 到 86400000 之间")
+    }
     if limits.verify.workers == 0 || limits.pc.recheck_workers == 0 {
         bail!("并发数必须大于零")
     }

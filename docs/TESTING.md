@@ -33,6 +33,19 @@ Fast、Offline、Bench 强制 Cargo 离线，依赖必须事先缓存。CI 允�
 
 ## 故障回归与计时
 
+下载调度专项使用 16 个本地 HTTP 源、4 个工作线程，先预热两次，再按 ABBA BAAB 顺序交错对比。每轮检查清单顺序、文件名和全部字节。历史抽样回放只在本地读取指定目录，用上一轮电脑预览近似当时的订阅，上一轮合格记录作为历史，在当日同样的 6144 预算下比较已知合格节点命中数。未实测的新候选不算失败。执行前把下面的样本名替换为本机两次成功维护的目录名。
+
+```powershell
+$env:CNODES_BASELINE = (Resolve-Path rust/target/baselines/378c445/cnodes.exe).Path
+node rust/test-support/fetch-bench.cjs
+$env:CNODES_BUDGET_PREVIOUS = (Resolve-Path "data/runs/$previous").Path
+$env:CNODES_BUDGET_CURRENT = (Resolve-Path "data/runs/$current").Path
+cargo test --locked --offline --manifest-path rust/Cargo.toml -p cnodes-core --lib -- replay_quality_budget --ignored --nocapture
+Remove-Item Env:CNODES_BASELINE, Env:CNODES_BUDGET_PREVIOUS, Env:CNODES_BUDGET_CURRENT
+```
+
+直连回放增加已关闭 TUN 的自动模式，检查扫描和验证的控制器写入均为零、关闭时间为零。真实 Live 预检要求关闭下载退避、双路径故障提前停止及共享时间预算。该套件执行受控关闭和恢复流程，不能用于证明物理网卡旁路可用。
+
 [架构重构离线验证报告](benchmarks/20261219-refactor-offline.md)包含回放结果、三档基准与复验命令。
 
 `Offline` 会编译 `FixtureCore.cs` 并执行 `replay.cjs --smoke`。故障注入仅在临时目录、合成节点和回环控制器中执行，不读取本机订阅。失败时保留现场。需要单独复查时，在成功构建离线候选后运行以下命令。

@@ -9,6 +9,7 @@ use anyhow::{bail, Context, Result};
 const CURRENT: &str = ".cnodes-current";
 const GENERATIONS: &str = ".cnodes-generations";
 const GENERATION_PREFIX: &str = "generation-";
+const STAGING_PREFIX: &str = "staging-";
 const TOKEN_FILE: &str = ".cnodes-token";
 
 pub(crate) fn stage(root: &Path) -> Result<tempfile::TempDir> {
@@ -18,7 +19,8 @@ pub(crate) fn stage(root: &Path) -> Result<tempfile::TempDir> {
         bail!("手机版本目录必须位于发布根目录内：{}", versions.display());
     }
     Ok(tempfile::Builder::new()
-        .prefix(GENERATION_PREFIX)
+        .prefix(STAGING_PREFIX)
+        .rand_bytes(16)
         .tempdir_in(versions)?)
 }
 
@@ -32,16 +34,22 @@ pub(crate) fn publish(root: &Path, staging: tempfile::TempDir) -> Result<PathBuf
     #[cfg(unix)]
     {
         fs::File::open(staging.path())?.sync_all()?;
-        fs::File::open(root.join(GENERATIONS))?.sync_all()?;
     }
-    let directory = staging.keep();
-    let name = directory
+    let suffix = staging
+        .path()
         .file_name()
         .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(STAGING_PREFIX))
         .context("手机发布目录缺少版本名")?;
+    let name = format!("{GENERATION_PREFIX}{suffix}");
+    let directory = root.join(GENERATIONS).join(&name);
+    anyhow::ensure!(!directory.try_exists()?, "手机发布版本已存在");
+    fs::rename(staging.path(), &directory).context("提交手机发布目录失败")?;
+    let _ = staging.keep();
+    #[cfg(unix)]
+    fs::File::open(root.join(GENERATIONS))?.sync_all()?;
     crate::util::write_synced(&root.join(CURRENT), name.as_bytes())
         .context("更新手机发布指针失败")?;
-    // 其他进程可能还在构建或读取同级目录。旧版本按运维手册在空闲时手动清理。
     Ok(directory)
 }
 

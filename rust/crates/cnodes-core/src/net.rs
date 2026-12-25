@@ -214,6 +214,24 @@ fn tcp_budget_honors_user_limit() {
     );
 }
 
+// 第二次只取更小值，超过首轮用时后已不可能改善结果。保留计时精度余量。
+fn repeat_timeout(timeout: Duration, first_ms: i64) -> Duration {
+    timeout.min(Duration::from_millis(
+        (first_ms.max(0) as u64).saturating_add(100).max(500),
+    ))
+}
+
+#[test]
+fn repeat_budget_never_cuts_a_possible_improvement() {
+    let timeout = Duration::from_millis(2200);
+    for ms in 0..=2200 {
+        let repeat = repeat_timeout(timeout, ms);
+        assert!(repeat <= timeout && repeat >= Duration::from_millis(ms as u64));
+    }
+    assert_eq!(repeat_timeout(timeout, 80), Duration::from_millis(500));
+    assert_eq!(repeat_timeout(timeout, 1700), Duration::from_millis(1800));
+}
+
 /// 批量并发 TCP 探活：纯 IP 优先零等待直发，同域名去重解析，按原始下标回填结果。
 pub(crate) fn tcp_probe_batch<'a>(
     todo: &[(&'a str, &Node)],
@@ -524,7 +542,10 @@ fn connect_batch(
                 break;
             }
             let revents = if ready >= 0 { fds[pos].revents } else { 0 };
-            let timed_out = inflight[pos].attempt_started.elapsed() >= timeout;
+            let limit = inflight[pos]
+                .first_ms
+                .map_or(timeout, |ms| repeat_timeout(timeout, ms));
+            let timed_out = inflight[pos].attempt_started.elapsed() >= limit;
             if revents == 0 && !timed_out {
                 continue;
             }
@@ -707,14 +728,16 @@ fn connect_twice_with_bind(
 ) -> Option<(String, i64)> {
     let timeout = non_zero(timeout);
     // 首次失败直接短路，避免对不可达端口再等一次完整超时。
+    let mut budget = timeout;
     connect_twice_with(|| {
         if cancelled() {
             return None;
         }
         let start = Instant::now();
-        connect_stream_v4(target, timeout, bind)
-            .ok()
-            .map(|_| (start.elapsed().as_secs_f64() * 1000.0) as i64)
+        connect_stream_v4(target, budget, bind).ok()?;
+        let ms = (start.elapsed().as_secs_f64() * 1000.0) as i64;
+        budget = repeat_timeout(timeout, ms);
+        Some(ms)
     })
     .map(|best| (target.ip().to_string(), best))
 }
@@ -771,6 +794,7 @@ fn fractional_fetch_timeout() {
 }
 
 pub(crate) struct FetchClients {
+    total_timeout: Option<Duration>,
     timeout: Duration,
     order: Vec<(&'static str, std::result::Result<Client, String>)>,
 }
@@ -801,7 +825,13 @@ impl FetchClients {
             // 与 Python 一致：没有代理时两种顺序都退化成（可能重复的）直连尝试。
             (_, None) => vec![("direct", direct.clone()), ("direct", direct)],
         };
-        Self { timeout, order }
+        let ms = cfg.get_i64("fetch.total_timeout_ms", 0);
+        let total_timeout = (ms > 0).then(|| Duration::from_millis(ms as u64));
+        Self {
+            timeout,
+            order,
+            total_timeout,
+        }
     }
 
     pub(crate) fn fetch_file_until(
@@ -834,6 +864,7 @@ impl FetchClients {
         mut sink: impl FnMut() -> io::Result<W>,
     ) -> Result<(W, u64)> {
         let mut errors = Vec::new();
+        let start = Instant::now();
         for (label, client_result) in &self.order {
             if cancelled() {
                 bail!("已中断");
@@ -845,8 +876,15 @@ impl FetchClients {
                     continue;
                 }
             };
-            let deadline = Instant::now() + self.timeout;
-            let mut response = match fetch_with_client(client, url, self.timeout, accept_gzip) {
+            let budget = self.total_timeout.map_or(self.timeout, |total| {
+                total.saturating_sub(start.elapsed()).min(self.timeout)
+            });
+            if budget.is_zero() {
+                errors.push("total:超时".into());
+                break;
+            }
+            let deadline = Instant::now() + budget;
+            let mut response = match fetch_with_client(client, url, budget, accept_gzip) {
                 Ok(response) => response,
                 Err(error) => {
                     if cancelled() {

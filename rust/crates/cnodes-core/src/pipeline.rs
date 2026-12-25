@@ -38,6 +38,8 @@ impl Mode {
         }
         if self == Self::Full {
             cfg.data["fetch"]["backoff"] = false.into();
+            cfg.data["fetch"]["outage_guard"] = false.into();
+            cfg.data["fetch"]["total_timeout_ms"] = 0.into();
         }
         if self == Self::Quick {
             cfg.data["scan"]["max_profiles"] =
@@ -183,7 +185,15 @@ fn execute(
                 sources_mod::fetch_all_until(cfg, &items, &run.file("sources"), None, &|| {
                     check().is_err()
                 })
-            })?;
+            });
+            if let Err(err) = &fetched {
+                if let Some(failure) = err.downcast_ref::<sources_mod::BatchFailure>() {
+                    summary.counts.fetched_fail = failure.failed;
+                    summary.counts.fetch_skipped = failure.skipped;
+                }
+            }
+            let fetched = fetched?;
+            summary.counts.fetch_skipped = items.len().saturating_sub(fetched.ok + fetched.fail);
             summary.counts.fetched_ok = fetched.ok;
             summary.counts.fetched_fail = fetched.fail;
             summary.counts.fetched_bytes = fetched.bytes;

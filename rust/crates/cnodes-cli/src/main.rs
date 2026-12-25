@@ -365,6 +365,7 @@ fn dispatch(
         Command::Scan { .. }
             | Command::Verify { .. }
             | Command::BuildPc { .. }
+            | Command::BuildPhone { .. }
             | Command::Maintain { .. }
             | Command::Resume { .. }
             | Command::Prune { apply: true, .. }
@@ -374,7 +375,10 @@ fn dispatch(
         None
     };
     if _maintenance_lock.is_some()
-        && !matches!(command, Command::Maintain { .. } | Command::Prune { .. })
+        && !matches!(
+            command,
+            Command::Maintain { .. } | Command::Prune { .. } | Command::BuildPhone { .. }
+        )
     {
         cnodes_core::tun::recover_pending(cfg)?;
     }
@@ -455,6 +459,8 @@ fn dispatch(
         Command::Sources { action } if action == "check" => {
             let mut cfg = cfg.clone();
             cfg.data["fetch"]["backoff"] = false.into();
+            cfg.data["fetch"]["outage_guard"] = false.into();
+            cfg.data["fetch"]["total_timeout_ms"] = 0.into();
             cmd_fetch(&cfg, FetchArgs::default())?;
         }
         Command::Sources { action } => {

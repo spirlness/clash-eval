@@ -576,6 +576,28 @@ fn fetch_all_requests_gzip_and_decompresses_within_limits() {
 }
 
 #[test]
+fn total_deadline_is_shared_across_fetch_routes() {
+    let slow = |_: &SeenRequest| {
+        thread::sleep(Duration::from_millis(200));
+        (503, String::new())
+    };
+    let proxy = MockServer::start(slow);
+    let origin = MockServer::start(|_| {
+        thread::sleep(Duration::from_millis(300));
+        (200, "late".into())
+    });
+    let mut cfg = test_config(&origin.base_url, &proxy.base_url, true);
+    cfg.data["fetch"]["total_timeout_ms"] = json!(350);
+    let err = net::fetch(&origin.base_url, &cfg, Some(Duration::from_secs(2))).unwrap_err();
+    assert!(err.to_string().contains("超时"), "{err}");
+    cfg.data["fetch"]["total_timeout_ms"] = json!(0);
+    assert_eq!(
+        net::fetch(&origin.base_url, &cfg, Some(Duration::from_secs(2))).unwrap(),
+        b"late"
+    );
+}
+
+#[test]
 fn fetch_enforces_total_timeout_on_slow_drip_response() {
     use std::io::{Read, Write};
 

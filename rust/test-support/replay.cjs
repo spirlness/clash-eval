@@ -207,7 +207,7 @@ async function exercise(label, exe, stage, extra = {}) {
     verify:{retry_transport:!!extra.retry,workers:extra.width??(extra.large?6:2),...(extra.verifyConcurrency?{concurrency:extra.verifyConcurrency}:{})},
     scan:{exit_workers:extra.width??(extra.large?6:2),retry_exit:!!(extra.large || extra.retryExit),...(extra.exitConcurrency?{exit_concurrency:extra.exitConcurrency}:{}),...(extra.overlap?{handshake_workers:8,refine_workers:3}:{}),...(extra.delayStop?{handshake_workers:1,refine_workers:1}:{})},
     temp_core:{port,mixed_port,switch_wait_ms:extra.wait??300,...(extra.routingMode?{routing_mode:extra.routingMode}:{})},
-    network:{control_target:'127.0.0.1:1',control_min_ms:0},
+    network:{control_target:'127.0.0.1:1',control_min_ms:0,...(extra.alreadyOff?{bypass_mode:'auto'}:{})},
   }));
   const env = {...process.env,CNODES_ROOT:runDir,CNODES_FIXTURE_DIR:runDir,CNODES_MEASURE:extra.interrupt?'0':'1',...extra.env};
   const args = ['--config',cfgFile,stage,'--run',runDir];
@@ -254,8 +254,15 @@ async function exercise(label, exe, stage, extra = {}) {
     : await run(exe, args, env, path.join(runDir,'console.log'));
   const seconds = (performance.now() - before) / 1000;
   assert.equal(exit, extra.interrupt ? 130 : extra.primaryFault ? 1 : 0, runDir);
-  assert.deepEqual(writes, [false,true]);
-  assert.equal(tun, true);
+  assert.deepEqual(writes, extra.alreadyOff ? [] : [false,true]);
+  assert.equal(tun, !extra.alreadyOff);
+  if (extra.alreadyOff) {
+    const timing = JSON.parse(fs.readFileSync(path.join(runDir,'direct-session.json')));
+    assert.equal(timing.path,'already_off');
+    assert.equal(timing.off_ms,0);
+    assert.equal(timing.disabled_confirmed,false);
+    assert.equal(timing.restore_confirmed,false);
+  }
   assert(!fs.existsSync(path.join(runDir,'tun-recovery.json')));
   assert(!fs.readdirSync(runDir).some(name => name.startsWith('scan-exit-')));
   const first = events(runDir,'primary');
@@ -748,6 +755,12 @@ async function directAutoFallback() {
 }
 
 async function directScenarios() {
+  tun=false;
+  try {
+    for (const stage of ['scan','verify']) {
+      await exercise('auto-already-off-'+stage,newExe,stage,{alreadyOff:true,routingMode:'direct',expectRouting:'direct',env:{CNODES_FIXTURE_DELAY:'60'}});
+    }
+  } finally { tun=true; }
   await directMaintainReuse();
   await directAutoFallback();
   await exercise('direct-scan',newExe,'scan',{routingMode:'direct',expectRouting:'direct',count:24,exitConcurrency:12,env:{CNODES_FIXTURE_DELAY:'60'}});

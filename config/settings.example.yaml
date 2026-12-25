@@ -37,11 +37,17 @@ network:
   bind_ip: ''
 fetch:
   backoff: false
+  # 两轮跨主机连接失败后停止。默认尝试所有未退避源。
+  outage_guard: false
+  # 每源两条下载路径共享的时间上限，0 保持原有逐路径超时。
+  total_timeout_ms: 0
   workers: 6
   timeout: 15
   max_download_bytes: 8388608
   max_decoded_bytes: 16777216
 scan:
+  # 实验项，最多用五分之一的剩余预算优先抽取历史有贡献的源。
+  quality_budget: false
   max_profiles: 6144
   max_profiles_per_endpoint: 4
   tcp_workers: 200

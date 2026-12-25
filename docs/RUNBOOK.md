@@ -360,6 +360,9 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 | `network.control_target` / `network.control_min_ms` | `1.2.3.4:443` / `1500` | 控制探测目标与阈值 |
 | `network.bypass_mode` / `network.bind_interface` / `network.bind_ip` | `disable_tun` / 空 / 空 | 免关 TUN 旁路测速策略（`disable_tun`/`auto`/`interface`/`process`）与物理网卡名/绑定 IPv4 |
 | `fetch.backoff` | `false` | 连续失败源临时退避 |
+| `fetch.outage_guard` | `false` | 两批独立主机均发生代理和直连连接失败时提前结束 |
+| `fetch.total_timeout_ms` | `0` | 单源共享的两条网络路径时间预算，0 表示仅使用逐路径超时，上限 86400000 毫秒 |
+| `scan.quality_budget` | `false` | 实验性抽样，在预算不足时优先考虑近期有 HTTPS 合格记录的源 |
 | `verify.workers` | `6` | `global` 回退模式下的验证内核上限，1 到 12（`--throughput` 使用 10） |
 | `verify.concurrency` | `16` | 直连路由模式下的验证并发节点数，1 到 48（`--throughput` 使用 24） |
 | `verify.retry_transport` | `true` | 必需站点仅出现传输故障时整组复试，单核路由下可额外复核一次单站传输故障 |
@@ -434,6 +437,20 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 fetch.backoff 默认关闭。启用时，连续 3 次失败的源退避 1 小时，继续失败按倍数增长至最多 16 小时。
 若所有源都会被跳过，则改为全量尝试。历史 HTTPS 贡献按 _src 计数，去重后只归属于留下的来源。
 历史统计不改变验证门槛。
+
+### 下载与节点质量诊断
+
+下载按最近一次有成功结果的索引排程（最多回查 20 个目录）。历史耗时按整秒分档，慢源先下载，同档内大文件优先，结果仍按清单原序落盘。至少 3 行全部报代理与直连连接失败时，这批记录不会增加单源退避次数。失败摘要中的 `fetched_fail` 只统计实际失败，`fetch_skipped` 包含退避和提前停止未尝试的数量。旧摘要保持原样，可用 `metrics` 的 `fetch_attempted`、`fetch_errors` 核对原始索引。
+
+启用 `fetch.outage_guard` 后，至少需要 6 个有成功历史且主机名不同的源，以及超过 max(并发数, 3) + 3 个待下载源。首批全部双路径连接失败时等待 150 毫秒，再检查另外 3 个主机。两批都符合才停止，任一成功、HTTP 响应、超时或内容错误都继续。多主机仍可能共享上游，疑似故障有误判风险。首批结束前的等待还可能增加正常下载耗时。`sources check` 和 `maintain --mode full` 会关闭退避、提前停止和共享时间预算。
+
+TCP 首次连接仍使用 `scan.tcp_timeout`。第二次只用来改善最佳时间，其上限取原超时和 max(500 毫秒, 首次耗时 + 100 毫秒) 中的较小值。近期合格且曾有较慢 TCP 记录的端点优先排队。缓存范围、失败复试和 HTTPS 判定保持原规则。
+
+开启 `scan.quality_budget` 时，保留当前订阅与近期成功优先级，在端点数量超过剩余预算时，最多用剩余名额的五分之一优先安排近期贡献源。贡献按最近 16 个目录中 48 小时内的合格记录和去重后保留的 `_src` 归属。新源仍参与原有轮换。`--all` 不受此策略影响。用相同输入比较后再决定是否启用。
+
+`scan.retention` 以最近 16 个目录中最近一次有验证记录的成功非预览维护为参照。计数按完整连接身份匹配，只记录聚合值。候选中缺失包含源变化、筛选、清洗等因素。使用 `compare` 比较对应两轮时，`quality.before_verify` 会细分预算、TCP、内核和握手损失。旧记录只提供可从扫描与验证文件确认的汇总。缺失结果不计为 HTTPS 失败。
+
+独立 `build-phone` 也获取维护锁，不触发 TUN 恢复。手机产物在 `staging-*` 下构建，提交后改名为 `generation-*` 再原子更新活动指针。`prune --apply` 忽略暂存目录，在删除旧版本前重新核对活动目录。
 
 `status --check`、`status --json --check` 和 `status --verbose --check` 使用相同判定。每次命令只进行一轮健康探测。
 doctor 只读检查配置路径、端口、控制器、恢复事务及手机订阅。详细历史用 history --last 5。

@@ -67,7 +67,10 @@ fn stage(run: &Run, name: &str) -> Result<Value> {
          unknown_exits retried_handshakes recovered_handshakes tcp_ms handshake_ms \
          refine_ms core_ms exit_ms exit_drain_ms overlapped_exits https_ms lanes cores \
          retries recovered isolated_rechecks isolated_recovered transport_failures http_failures core_rejected \
-         switch_failures init_failures");
+         resolve_thread_ms connect_thread_ms switch_failures init_failures");
+    if v["retention"].is_object() {
+        result["retention"]=numeric(&v["retention"],"previous_verified missing_from_candidates excluded_by_budget tcp_failed core_rejected handshake_failed scan_passed");
+    }
     if let Some(mode) = v["routing_mode"]
         .as_str()
         .filter(|m| matches!(*m, "direct" | "global"))
@@ -170,6 +173,25 @@ fn snapshot(run: &Run) -> Result<Value> {
     }
     let sources = util::read_json(&run.file("sources.index.json"), Value::Null)?;
     if let Some(rows) = sources.as_array() {
+        let mut failures = BTreeMap::<&str, usize>::new();
+        for error in rows.iter().filter_map(|r| r["error"].as_str()) {
+            let kind = if error.contains("HTTP 4") || error.contains("HTTP 5") {
+                "http"
+            } else if error.contains("超时") {
+                "timeout"
+            } else if error.contains("连接失败") {
+                "connect"
+            } else if error.contains("gzip") {
+                "decode"
+            } else if error.contains("超过") {
+                "limit"
+            } else {
+                "other"
+            };
+            *failures.entry(kind).or_default() += 1;
+        }
+        out["fetch_errors"] = json!(failures);
+        out["fetch_attempted"] = json!(rows.len());
         out["fetch_latency_ms"] = distribution(
             rows.iter()
                 .filter_map(|v| v["elapsed_ms"].as_u64())
@@ -229,8 +251,32 @@ pub fn compare(cfg: &Config, base: &str, candidate: &str) -> Result<()> {
     let b = state::get_run(cfg, Some(candidate))?;
     let x = quality(&a)?.context("baseline missing verified.json")?;
     let y = quality(&b)?.context("candidate missing verified.json")?;
-    let result =
-        json!({"base":snapshot(&a)?,"candidate":snapshot(&b)?,"quality":comparison(&x,&y)});
+    let mut quality = comparison(&x, &y);
+    if let Ok(Value::Array(scan)) = util::read_json(&b.file("scan.json"), Value::Null) {
+        let scanned: HashSet<_> = scan
+            .iter()
+            .filter_map(Value::as_object)
+            .map(util::identity_key)
+            .collect();
+        if y.all.is_subset(&scanned) {
+            let passed = x.good.intersection(&scanned).count();
+            let eligible = x.good.intersection(&y.all).count();
+            quality["previous_verified"] = json!(x.good.len());
+            quality["missing_before_verify"] = json!(x.good.len() - passed);
+            quality["excluded_by_verify_selection"] = json!(passed - eligible);
+            quality["https_failed"] = quality["lost_on_common"].clone();
+            quality["retained"] = quality["common_passed"].clone();
+            let trace = util::read_json(&b.file("scan-metrics.json"), Value::Null)?;
+            let prior = &trace["retention"];
+            if prior["base"] == a.name()
+                && prior["previous_verified"] == x.good.len()
+                && prior["scan_passed"] == passed
+            {
+                quality["before_verify"]=numeric(prior,"missing_from_candidates excluded_by_budget tcp_failed core_rejected handshake_failed");
+            }
+        }
+    }
+    let result = json!({"base":snapshot(&a)?,"candidate":snapshot(&b)?,"quality":quality});
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }

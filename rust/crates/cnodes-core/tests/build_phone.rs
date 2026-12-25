@@ -250,6 +250,11 @@ fn build_writes_python_compatible_artifacts() {
     let items = build(&cfg, &run, &args).expect("构建手机产物");
     let active = cnodes_core::phone_output::active_dir(out_dir.path()).expect("读取已发布目录");
     assert_eq!(items.len(), 6, "fixture 应选出 6 条节点");
+    for item in &items {
+        let path = item.png.as_deref().unwrap();
+        assert!(path.is_file());
+        assert_eq!(path.parent(), Some(active.as_path()));
+    }
 
     let expected = expected_json();
     let wants: Vec<&str> = expected["items"]

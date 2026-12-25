@@ -62,6 +62,38 @@ fn runs(cfg_root: &Path) -> Vec<Run> {
 }
 
 #[test]
+fn fetch_failure_preserves_actual_counts_and_distinguishes_empty_manifest() {
+    let _serial = MAINTENANCE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    for (input, failures, message) in [
+        (
+            "one http://\ntwo https://\nthree http://\n",
+            3,
+            "全部源下载失败",
+        ),
+        ("# empty\n", 0, "源清单为空"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("sources.txt");
+        std::fs::write(&src, input).unwrap();
+        let result = binary()
+            .env("CNODES_ROOT", tmp.path())
+            .env_remove("CNODES_CONFIG")
+            .args(["maintain", "--preview", "--sources"])
+            .arg(src)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let run = &runs(tmp.path())[0];
+        let summary = ops::read_summary(run).unwrap().unwrap();
+        assert_eq!(summary.failed_stage.as_deref(), Some("fetch"));
+        assert_eq!(summary.counts.fetched_fail, failures);
+        assert!(summary.error.unwrap().contains(message));
+        assert!(!run.file("pool.json").exists());
+        assert!(!run.file("pc-started").exists());
+    }
+}
+
+#[test]
 fn maintain_failure_writes_failed_summary() {
     let _serial = MAINTENANCE_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::tempdir().expect("临时目录");
@@ -182,6 +214,14 @@ fn active_scan_blocks_other_cli_and_failed_tun_restore_is_retried() {
         "mock controller did not receive request"
     );
 
+    let phone = command()
+        .args(["build-phone", "--run"])
+        .arg(&run)
+        .output()
+        .unwrap();
+    assert!(!phone.status.success());
+    assert!(String::from_utf8_lossy(&phone.stdout).contains("另一个 cnodes 进程"));
+    assert!(!run.join("logs/build-phone.log").exists());
     let competing = command()
         .args(["build-pc", "--run"])
         .arg(&run)

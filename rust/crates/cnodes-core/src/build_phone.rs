@@ -101,6 +101,13 @@ pub(crate) fn build_checked(
     }
     check()?;
     let published = crate::phone_output::publish(&out, staging)?;
+    for item in &mut items {
+        item.png = item
+            .png
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|name| published.join(name));
+    }
 
     util::log(format!("已发布 {}", published.display()));
     println!(

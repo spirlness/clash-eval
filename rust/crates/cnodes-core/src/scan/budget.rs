@@ -17,6 +17,41 @@ pub(super) struct RecentVerified {
     pub(super) identities: HashSet<String>,
     // 仅用于快速排除。端点相同的不同凭据仍须逐项匹配完整连接身份。
     endpoints: HashSet<String>,
+    pub(super) retention: Retention,
+    pub(super) productive: HashSet<String>,
+    pub(super) slow: HashSet<String>,
+}
+
+// Store only aggregate counts. Connection identities may contain credentials.
+#[derive(Default)]
+pub(super) struct Retention {
+    pub(super) baseline: Option<String>,
+    pub(super) good: HashSet<String>,
+    pub(super) candidates: usize,
+    pub(super) selected: usize,
+}
+impl Retention {
+    pub(super) fn count(&self, nodes: &[Node]) -> usize {
+        if self.good.is_empty() {
+            return 0;
+        }
+        nodes
+            .iter()
+            .filter(|n| self.good.contains(&identity_key(n)))
+            .count()
+    }
+    pub(super) fn record(&self, submitted: usize, accepted: usize, passed: usize) -> Value {
+        let Some(base) = &self.baseline else {
+            return Value::Null;
+        };
+        serde_json::json!({"base":base,"previous_verified":self.good.len(),
+            "missing_from_candidates":self.good.len().saturating_sub(self.candidates),
+            "excluded_by_budget":self.candidates.saturating_sub(self.selected),
+            "tcp_failed":self.selected.saturating_sub(submitted),
+            "core_rejected":submitted.saturating_sub(accepted),
+            "handshake_failed":accepted.saturating_sub(passed),
+            "scan_passed":passed})
+    }
 }
 
 impl RecentVerified {
@@ -40,6 +75,9 @@ pub(super) fn recent_verified(cfg: &Config) -> RecentVerified {
     // Reconstruct from local evidence. No second copy of credentials is persisted.
     let mut records = HashMap::<String, (usize, usize, bool)>::new();
     let mut endpoints = HashSet::new();
+    let mut retention = Retention::default();
+    let mut productive = HashSet::new();
+    let mut slow = HashSet::new();
     for run in crate::state::list_runs(cfg).into_iter().take(16) {
         let path = run.file("verified.json");
         let fresh = path
@@ -48,14 +86,38 @@ pub(super) fn recent_verified(cfg: &Config) -> RecentVerified {
             .ok()
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age <= Duration::from_secs(48 * 3600));
-        if !fresh {
+        let baseline = retention.baseline.is_none()
+            && crate::ops::read_summary(&run)
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.is_success() && !s.preview);
+        if !fresh && !baseline {
             continue;
         }
-        if let Ok(nodes) = read_json(&path, Value::Null) {
+        if let Ok(nodes @ Value::Array(_)) = read_json(&path, Value::Null) {
+            if baseline {
+                retention.baseline = Some(run.name());
+            }
             for node in node_objects(nodes) {
                 let ok = util::https_verified(&node);
+                if baseline && ok {
+                    retention.good.insert(identity_key(&node));
+                }
+                if !fresh {
+                    continue;
+                }
                 if ok {
                     endpoints.insert(super::cache_key(&node));
+                    if let Some(src) = nstr(&node, "_src").filter(|s| !s.is_empty()) {
+                        productive.insert(src.to_owned());
+                    }
+                    if node
+                        .get("_tcp_ms")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|ms| ms >= 500)
+                    {
+                        slow.insert(super::cache_key(&node));
+                    }
                 }
                 let record = records.entry(identity_key(&node)).or_insert((0, 0, ok));
                 record.0 += usize::from(ok);
@@ -70,6 +132,9 @@ pub(super) fn recent_verified(cfg: &Config) -> RecentVerified {
     RecentVerified {
         identities,
         endpoints,
+        retention,
+        productive,
+        slow,
     }
 }
 
@@ -80,6 +145,7 @@ pub(super) fn apply_budget(
     max_profiles: usize,
     max_per_endpoint: usize,
     day: &str,
+    productive: &HashSet<String>,
 ) -> Vec<Node> {
     let mut selected = Vec::new();
     let mut groups = HashMap::<_, Vec<_>>::new();
@@ -125,6 +191,25 @@ pub(super) fn apply_budget(
     } else {
         max_profiles.saturating_sub(selected.len())
     };
+    if !productive.is_empty() && remaining >= 5 && remaining < queue.len() {
+        // Stable partition: do not displace recent successes or starve new sources.
+        let mut preferred = VecDeque::new();
+        let mut ordinary = VecDeque::new();
+        let mut slots = remaining / 5;
+        for group in queue {
+            let (priority, _, first) = &group.as_slice()[0];
+            if *priority == 0 {
+                preferred.push_back(group);
+            } else if slots > 0 && nstr(first, "_src").is_some_and(|s| productive.contains(s)) {
+                slots -= 1;
+                preferred.push_back(group);
+            } else {
+                ordinary.push_back(group);
+            }
+        }
+        preferred.append(&mut ordinary);
+        queue = preferred;
+    }
     if remaining < queue.len() && max_per_endpoint != 1 {
         // When there is no room for every endpoint, reserve up to a fifth of the
         // available slots for alternatives at endpoints already selected.

@@ -25,6 +25,7 @@ fn first_attempt() -> u32 {
 pub struct SummaryCounts {
     pub fetched_ok: usize,
     pub fetched_fail: usize,
+    pub fetch_skipped: usize,
     pub fetched_bytes: u64,
     pub pool_new: usize,
     pub pool_union: usize,

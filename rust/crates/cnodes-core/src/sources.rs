@@ -15,6 +15,43 @@ use crate::parsing::{decode_utf8_ignore, py_splitlines};
 use crate::types::{Config, FetchStats};
 use crate::util::{human_bytes, log, write_synced};
 
+#[derive(Debug)]
+pub(crate) struct BatchFailure {
+    pub failed: usize,
+    pub skipped: usize,
+    outage: bool,
+}
+impl std::fmt::Display for BatchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.failed == 0 {
+            return f.write_str("源清单为空或没有可识别的 HTTP(S) 地址");
+        }
+        if self.outage {
+            return write!(f,"多个源的代理与直连均连接失败，疑似网络异常。失败 {}，未尝试 {}，请检查网络及本机代理",self.failed,self.skipped);
+        }
+        write!(
+            f,
+            "全部源下载失败（{}），请检查网络/代理与源清单",
+            self.failed
+        )
+    }
+}
+impl std::error::Error for BatchFailure {}
+
+// 仅双路径一致的连接错误有资格触发保护。HTTP 状态、超时及内容错误均继续。
+fn both_unreachable(error: &str) -> bool {
+    matches!(
+        error,
+        "proxy:连接失败 / direct:连接失败" | "direct:连接失败 / proxy:连接失败"
+    )
+}
+fn outage_rows(rows: &[serde_json::Value]) -> bool {
+    rows.len() >= 3
+        && rows
+            .iter()
+            .all(|r| r["error"].as_str().is_some_and(both_unreachable))
+}
+
 /// 读取源清单（使用当前本地日期展开 URL 中的日期占位符）；无法读取时返回空列表。
 pub fn load_sources(path: &Path) -> Vec<(String, String)> {
     load_sources_on(path, chrono::Local::now().date_naive())
@@ -193,66 +230,107 @@ where
         .filter(|&index| skip == sources.len() || !deferred.contains(&filenames[index]))
         .collect();
     let weights = latest_source_weights(cfg);
-    let order = lpt_schedule_order(indices, &filenames, &weights);
+    let mut order = lpt_schedule_order(indices, &filenames, &weights);
     let worker_count = workers.min(order.len().max(1));
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(worker_count)
         .build()
         .context("创建下载线程池失败")?;
-    let cursor = std::sync::atomic::AtomicUsize::new(0);
-    let mut results: Vec<SourceResult<'_>> = pool.install(|| {
-        (0..worker_count)
-            .into_par_iter()
-            .flat_map_iter(|_| {
-                let mut local = Vec::new();
-                loop {
-                    if cancelled() {
-                        break;
+    let batch = |order: &[usize]| {
+        let cursor = std::sync::atomic::AtomicUsize::new(0);
+        pool.install(|| {
+            (0..worker_count)
+                .into_par_iter()
+                .flat_map_iter(|_| {
+                    let mut local = Vec::new();
+                    loop {
+                        if cancelled() {
+                            break;
+                        }
+                        let Some(&index) =
+                            order.get(cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                        else {
+                            break;
+                        };
+                        if cancelled() {
+                            break;
+                        }
+                        let (name, url) = &sources[index];
+                        let file = &filenames[index];
+                        let start = std::time::Instant::now();
+                        let mut row = SourceResult {
+                            elapsed_ms: 0,
+                            input_index: index + 1,
+                            name,
+                            file,
+                            downloaded_bytes: None,
+                            written_bytes: None,
+                            error: None,
+                        };
+                        let result =
+                            fetcher(url, staging.path(), max_download).and_then(|(raw, bytes)| {
+                                row.downloaded_bytes = Some(bytes);
+                                store_body(
+                                    raw,
+                                    bytes,
+                                    &outdir.join(file),
+                                    staging.path(),
+                                    max_decoded,
+                                    cancelled,
+                                )
+                            });
+                        match result {
+                            Ok(bytes) => row.written_bytes = Some(bytes),
+                            Err(error) => row.error = Some(format!("{error:#}")),
+                        }
+                        row.elapsed_ms = start.elapsed().as_millis() as u64;
+                        local.push(row);
                     }
-                    let Some(&index) =
-                        order.get(cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                    else {
-                        break;
-                    };
-                    if cancelled() {
-                        break;
-                    }
-                    let (name, url) = &sources[index];
-                    let file = &filenames[index];
-                    let start = std::time::Instant::now();
-                    let mut row = SourceResult {
-                        elapsed_ms: 0,
-                        input_index: index + 1,
-                        name,
-                        file,
-                        downloaded_bytes: None,
-                        written_bytes: None,
-                        error: None,
-                    };
-                    let result =
-                        fetcher(url, staging.path(), max_download).and_then(|(raw, bytes)| {
-                            row.downloaded_bytes = Some(bytes);
-                            store_body(
-                                raw,
-                                bytes,
-                                &outdir.join(file),
-                                staging.path(),
-                                max_decoded,
-                                cancelled,
-                            )
-                        });
-                    match result {
-                        Ok(bytes) => row.written_bytes = Some(bytes),
-                        Err(error) => row.error = Some(format!("{error:#}")),
-                    }
-                    row.elapsed_ms = start.elapsed().as_millis() as u64;
-                    local.push(row);
-                }
-                local
+                    local
+                })
+                .collect::<Vec<SourceResult<'_>>>()
+        })
+    };
+    let mut results = Vec::new();
+    if cfg.get_bool("fetch.outage_guard", false) && order.len() > worker_count.max(3) + 3 {
+        // 首波使用完整并发，跨主机的历史成功源分到首轮与确认轮，无重复下载。
+        let mut hosts = HashSet::new();
+        let trusted: Vec<_> = order
+            .iter()
+            .copied()
+            .filter(|&i| {
+                weights.get(&filenames[i]).is_some_and(|w| w.0 > 0)
+                    && url::Url::parse(&sources[i].1)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                        .is_some_and(|h| hosts.insert(h))
             })
-            .collect()
-    });
+            .take(6)
+            .collect();
+        if trusted.len() == 6 {
+            order.retain(|i| !trusted.contains(i));
+            let mut first = trusted[..3].to_vec();
+            first.extend(order.drain(..worker_count.saturating_sub(3)));
+            results = batch(&first);
+            let all_down = |rows: &[SourceResult<'_>]| {
+                rows.iter()
+                    .all(|r| r.error.as_deref().is_some_and(both_unreachable))
+            };
+            if !cancelled() && all_down(&results) {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                results.extend(batch(&trusted[3..]));
+                if all_down(&results) {
+                    order.clear();
+                }
+            } else {
+                order.extend_from_slice(&trusted[3..]);
+            }
+        }
+    }
+    if !order.is_empty() && !cancelled() {
+        results.extend(batch(&order));
+    }
     drop(pool);
     if cancelled() {
         bail!("收到停机信号，取消订阅源下载");
@@ -265,6 +343,10 @@ where
     .context("写入订阅源下载索引失败")?;
 
     let mut stats = FetchStats::default();
+    let outage = results.len() >= 3
+        && results
+            .iter()
+            .all(|r| r.error.as_deref().is_some_and(both_unreachable));
     for row in results {
         let name = row.name;
         match row.error {
@@ -288,7 +370,12 @@ where
         human_bytes(stats.bytes)
     ));
     if stats.ok == 0 {
-        bail!("全部源下载失败，请检查网络/代理与源清单");
+        return Err(BatchFailure {
+            failed: stats.fail,
+            skipped: sources.len() - stats.fail,
+            outage,
+        }
+        .into());
     }
     Ok(stats)
 }
@@ -765,13 +852,16 @@ mod tests {
 fn latest_source_weights(cfg: &Config) -> HashMap<String, (u64, u64)> {
     use serde_json::Value;
 
-    for run in crate::state::list_runs(cfg) {
+    let mut weights = HashMap::new();
+    for run in crate::state::list_runs(cfg).into_iter().take(20) {
         let Ok(Value::Array(rows)) =
             crate::util::read_json(&run.file("sources.index.json"), Value::Null)
         else {
             continue;
         };
-        let mut weights = HashMap::with_capacity(rows.len());
+        if rows.is_empty() || outage_rows(&rows) {
+            continue;
+        }
         for row in rows {
             let Some(file) = row["file"].as_str() else {
                 continue;
@@ -781,11 +871,15 @@ fn latest_source_weights(cfg: &Config) -> HashMap<String, (u64, u64)> {
                 .or_else(|| row["downloaded_bytes"].as_u64())
                 .unwrap_or(0);
             let elapsed = row["elapsed_ms"].as_u64().unwrap_or(0);
-            weights.insert(file.to_string(), (bytes, elapsed));
+            if row["error"].is_null() {
+                weights.entry(file.to_string()).or_insert((bytes, elapsed));
+            }
         }
-        return weights;
+        if !weights.is_empty() {
+            break;
+        }
     }
-    HashMap::new()
+    weights
 }
 
 /// 按历史大小与耗时降序排程（LPT），同权重按原清单下标升序保持确定性。
@@ -797,7 +891,10 @@ fn lpt_schedule_order(
     indices.sort_by(|&a, &b| {
         let wa = weights.get(&filenames[a]).copied().unwrap_or((0, 0));
         let wb = weights.get(&filenames[b]).copied().unwrap_or((0, 0));
-        wb.cmp(&wa).then_with(|| a.cmp(&b))
+        // 优先调度历史慢源。同一耗时档保留大文件优先和稳定的下标顺序。
+        (wb.1 / 1000, wb)
+            .cmp(&(wa.1 / 1000, wa))
+            .then_with(|| a.cmp(&b))
     });
     indices
 }
@@ -821,6 +918,9 @@ fn history(cfg: &Config) -> HashMap<String, Health> {
         let Ok(Value::Array(rows)) = crate::util::read_json(&path, Value::Null) else {
             continue;
         };
+        if outage_rows(&rows) {
+            continue;
+        }
         let at = path.metadata().and_then(|m| m.modified()).ok();
         for row in rows {
             let Some(file) = row["file"].as_str() else {
@@ -888,6 +988,75 @@ pub fn report(cfg: &Config, detailed: bool) {
 #[cfg(test)]
 mod scheduling_tests {
     use super::*;
+    #[test]
+    fn guard_requires_independent_hosts_and_double_confirmation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config {
+            root: temp.path().into(),
+            data: crate::config::defaults(),
+            source: None,
+        };
+        cfg.data["fetch"]["outage_guard"] = true.into();
+        let prev = crate::state::new_run(&cfg, Some("prev"))?;
+        let rows: Vec<_> = (0..14)
+            .map(|i| serde_json::json!({"file":format!("s{i}"),"written_bytes":100}))
+            .collect();
+        crate::util::write_json(&prev.file("sources.index.json"), &rows)?;
+        for (single, recover, count) in [(false, false, 6), (true, false, 14), (false, true, 14)] {
+            let run = crate::state::new_run(&cfg, None)?;
+            let items: Vec<_> = (0..14)
+                .map(|i| {
+                    (
+                        format!("s{i}"),
+                        format!("https://h{}.invalid/{i}", if single { 0 } else { i }),
+                    )
+                })
+                .collect();
+            let result = fetch_all_with(
+                &cfg,
+                &items,
+                &run.file("sources"),
+                Some(3),
+                &|| false,
+                |url, dir, _| {
+                    if recover && url.ends_with("/4") {
+                        return Ok((tempfile::NamedTempFile::new_in(dir)?, 0));
+                    }
+                    bail!("proxy:连接失败 / direct:连接失败")
+                },
+            );
+            if recover {
+                assert_eq!(result?.fail, 13);
+            } else {
+                let err = result.unwrap_err();
+                let failure = err.downcast_ref::<BatchFailure>().unwrap();
+                assert_eq!((failure.failed, failure.skipped), (count, 14 - count));
+                assert!(history(&cfg).values().all(|h| h.streak == 0));
+            }
+            let rows: Vec<serde_json::Value> =
+                serde_json::from_slice(&std::fs::read(run.file("sources.index.json"))?)?;
+            assert_eq!(rows.len(), count);
+            assert!(rows
+                .iter()
+                .enumerate()
+                .all(|(i, r)| r["input_index"] == i + 1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn duration_bucket_precedes_file_size() {
+        let names = ["large".into(), "slow".into(), "fast".into()];
+        let weights = HashMap::from([
+            ("large".into(), (5000, 300)),
+            ("slow".into(), (50, 4300)),
+            ("fast".into(), (70, 40)),
+        ]);
+        assert_eq!(
+            lpt_schedule_order(vec![0, 1, 2], &names, &weights),
+            [1, 0, 2]
+        );
+    }
     #[test]
     fn backoff_preserves_source_indexes_and_recovers() -> Result<()> {
         let temp = tempfile::tempdir()?;

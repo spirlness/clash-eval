@@ -74,7 +74,9 @@ fn clean_command(binary: &Path) -> Command {
 
 fn validate(cfg: &Value, sources: &str, expected: Option<usize>) -> Result<()> {
     ensure!(
-        cfg["fetch"].get("backoff").is_none_or(|v| v == false),
+        cfg["fetch"].get("backoff").is_none_or(|v| v == false)
+            && cfg["fetch"].get("outage_guard").is_none_or(|v| v == false)
+            && cfg["fetch"].get("total_timeout_ms").is_none_or(|v| v == 0),
         "Live requires all sources"
     );
     ensure!(
@@ -415,6 +417,8 @@ fn preflight_checks_budget_sites_and_source_count() {
         ("network", "control_min_ms", json!(1499)),
         ("scan", "max_profiles", json!(6143)),
         ("fetch", "backoff", json!(true)),
+        ("fetch", "outage_guard", json!(true)),
+        ("fetch", "total_timeout_ms", json!(500)),
         ("verify", "require", json!({"cf": 200})),
     ] {
         let mut bad = cfg.clone();
