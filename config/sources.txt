@@ -64,3 +64,21 @@ v2go	https://raw.githubusercontent.com/Danialsamadi/v2go/main/AllConfigsSub.txt
 mahsanet_mci	https://raw.githubusercontent.com/mahsanet/MahsaFreeConfig/main/mci/sub_1.txt
 mahsanet_mtn	https://raw.githubusercontent.com/mahsanet/MahsaFreeConfig/main/mtn/sub_1.txt
 latina_sub	https://raw.githubusercontent.com/LalatinaHub/LatinaSub/main/result/sub
+
+# 2026-12-25 隔离实网 scan --all → verify 择优新增（共 11 个高信噪比一手/专项源，仍全部经本机验证后下发）。
+# 国际多轮实测/抗封锁主源（高产出率与全新节点贡献）：
+apex_parser	https://raw.githubusercontent.com/Diversan313/apex-parser/main/subs/main/alive_full.txt
+indelingdanil	https://raw.githubusercontent.com/indelingDanil/MyAppVPN-subs/output/all.txt
+luxxuria	https://raw.githubusercontent.com/luxxuria/harvester/main/ping_tested.txt
+bin_network	https://raw.githubusercontent.com/BIN-Network/Free-VPN-Configs/main/catalog/all.txt
+whoahaow	https://raw.githubusercontent.com/whoahaow/rjsxrd/main/githubmirror/bypass/bypass-all.txt
+
+# 亚太（SG/JP/TW/TH）与 hysteria2 低延迟专项切片：
+au1rxx_hy2	https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/protocol/hysteria2/clash-0001.yaml
+au1rxx_sg	https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/country/SG/clash-0001.yaml
+fastnodes_hy2	https://raw.githubusercontent.com/rtwo2/FastNodes/outputs/sub/protocols/hysteria2.txt
+radikal_sg	https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/Countries/Singapore.txt
+radikal_jp	https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/Countries/Japan.txt
+
+# 中文圈实测精选小池：
+metafetch	https://raw.githubusercontent.com/lanzm/MetaFetch/master/list.meta.yml
