@@ -2,7 +2,17 @@ name: Rust checks
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - '.agents/**'
+      - 'LICENSE'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - '.agents/**'
+      - 'LICENSE'
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,9 +20,9 @@ concurrency:
   group: rust-checks-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  windows:
+  windows-build-test:
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
@@ -20,32 +30,75 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: clippy
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "rust -> target"
-      - name: Run portable tests and isolated regression suite
+      - name: Lint, test, and build Windows CI binaries
         shell: pwsh
-        run: ./rust/check.ps1 -Suite CI
+        run: ./rust/check.ps1 -Suite CI -SkipFmt -SkipReplay
+      - name: Upload Windows CI binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-ci-binaries
+          retention-days: 1
+          compression-level: 1
+          path: |
+            rust/target/debug/cnodes.exe
+            rust/target/fixture-core.exe
+      - name: Save build check report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: offline-checks-build
+          retention-days: 14
+          path: rust/target/check-CI.json
+          if-no-files-found: ignore
+
+  windows-replay:
+    needs: windows-build-test
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [transactions, pool, direct-core]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Download Windows CI binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-ci-binaries
+          path: rust/target
+      - name: Run isolated regression shard (${{ matrix.shard }})
+        shell: pwsh
+        run: ./rust/check.ps1 -Suite CI -ReplayOnly -SmokeShard ${{ matrix.shard }}
       - name: Write CI summary
         if: always()
         shell: pwsh
         run: |
-          $lines = @('## Rust CI Summary (Windows)', '')
-          if (Test-Path -LiteralPath 'rust/target/check-CI.json') {
-            $ci = Get-Content -Raw 'rust/target/check-CI.json' | ConvertFrom-Json
+          $shard = '${{ matrix.shard }}'
+          $reportPath = "rust/target/check-CI-$shard.json"
+          $smokePath = "rust/target/smoke-$shard.jsonl"
+          $lines = @("## Rust CI Summary (Windows - $shard)", '')
+          if (Test-Path -LiteralPath $reportPath) {
+            $ci = Get-Content -Raw $reportPath | ConvertFrom-Json
             $lines += "- **Suite**: ``$($ci.suite)``"
+            $lines += "- **Shard**: ``$shard``"
+            if ($ci.profile) { $lines += "- **Profile**: ``$($ci.profile)``" }
             $lines += "- **Passed**: ``$($ci.passed)``"
             if ($ci.candidate) { $lines += "- **Candidate SHA-256**: ``$($ci.candidate)``" }
             $lines += ''
           }
-          if (Test-Path -LiteralPath 'rust/target/smoke.jsonl') {
+          if (Test-Path -LiteralPath $smokePath) {
             $lines += '### Isolated Smoke Scenarios'
             $lines += ''
             $lines += '| Label | Stage | Seconds | Peak MiB | Result |'
             $lines += '| --- | --- | ---: | ---: | --- |'
-            foreach ($raw in (Get-Content 'rust/target/smoke.jsonl')) {
+            foreach ($raw in (Get-Content $smokePath)) {
               if ([string]::IsNullOrWhiteSpace($raw)) { continue }
               $r = $raw | ConvertFrom-Json
               $sec = if ($null -ne $r.seconds) { '{0:N3}' -f [double]$r.seconds } else { '-' }
@@ -60,11 +113,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: offline-checks
+          name: offline-checks-${{ matrix.shard }}
           retention-days: 14
           path: |
-            rust/target/check-CI.json
-            rust/target/smoke.jsonl
+            rust/target/check-CI-${{ matrix.shard }}.json
+            rust/target/smoke-${{ matrix.shard }}.jsonl
           if-no-files-found: ignore
 
   linux-check:

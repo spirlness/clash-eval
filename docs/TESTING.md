@@ -23,12 +23,12 @@ cargo test --locked --manifest-path rust\Cargo.toml -p cnodes-core checkpoint_in
 | --- | --- |
 | Fast | 格式、Clippy 全目标零警告、离线验收规则、固定抽样及全部可移植 Rust 单元与集成测试 |
 | Offline | Fast、独立 release 构建、模拟控制器（含 `build-phone` + `build-pc --apply` 提交闭环）、故障注入及中断恢复，全程使用本机依赖缓存 |
-| CI | Fast、独立 release 构建、模拟故障回放。Windows GitHub Actions 在 push、PR 或手动触发时运行 |
+| CI | Fast、Windows `debug` 构建（发版工作流通过 `-BuildProfile Release` 复用单次 release 构建）及模拟故障回放。Windows GitHub Actions 在代码变更的 push、PR 或手动触发时运行 |
 | Full | 包含 CI 全部检查，另执行依赖本机 mihomo 的三个内核测试、一个电脑端预览测试和两个使用模拟工作站的沙箱恢复测试 |
 | Bench | Fast、独立 release 构建和指定基线的三轮交替对照 |
 | Live | 包含 Full，另用独立的基线程序和已冻结的出口样本执行实网对照，会短暂切换并恢复工作站 TUN |
 
-Fast、Offline、Bench 强制 Cargo 离线，依赖必须事先缓存。CI 允许下载构建依赖，测试仅使用回环服务。Full 与 Live 使用默认安装位置的 mihomo 和 coretest/Country.mmdb，后者可以用 CNODES_TEST_COUNTRY_MMDB 指定。
+Fast、Offline、Bench 强制 Cargo 离线，依赖必须事先缓存。CI 允许下载构建依赖，测试仅使用回环服务；Windows CI 拆分为 `windows-build-test` 与三个并行 `windows-replay` 分片（`transactions`、`pool`、`direct-core`），并通过 `paths-ignore` 跳过纯文档与元数据变更。本地 `Offline`/`Full`/`Bench`/`Live` 默认使用 `candidate/release`。Full 与 Live 使用默认安装位置的 mihomo 和 coretest/Country.mmdb，后者可以用 CNODES_TEST_COUNTRY_MMDB 指定。
 直接执行 `cargo test --locked --workspace --manifest-path rust\Cargo.toml` 可运行全部可移植测试。仅 `Full` / `Live` 会通过 `--ignored` 显式运行上述本机内核测试。脚本每步检查退出码。只有全部通过时才可把构建标为已验证。
 
 ## 故障回归与计时

@@ -1,6 +1,11 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Fast','Offline','CI','Full','Bench','Live')][string]$Suite = 'Fast',
+    [ValidateSet('Auto','Debug','Release','CandidateRelease')][string]$BuildProfile = 'Auto',
+    [ValidateSet('','transactions','pool','direct-core')][string]$SmokeShard = '',
+    [switch]$SkipFmt,
+    [switch]$SkipReplay,
+    [switch]$ReplayOnly,
     [string]$Baseline,
     [string]$BaselineHash,
     [string]$Mihomo = $env:CNODES_TEST_MIHOMO,
@@ -15,36 +20,7 @@ function Invoke-CheckedCommand {
     & $Program @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Program $Arguments exited $LASTEXITCODE" }
 }
-Push-Location (Split-Path $PSScriptRoot -Parent)
-$names = @('CNODES_REJECT_IN_USER','CNODES_FAIL_SWITCH_LANES','CNODES_FAIL_HS','CNODES_SLOW_FIRST','CNODES_TIMEOUT_BURST','CNODES_FAIL_LANES','CNODES_CRASH_PHASE','CNODES_PRIMARY_FAULT','CNODES_CONFIG','CNODES_ROOT','CNODES_PROFILE','CNODES_BASELINE','CNODES_SAMPLES','CNODES_FAIL_SWITCH','CNODES_FAIL_SECONDARY','CNODES_FIXTURE_DELAY','CNODES_INTERRUPT_DELAY','CARGO_TARGET_DIR','CARGO_NET_OFFLINE','CNODES_MEASURE','CNODES_TEST_MIHOMO','CNODES_TEST_COUNTRY_MMDB')
-$previous = @{}
-try {
-    foreach ($name in $names) {
-        $previous[$name] = [Environment]::GetEnvironmentVariable($name,'Process')
-        Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
-    }
-    $report = "rust/target/check-$Suite.json"
-    New-Item -ItemType Directory -Force rust/target | Out-Null
-    $metadata = [ordered]@{suite=$Suite; started=(Get-Date -Format o); passed=$false}
-    $metadata | ConvertTo-Json | Set-Content $report
-    if ($Suite -in 'Full','Live') {
-        if (!$Mihomo) { $Mihomo = 'C:\Program Files\Clash Verge\verge-mihomo.exe' }
-        if (!$CountryDb) { $CountryDb = 'coretest/Country.mmdb' }
-        foreach ($file in $Mihomo,$CountryDb) {
-            if (!(Test-Path -LiteralPath $file -PathType Leaf) -or !(Get-Item -LiteralPath $file).Length) { throw "Missing or empty prerequisite $file" }
-        }
-        $env:CNODES_TEST_MIHOMO = (Resolve-Path -LiteralPath $Mihomo).Path
-        $env:CNODES_TEST_COUNTRY_MMDB = (Resolve-Path -LiteralPath $CountryDb).Path
-        $metadata.mihomo = (Get-FileHash -LiteralPath $Mihomo).Hash
-        $metadata.countryDb = (Get-FileHash -LiteralPath $CountryDb).Hash
-        Invoke-CheckedCommand $env:CNODES_TEST_MIHOMO @('-v')
-    }
-    if ($Suite -in 'Fast','Offline','Bench') { $env:CARGO_NET_OFFLINE = 'true' }
-    $manifest = @('--manifest-path','rust\Cargo.toml')
-    $workspace = @('--locked','--workspace') + $manifest
-    Invoke-CheckedCommand cargo (@('fmt','--all') + $manifest + @('--','--check'))
-    Invoke-CheckedCommand cargo (@('clippy','--all-targets') + $workspace + @('--','-D','warnings'))
-    $tests = @('test') + $workspace
+function Wait-MaintenanceLock {
     if ($IsWindows -or $env:OS -eq 'Windows_NT') {
         $limit = (Get-Date).AddMinutes(20)
         $busy = $null
@@ -55,32 +31,108 @@ try {
             Start-Sleep -Seconds 15
         }
     }
-    Invoke-CheckedCommand cargo $tests
-    if ($Suite -in 'Full','Live') {
-        Invoke-CheckedCommand cargo (@('test','--locked','-p','cnodes-core','--test','core','--test','build_pc') + $manifest + @('--','--ignored'))
-        Invoke-CheckedCommand cargo (@('test','--locked','-p','cnodes-test-support') + $manifest + @('--','--ignored'))
+}
+if ($SkipReplay -and $ReplayOnly) { throw '-SkipReplay and -ReplayOnly cannot be used together' }
+if ($SkipReplay -and $Suite -ne 'CI') { throw '-SkipReplay is only valid with -Suite CI' }
+if ($ReplayOnly -and $Suite -ne 'CI') { throw '-ReplayOnly is only valid with -Suite CI' }
+if ($SmokeShard -and $Suite -ne 'CI') { throw '-SmokeShard is only valid with -Suite CI' }
+if ($BuildProfile -notin 'Auto','CandidateRelease' -and $Suite -ne 'CI') { throw "-BuildProfile $BuildProfile is only valid with -Suite CI" }
+Push-Location (Split-Path $PSScriptRoot -Parent)
+$names = @('CNODES_REJECT_IN_USER','CNODES_FAIL_SWITCH_LANES','CNODES_FAIL_HS','CNODES_SLOW_FIRST','CNODES_TIMEOUT_BURST','CNODES_FAIL_LANES','CNODES_CRASH_PHASE','CNODES_PRIMARY_FAULT','CNODES_CONFIG','CNODES_ROOT','CNODES_PROFILE','CNODES_BASELINE','CNODES_SAMPLES','CNODES_FAIL_SWITCH','CNODES_FAIL_SECONDARY','CNODES_FIXTURE_DELAY','CNODES_INTERRUPT_DELAY','CARGO_TARGET_DIR','CARGO_NET_OFFLINE','CNODES_MEASURE','CNODES_TEST_MIHOMO','CNODES_TEST_COUNTRY_MMDB')
+$previous = @{}
+try {
+    foreach ($name in $names) {
+        $previous[$name] = [Environment]::GetEnvironmentVariable($name,'Process')
+        Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
     }
-    if ($Suite -eq 'Fast') { $metadata.passed=$true; $metadata | ConvertTo-Json | Set-Content $report; return }
-    $compiler = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-    Invoke-CheckedCommand $compiler @('/nologo','/out:rust\target\fixture-core.exe','rust\test-support\FixtureCore.cs')
-    $env:CNODES_PROFILE = 'candidate/release'
-    Invoke-CheckedCommand cargo (@('build','--locked','--release','--target-dir','rust\target\candidate') + $manifest)
-    $metadata.candidate=(Get-FileHash rust/target/candidate/release/cnodes.exe).Hash
+    $resolvedProfile = if ($BuildProfile -eq 'Auto') {
+        if ($Suite -eq 'CI') { 'Debug' } else { 'CandidateRelease' }
+    } else {
+        $BuildProfile
+    }
+    switch ($resolvedProfile) {
+        'Debug' {
+            $profileDir = 'debug'
+            $candidateExe = 'rust/target/debug/cnodes.exe'
+            $buildArgs = @('build','--locked','--bin','cnodes')
+        }
+        'Release' {
+            $profileDir = 'release'
+            $candidateExe = 'rust/target/release/cnodes.exe'
+            $buildArgs = @('build','--locked','--release')
+        }
+        'CandidateRelease' {
+            $profileDir = 'candidate/release'
+            $candidateExe = 'rust/target/candidate/release/cnodes.exe'
+            $buildArgs = @('build','--locked','--release','--target-dir','rust\target\candidate')
+        }
+    }
+    $report = if ($SmokeShard) { "rust/target/check-$Suite-$SmokeShard.json" } else { "rust/target/check-$Suite.json" }
+    $smokePath = if ($SmokeShard) { "rust/target/smoke-$SmokeShard.jsonl" } else { "rust/target/smoke.jsonl" }
+    New-Item -ItemType Directory -Force rust/target | Out-Null
+    $metadata = [ordered]@{suite=$Suite; profile=$profileDir; started=(Get-Date -Format o); smokeCompleted=$false; passed=$false}
+    if ($SmokeShard) { $metadata.shard = $SmokeShard }
     $metadata | ConvertTo-Json | Set-Content $report
+    $manifest = @('--manifest-path','rust\Cargo.toml')
+    if (!$ReplayOnly) {
+        if ($Suite -in 'Full','Live') {
+            if (!$Mihomo) { $Mihomo = 'C:\Program Files\Clash Verge\verge-mihomo.exe' }
+            if (!$CountryDb) { $CountryDb = 'coretest/Country.mmdb' }
+            foreach ($file in $Mihomo,$CountryDb) {
+                if (!(Test-Path -LiteralPath $file -PathType Leaf) -or !(Get-Item -LiteralPath $file).Length) { throw "Missing or empty prerequisite $file" }
+            }
+            $env:CNODES_TEST_MIHOMO = (Resolve-Path -LiteralPath $Mihomo).Path
+            $env:CNODES_TEST_COUNTRY_MMDB = (Resolve-Path -LiteralPath $CountryDb).Path
+            $metadata.mihomo = (Get-FileHash -LiteralPath $Mihomo).Hash
+            $metadata.countryDb = (Get-FileHash -LiteralPath $CountryDb).Hash
+            Invoke-CheckedCommand $env:CNODES_TEST_MIHOMO @('-v')
+        }
+        if ($Suite -in 'Fast','Offline','Bench') { $env:CARGO_NET_OFFLINE = 'true' }
+        $workspace = @('--locked','--workspace') + $manifest
+        if (!$SkipFmt) {
+            Invoke-CheckedCommand cargo (@('fmt','--all') + $manifest + @('--','--check'))
+        }
+        Invoke-CheckedCommand cargo (@('clippy','--all-targets') + $workspace + @('--','-D','warnings'))
+        $tests = @('test') + $workspace
+        Wait-MaintenanceLock
+        Invoke-CheckedCommand cargo $tests
+        if ($Suite -in 'Full','Live') {
+            Invoke-CheckedCommand cargo (@('test','--locked','-p','cnodes-core','--test','core','--test','build_pc') + $manifest + @('--','--ignored'))
+            Invoke-CheckedCommand cargo (@('test','--locked','-p','cnodes-test-support') + $manifest + @('--','--ignored'))
+        }
+        if ($Suite -eq 'Fast') { $metadata.passed=$true; $metadata | ConvertTo-Json | Set-Content $report; return }
+        $compiler = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+        Invoke-CheckedCommand $compiler @('/nologo','/out:rust\target\fixture-core.exe','rust\test-support\FixtureCore.cs')
+        Invoke-CheckedCommand cargo ($buildArgs + $manifest)
+    } else {
+        foreach ($artifact in 'rust/target/fixture-core.exe',$candidateExe) {
+            if (!(Test-Path -LiteralPath $artifact -PathType Leaf) -or !(Get-Item -LiteralPath $artifact).Length) { throw "Missing or empty prerequisite $artifact" }
+        }
+        Wait-MaintenanceLock
+    }
+    $env:CNODES_PROFILE = $profileDir
+    $metadata.candidate=(Get-FileHash -LiteralPath $candidateExe).Hash
+    $metadata | ConvertTo-Json | Set-Content $report
+    if ($SkipReplay) {
+        $metadata.passed=$true
+        $metadata | ConvertTo-Json | Set-Content $report
+        return
+    }
     $reuse = $false
     if ($Suite -eq 'Live') {
         $fullReport = 'rust/target/check-Full.json'
         if (Test-Path -LiteralPath $fullReport) {
             $full = Get-Content -Raw $fullReport | ConvertFrom-Json
-            $reuse = $full.passed -and $full.candidate -eq $metadata.candidate -and $full.mihomo -eq $metadata.mihomo -and $full.countryDb -eq $metadata.countryDb
+            $reuse = ($full.passed -eq $true) -and ($full.smokeCompleted -eq $true) -and $full.candidate -eq $metadata.candidate -and $full.mihomo -eq $metadata.mihomo -and $full.countryDb -eq $metadata.countryDb
         }
         $metadata.reusedFullSmoke = $reuse
+        if ($reuse) { $metadata.smokeCompleted = $true }
     }
     if ($Suite -eq 'Bench') {
         if (!$Baseline) { $Baseline = 'rust/target/baselines/f180d29/cnodes.exe' }
         if (!(Test-Path -LiteralPath $Baseline -PathType Leaf)) { throw 'Supply -Baseline <previous cnodes.exe>' }
         $env:CNODES_BASELINE = (Resolve-Path -LiteralPath $Baseline).Path
-        if ($env:CNODES_BASELINE -eq (Resolve-Path rust/target/candidate/release/cnodes.exe).Path) { throw 'Choose a frozen copy of the baseline' }
+        if ($env:CNODES_BASELINE -eq (Resolve-Path -LiteralPath $candidateExe).Path) { throw 'Choose a frozen copy of the baseline' }
         $metadata.baseline=(Get-FileHash $env:CNODES_BASELINE).Hash
         $metadata.samples=$Samples
         $env:CNODES_SAMPLES = $Samples
@@ -103,7 +155,13 @@ try {
         $metadata | ConvertTo-Json | Set-Content $report
         if ($regressions.Count) { throw "Median regression over 5% in $regressions. See rust/target/benchmark.jsonl" }
     } elseif (!$reuse) {
-        Invoke-CheckedCommand node @('rust/test-support/replay.cjs','--smoke') | Tee-Object -FilePath rust/target/smoke.jsonl
+        $replayArgs = if ($SmokeShard) {
+            @('rust/test-support/replay.cjs','--smoke-shard',$SmokeShard)
+        } else {
+            @('rust/test-support/replay.cjs','--smoke')
+        }
+        Invoke-CheckedCommand node $replayArgs | Tee-Object -FilePath $smokePath
+        if (!$SmokeShard) { $metadata.smokeCompleted = $true }
     }
     if ($Suite -eq 'Live') {
         $liveArgs = @('run','--locked','--quiet','-p','cnodes-test-support') + $manifest +
