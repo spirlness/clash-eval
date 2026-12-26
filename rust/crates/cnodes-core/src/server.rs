@@ -85,13 +85,7 @@ impl RunningServer {
             effective.data["phone"]["token"] = "auto".into();
         }
         std::fs::create_dir_all(&directory)?;
-        let token_dir = if migrate {
-            cfg.path("paths.output", Some("output/shadowrocket"))?
-        } else {
-            directory.clone()
-        };
-        std::fs::create_dir_all(&token_dir)?;
-        let token = crate::phone_output::resolve_phone_token_in(&effective, &token_dir, true)?;
+        let token = crate::phone_output::resolve_phone_token_in(&effective, &directory, true)?;
         anyhow::ensure!(local || token.is_some(), "局域网服务必须启用令牌");
         effective.data["phone"]["token"] = serde_json::json!(token.as_deref().unwrap_or_default());
         if migrate {

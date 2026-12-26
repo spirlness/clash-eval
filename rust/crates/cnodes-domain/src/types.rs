@@ -16,27 +16,16 @@ pub type Node = Map<String, Value>;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub data: Value,
-    pub settings: crate::schema::Settings,
     pub source: Option<PathBuf>,
     pub root: PathBuf,
 }
 
 impl Config {
     pub fn new(data: Value, source: Option<PathBuf>, root: PathBuf) -> Self {
-        let mut full = data.clone();
-        if let Some(obj) = full.as_object_mut() {
-            obj.insert(
-                "schema_version".into(),
-                Value::Number(crate::schema::CURRENT_SCHEMA_VERSION.into()),
-            );
-        }
-        let settings = crate::schema::Settings::from_json_merged(full.clone()).unwrap_or_default();
-        Self {
-            data: full,
-            settings,
-            source,
-            root,
-        }
+        Self { data, source, root }
+    }
+    pub fn settings(&self) -> Result<crate::schema::Settings> {
+        crate::schema::Settings::from_json_merged(self.data.clone())
     }
 
     pub fn from_settings(
@@ -44,22 +33,10 @@ impl Config {
         source: Option<PathBuf>,
         root: PathBuf,
     ) -> Self {
-        let mut value = serde_json::to_value(&settings).expect("settings serialize");
-        if let Some(obj) = value.as_object_mut() {
-            obj.remove("schema_version");
-        }
         Self {
-            data: value,
-            settings,
+            data: settings.snapshot(),
             source,
             root,
-        }
-    }
-
-    pub fn sync_data(&mut self) {
-        self.data = serde_json::to_value(&self.settings).expect("settings serialize");
-        if let Some(obj) = self.data.as_object_mut() {
-            obj.remove("schema_version");
         }
     }
 }
@@ -269,12 +246,7 @@ use anyhow::{bail, Result};
 
 impl Config {
     pub fn get_value(&self, dotted: &str) -> Option<Value> {
-        let mut val = serde_json::to_value(&self.settings).expect("settings serialize");
-        if let Some(obj) = val.as_object_mut() {
-            obj.remove("schema_version");
-        }
-        let merged = overlay_data_diff(&val, &self.data);
-        let mut cur = &merged;
+        let mut cur = &self.data;
         for part in dotted.split('.') {
             cur = cur.get(part)?;
         }
@@ -337,23 +309,6 @@ impl Config {
             Some(value) if truthy(&value) => Ok(value_to_string(&value)),
             _ => bail!("配置缺少 {dotted}，请在 config/settings.yaml 中填写"),
         }
-    }
-}
-
-fn overlay_data_diff(base: &Value, over: &Value) -> Value {
-    match (base, over) {
-        (Value::Object(b), Value::Object(o)) => {
-            let mut out = b.clone();
-            for (k, v) in o {
-                if let Some(bv) = b.get(k) {
-                    out.insert(k.clone(), overlay_data_diff(bv, v));
-                } else {
-                    out.insert(k.clone(), v.clone());
-                }
-            }
-            Value::Object(out)
-        }
-        _ => over.clone(),
     }
 }
 

@@ -49,6 +49,9 @@ fn restore(cfg: &Config, path: &Path, original: bool) -> Result<()> {
 }
 
 pub fn recover_pending(cfg: &Config) -> Result<()> {
+    recover_inner(cfg).context(cnodes_domain::result::Failure::Recovery)
+}
+fn recover_inner(cfg: &Config) -> Result<()> {
     let path = journal(cfg)?;
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -202,7 +205,8 @@ impl TunGuard {
         if let State::Pending(original) | State::Restoring(original) = *state {
             *state = State::Restoring(original);
             restore(&self.cfg, &self.path, original)
-                .with_context(|| format!("TUN 恢复失败，保留记录 {}", self.path.display()))?;
+                .with_context(|| format!("TUN 恢复失败，保留记录 {}", self.path.display()))
+                .context(cnodes_domain::result::Failure::Recovery)?;
             self.timing
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
@@ -233,7 +237,7 @@ impl TunGuard {
         match (result, self.restore()) {
             (result, Ok(())) => result,
             (Ok(_), Err(restore)) => Err(restore),
-            (Err(operation), Err(restore)) => Err(operation.context(format!("{restore:#}"))),
+            (Err(operation), Err(restore)) => Err(restore.context(format!("{operation:#}"))),
         }
     }
 
@@ -278,12 +282,15 @@ mod tests {
             data,
             source: None,
             root: tmp.path().to_path_buf(),
-            settings: cnodes_domain::schema::Settings::default(),
         };
 
         let err = recover_pending(&cfg).expect_err("跨控制器恢复记录必须被拒绝");
         assert!(
-            err.to_string().contains("其他 Clash 控制器"),
+            format!("{err:#}").contains("其他 Clash 控制器")
+                && matches!(
+                    err.downcast_ref::<cnodes_domain::result::Failure>(),
+                    Some(cnodes_domain::result::Failure::Recovery)
+                ),
             "错误消息应指出控制器不匹配：{err}"
         );
         assert!(journal_path.exists(), "拒绝后必须保留原恢复记录");
@@ -311,7 +318,6 @@ mod tests {
             data,
             source: None,
             root: tmp.path().to_path_buf(),
-            settings: cnodes_domain::schema::Settings::default(),
         };
         let direct = TunGuard::new(&cfg).unwrap();
         assert!(direct.disable().is_err());

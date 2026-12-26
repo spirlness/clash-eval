@@ -25,6 +25,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "rust -> target"
+      - name: Check Live receipt contract
+        shell: pwsh
+        run: ./rust/test-support/receipt.tests.ps1
       - name: Lint, test, and build Windows CI binaries
         shell: pwsh
         run: ./rust/check.ps1 -Suite CI -SkipFmt -SkipReplay
@@ -146,9 +149,14 @@ jobs:
       - run: cargo check --locked --workspace --all-targets --manifest-path rust/Cargo.toml
       - run: cargo build --locked --bin cnodes --manifest-path rust/Cargo.toml
 
+  security:
+    uses: ./.github/workflows/security.yml
+    with:
+      revision: ${{ github.sha }}
+
   required:
     name: Required checks
-    needs: [windows-build-test, windows-replay, linux-check, msrv]
+    needs: [windows-build-test, windows-replay, linux-check, msrv, security]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -157,4 +165,4 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
-          jq -e 'length == 4 and all(.[]; .result == "success")' <<< "$RESULTS"
+          jq -e 'length == 5 and all(.[]; .result == "success")' <<< "$RESULTS"

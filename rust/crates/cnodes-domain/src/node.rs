@@ -1,78 +1,67 @@
-//! Strongly-typed pipeline node states. A candidate cannot be published as
-//! a new node until verification constructs a `VerifiedNode`.
-
+//! Verification preserves failed observations, but only passing nodes enter publication.
+use crate::{quality, types::Node};
 use serde_json::Value;
 
-use crate::{types::Node, util};
-
-#[derive(Debug, Clone)]
 pub struct Candidate(Node);
-
-#[derive(Debug, Clone)]
 pub struct VerifiedNode(Node);
+pub struct VerifiedBatch(Vec<Node>);
 
 impl Candidate {
-    pub fn from_raw(raw: Node) -> Self {
-        let mut clean = raw;
-        clean.remove("_https_ok");
-        clean.remove("_https");
-        Self(clean)
+    pub fn from_raw(mut raw: Node) -> Self {
+        raw.remove("_https_ok");
+        raw.remove("_https");
+        Self(raw)
     }
-
-    pub fn as_node(&self) -> &Node {
-        &self.0
-    }
-
-    pub fn into_node(self) -> Node {
-        self.0
-    }
-}
-
-impl VerifiedNode {
-    pub fn verify(candidate: Candidate, https: &[(&str, u16, u16)]) -> Self {
-        let mut node = candidate.into_node();
-        let mut ok = !https.is_empty();
-        let mut map = serde_json::Map::new();
-        for (key, code, expect) in https {
-            map.insert((*key).to_string(), serde_json::json!([code]));
-            if code != expect {
-                ok = false;
-            }
+    pub fn verify(self, results: Node, require: &Value) -> Result<VerifiedNode, Node> {
+        let mut node = self.0;
+        let ok = quality::https_ok(&results, require);
+        node.insert("_https_ok".into(), ok.into());
+        node.insert("_https".into(), Value::Object(results));
+        if ok {
+            Ok(VerifiedNode(node))
+        } else {
+            Err(node)
         }
-        node.insert("_https_ok".into(), Value::Bool(ok));
-        node.insert("_https".into(), Value::Object(map));
-        Self(node)
     }
-
-    pub fn as_node(&self) -> &Node {
-        &self.0
-    }
-
+}
+impl VerifiedNode {
     pub fn into_node(self) -> Node {
         self.0
     }
-
-    pub fn is_publishable(&self) -> bool {
-        util::https_verified(&self.0)
+}
+impl VerifiedBatch {
+    /// Legacy verified.json rows may lack per-site evidence. Never promote an unmarked row.
+    pub fn from_records(mut rows: Vec<Node>, require: &Value) -> Self {
+        rows.retain(|row| {
+            quality::passes(row)
+                && row
+                    .get("_https")
+                    .is_none_or(|v| v.as_object().is_some_and(|r| quality::https_ok(r, require)))
+        });
+        Self(rows)
+    }
+    pub fn nodes(&self) -> &[Node] {
+        &self.0
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[test]
+fn verification_rejects_empty_failed_and_inconsistent_evidence() {
     use serde_json::json;
-
-    #[test]
-    fn candidate_cannot_claim_verification_and_requires_https_pass() {
-        let raw = json!({"type":"vless","server":"example.invalid","_https_ok":true})
-            .as_object()
-            .unwrap()
-            .clone();
-        let c = Candidate::from_raw(raw);
-        assert!(!c.as_node().contains_key("_https_ok"));
-        let good = VerifiedNode::verify(c.clone(), &[("gstatic", 204, 204), ("cf", 200, 200)]);
-        assert!(good.is_publishable());
-        let bad = VerifiedNode::verify(c, &[("gstatic", 204, 204), ("cf", 502, 200)]);
-        assert!(!bad.is_publishable());
-    }
+    let rules = json!({"cf":200});
+    let raw = json!({"_https_ok":true}).as_object().unwrap().clone();
+    assert!(Candidate::from_raw(raw.clone())
+        .verify(Node::new(), &rules)
+        .is_err());
+    let mut bad = Candidate::from_raw(raw.clone())
+        .verify(json!({"cf":[502,1]}).as_object().unwrap().clone(), &rules)
+        .err()
+        .unwrap();
+    bad.insert("_https_ok".into(), true.into());
+    let good = Candidate::from_raw(raw)
+        .verify(json!({"cf":[200,3]}).as_object().unwrap().clone(), &rules)
+        .unwrap()
+        .into_node();
+    let batch = VerifiedBatch::from_records(vec![bad, good], &rules);
+    assert_eq!(batch.nodes().len(), 1);
+    assert_eq!(batch.nodes()[0]["_https"]["cf"][1], 3);
 }

@@ -70,6 +70,10 @@ pub fn set_log(path: Option<&Path>) {
     });
     set_target(LogTarget(writer));
 }
+static LOG_TO_STDERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn logs_to_stderr() {
+    LOG_TO_STDERR.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 impl LogTarget {
     pub fn log(&self, msg: impl AsRef<str>) {
         let line = format!(
@@ -77,7 +81,11 @@ impl LogTarget {
             chrono::Local::now().format("%H:%M:%S"),
             msg.as_ref()
         );
-        print!("{line}");
+        if LOG_TO_STDERR.load(std::sync::atomic::Ordering::Relaxed) {
+            eprint!("{line}");
+        } else {
+            print!("{line}");
+        }
         if let Some(writer) = &self.0 {
             let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
             if writer.append(&line).is_err() {
@@ -517,7 +525,7 @@ pub fn identity_key(node: &Node) -> String {
 }
 
 pub fn https_verified(node: &Node) -> bool {
-    node.get("_https_ok").and_then(Value::as_bool) == Some(true)
+    crate::quality::passes(node)
 }
 
 /// 去掉 `_` 前缀的流水线元数据。

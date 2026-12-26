@@ -17,6 +17,7 @@ param(
     [string]$BasePool,
     [string]$VerifiedSeed,
     [string]$LiveReceipt,
+    [string]$BuildManifest,
     [string]$Config = 'config/settings.yaml',
     [ValidateRange(2,1000)][int]$Samples = 8
 )
@@ -40,7 +41,12 @@ function Wait-MaintenanceLock {
 }
 if ($Candidate -and ($CandidateHash -notmatch '^[a-fA-F0-9]{64}$' -or $Suite -eq 'Fast')) { throw 'Use a non-Fast suite with -CandidateHash SHA256' }
 if ($CandidateHash -and !$Candidate) { throw 'Supply -Candidate with -CandidateHash' }
-    if ($LiveReceipt -and $Suite -ne 'Live') { throw '-LiveReceipt requires -Suite Live' }
+if ($LiveReceipt -and ($Suite -ne 'Live' -or !$Candidate -or !$BuildManifest)) { throw '-LiveReceipt requires Live, -Candidate, -CandidateHash and -BuildManifest' }
+if ($LiveReceipt) {
+    . (Join-Path $PSScriptRoot 'receipt.ps1')
+    $manifestIdentity = Get-Content -Raw -LiteralPath $BuildManifest | ConvertFrom-Json
+    Assert-CandidateIdentity $manifestIdentity (git -C $PSScriptRoot rev-parse HEAD).Trim() $CandidateHash
+}
 if ($SkipReplay -and $ReplayOnly) { throw '-SkipReplay and -ReplayOnly cannot be used together' }
 if ($SkipReplay -and $Suite -ne 'CI') { throw '-SkipReplay is only valid with -Suite CI' }
 if ($ReplayOnly -and $Suite -ne 'CI') { throw '-ReplayOnly is only valid with -Suite CI' }
@@ -192,24 +198,10 @@ try {
         $metadata | ConvertTo-Json | Set-Content $report
         Invoke-CheckedCommand cargo $liveArgs
         $liveResult = Get-Content -Raw rust/target/live-result.json | ConvertFrom-Json
-        $ExitFixtureHash = if ($ExitFixture) { (Get-FileHash -LiteralPath $ExitFixture).Hash.ToLowerInvariant() } else { '' }
         $metadata.evidence = $liveResult.evidence
         if ($LiveReceipt) {
-            $receipt = [ordered]@{
-                schema_version = 1
-                commit = (git rev-parse HEAD).Trim()
-                candidate_sha256 = $metadata.candidate
-                baseline_sha256 = $BaselineHash
-                exit_fixture_sha256 = $ExitFixtureHash
-                sources_sha256 = (Get-FileHash -LiteralPath $Sources).Hash.ToLowerInvariant()
-                accepted = ($liveResult.accepted -eq $true)
-                gates = $liveResult.gates
-                seconds = $liveResult.seconds
-            }
-            $receiptDir = Split-Path -Parent $LiveReceipt
-            if ($receiptDir) { New-Item -ItemType Directory -Force $receiptDir | Out-Null }
-            $receipt | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $LiveReceipt -Encoding utf8
-            if (-not $receipt.accepted) { throw 'Live receipt did not pass all gates' }
+            $currentHash = (Get-FileHash -LiteralPath $candidateExe).Hash
+            Write-LiveReceipt $manifestIdentity (git rev-parse HEAD).Trim() $currentHash $liveResult $LiveReceipt
         }
     }
     if ((Get-FileHash -LiteralPath $candidateExe).Hash -ne $metadata.candidate) { throw 'Candidate changed during verification' }

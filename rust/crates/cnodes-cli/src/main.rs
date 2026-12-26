@@ -193,7 +193,7 @@ enum Command {
         #[arg(long)]
         json: bool,
         /// v2 发布目标：none（只预览）、phone（只发布手机）、both（下发电脑）
-        #[arg(long, value_parser = ["none", "phone", "both"])]
+        #[arg(long, conflicts_with_all=["apply","preview"],value_parser = ["none", "phone", "both"])]
         publish: Option<String>,
         /// 使用高并发调度。保持候选预算、复测轮数和验证规则不变
         #[arg(long)]
@@ -343,6 +343,14 @@ enum OpsCommand {
 
 fn main() -> std::process::ExitCode {
     let Cli { config, command } = Cli::parse();
+    let json_name = match &command {
+        Command::Status { json: true, .. } => Some("status"),
+        Command::Recover { json: true } => Some("recover"),
+        _ => None,
+    };
+    if json_name.is_some() {
+        util::logs_to_stderr();
+    }
     if let Command::Config { action, apply } = &command {
         return cmd_config(action, *apply, config.as_deref());
     }
@@ -374,7 +382,7 @@ fn main() -> std::process::ExitCode {
                 if std::env::var_os("CNODES_DEBUG").is_some() {
                     eprintln!("{err:?}");
                 } else {
-                    util::log(format!("ERROR: {err}"));
+                    util::log(format!("ERROR: {err:#}"));
                 }
                 ExitCode::from(3)
             }
@@ -383,6 +391,8 @@ fn main() -> std::process::ExitCode {
     if plan_mode {
         let Command::Maintain {
             plan: true,
+            throughput,
+            publish,
             mode,
             sources,
             bypass,
@@ -396,54 +406,95 @@ fn main() -> std::process::ExitCode {
         return cmd_maintain_plan(
             config.as_deref(),
             &mode,
+            (publish.as_deref().unwrap_or("phone"), throughput),
             sources.as_deref(),
             bypass.as_deref(),
             min_interval_mins,
             json,
         );
     }
+    if let Command::RetireCheck { root: Some(root) } = &command {
+        let path = config
+            .clone()
+            .unwrap_or_else(|| root.join("config/settings.yaml"));
+        let loaded = if config.is_some() || path.try_exists().unwrap_or(true) {
+            config_mod::load(Some(&path))
+        } else {
+            Ok(Config::from_settings(
+                cnodes_core::schema::Settings::default(),
+                None,
+                root.clone(),
+            ))
+        };
+        let report = match loaded {
+            Ok(cfg) => cnodes_core::retire::inspect_legacy_retirement(root, &cfg),
+            Err(_) => serde_json::json!({"safe_to_retire":false,"reasons":["旧配置不可读或无效"]}),
+        };
+        println!("{report}");
+        return ExitCode::from(if report["safe_to_retire"] == true {
+            0
+        } else {
+            10
+        });
+    }
     let cfg = match config_mod::load_strict_v2(config.as_deref()) {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("ERROR: {err}");
+            if let Some(name) = json_name {
+                println!(
+                    "{}",
+                    cnodes_core::result::CommandResult::failure(
+                        name,
+                        "config_error",
+                        "config",
+                        false,
+                        &err.to_string()
+                    )
+                    .to_json()
+                );
+            } else {
+                eprintln!("ERROR: {err}");
+            }
             return ExitCode::from(3);
         }
     };
-    if let Command::RetireCheck { root } = &command {
-        let root = root.clone().unwrap_or_else(|| cfg.root.clone());
-        let report = cnodes_core::retire::inspect_legacy_retirement(&root, &cfg);
+    if matches!(command, Command::RetireCheck { .. }) {
+        let report = cnodes_core::retire::inspect_legacy_retirement(&cfg.root, &cfg);
         println!("{report}");
-        return if report["safe_to_retire"] == true {
-            ExitCode::SUCCESS
+        return ExitCode::from(if report["safe_to_retire"] == true {
+            0
         } else {
-            ExitCode::from(10)
-        };
+            10
+        });
     }
-
     let json_mode = matches!(command, Command::Status { json: true, .. });
     let is_health = matches!(command, Command::Status { check: true, .. });
-    let is_publish_cmd = matches!(
-        command,
-        Command::BuildPc { .. } | Command::Maintain { .. } | Command::Resume { .. }
-    );
     match dispatch(&cfg, command, config.as_deref()) {
         Ok(code) => code,
         Err(err) => {
+            use cnodes_core::result::{CommandResult, Failure};
+            let code = match err.downcast_ref::<Failure>() {
+                Some(Failure::Busy) => "maintenance_busy",
+                Some(Failure::Recovery) => "recovery_failed",
+                Some(Failure::RolledBack) => "apply_rolled_back",
+                None if is_health => "unhealthy",
+                None => "execution_failed",
+            };
+            let result = CommandResult::failure(
+                "status",
+                code,
+                "dispatch",
+                code == "maintenance_busy",
+                &err.to_string(),
+            );
             if json_mode {
-                let result = cnodes_core::result::CommandResult::failure(
-                    "status",
-                    classify_error_code(&err, is_health),
-                    "dispatch",
-                    is_retryable_code(&err),
-                    &err.to_string(),
-                );
                 println!("{}", result.to_json());
             } else if std::env::var_os("CNODES_DEBUG").is_some() {
                 eprintln!("{err:?}");
             } else {
-                util::log(format!("ERROR: {err}"));
+                util::log(format!("ERROR: {err:#}"));
             }
-            let code = classify_exit_code(&err, is_health, is_publish_cmd);
+            let code = result.exit_code();
             ExitCode::from(code)
         }
     }
@@ -461,56 +512,26 @@ fn resolve_config_path(config: Option<&std::path::Path>) -> PathBuf {
         })
 }
 
-fn classify_error_code(err: &anyhow::Error, is_health: bool) -> &'static str {
-    let text = format!("{err:#}");
-    if is_health {
-        return "unhealthy";
-    }
-    if text.contains("正在维护") || text.contains("另一个 cnodes") {
-        return "maintenance_busy";
-    }
-    if text.contains("控制器") || text.contains("9097") {
-        return "controller_error";
-    }
-    "execution_failed"
-}
-
-fn is_retryable_code(err: &anyhow::Error) -> bool {
-    let text = format!("{err:#}");
-    text.contains("正在维护") || text.contains("另一个 cnodes")
-}
-
-fn classify_exit_code(err: &anyhow::Error, is_health: bool, is_publish: bool) -> u8 {
-    let text = format!("{err:#}");
-    if is_health {
-        return 11;
-    }
-    if text.contains("恢复失败") || text.contains("回滚异常") {
-        return 10;
-    }
-    if text.contains("指纹")
-        || text.contains("不匹配")
-        || text.contains("已变更")
-        || text.contains("输入变化")
-        || text.contains("拒绝重放")
-    {
-        return 1;
-    }
-    if is_publish {
-        return 9;
-    }
-    if text.contains("正在维护") || text.contains("另一个 cnodes") {
-        return 7;
-    }
-
-    1
-}
-
 fn cmd_recover(json: bool, config: Option<&std::path::Path>) -> ExitCode {
+    let json_name = json.then_some("recover");
     let cfg = match config_mod::load_strict_v2(config) {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("ERROR: {err}");
+            if let Some(name) = json_name {
+                println!(
+                    "{}",
+                    cnodes_core::result::CommandResult::failure(
+                        name,
+                        "config_error",
+                        "config",
+                        false,
+                        &err.to_string()
+                    )
+                    .to_json()
+                );
+            } else {
+                eprintln!("ERROR: {err}");
+            }
             return ExitCode::from(3);
         }
     };
@@ -565,12 +586,12 @@ fn cmd_recover(json: bool, config: Option<&std::path::Path>) -> ExitCode {
                         "recovery_failed",
                         "recover",
                         false,
-                        &err.to_string()
+                        &format!("{err:#}")
                     )
                     .to_json()
                 );
             } else {
-                eprintln!("ERROR: 恢复未完成: {err}");
+                eprintln!("ERROR: 恢复未完成: {err:#}");
             }
             ExitCode::from(10)
         }
@@ -578,7 +599,7 @@ fn cmd_recover(json: bool, config: Option<&std::path::Path>) -> ExitCode {
 }
 
 fn cmd_config(action: &str, apply: bool, config: Option<&std::path::Path>) -> ExitCode {
-    use cnodes_core::{result::CommandResult, schema::Settings};
+    use cnodes_core::result::CommandResult;
     if action == "schema" {
         println!(
             "{{\"schema_version\":2,\"type\":\"object\",\"required\":[\"schema_version\"],\"sections\":[\"ops\",\"paths\",\"clash\",\"temp_core\",\"geo\",\"network\",\"fetch\",\"scan\",\"verify\",\"pc\",\"phone\"]}}"
@@ -588,8 +609,10 @@ fn cmd_config(action: &str, apply: bool, config: Option<&std::path::Path>) -> Ex
     if action == "migrate" {
         let path = resolve_config_path(config);
         return match config_mod::migrate_legacy_file(&path, apply) {
-            Ok((_, yaml_text)) => {
-                if apply {
+            Ok((changed, yaml_text)) => {
+                if apply && !changed {
+                    println!("配置已是 v2，未写入或创建备份");
+                } else if apply {
                     println!(
                         "已迁移 {} 到 schema_version: 2，备份为 {}.v1.bak",
                         path.display(),
@@ -615,7 +638,7 @@ fn cmd_config(action: &str, apply: bool, config: Option<&std::path::Path>) -> Ex
                 .unwrap_or_else(|| PathBuf::from("."));
             root.join("config/settings.yaml")
         });
-    match Settings::load(&path) {
+    match config_mod::load_strict_v2(Some(&path)).and_then(|c| c.settings()) {
         Ok(settings) => {
             let result = CommandResult::ok(
                 "config.validate",
@@ -643,15 +666,26 @@ fn cmd_config(action: &str, apply: bool, config: Option<&std::path::Path>) -> Ex
     }
 }
 
+fn maintenance_mode(mode: &str) -> cnodes_core::pipeline::Mode {
+    use cnodes_core::pipeline::Mode;
+    match mode {
+        "quick" => Mode::Quick,
+        "full" => Mode::Full,
+        "custom" => Mode::Custom,
+        _ => Mode::Daily,
+    }
+}
+
 fn cmd_maintain_plan(
     config: Option<&std::path::Path>,
     mode: &str,
+    options: (&str, bool),
     sources: Option<&str>,
     bypass: Option<&str>,
     min_interval_mins: u64,
     json: bool,
 ) -> ExitCode {
-    use cnodes_core::{result::CommandResult, schema::Settings};
+    use cnodes_core::result::CommandResult;
     let root = std::env::var_os("CNODES_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
@@ -659,7 +693,12 @@ fn cmd_maintain_plan(
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("CNODES_CONFIG").map(PathBuf::from))
         .unwrap_or_else(|| root.join("config/settings.yaml"));
-    let settings = match Settings::load(&cfg_path) {
+    let (publish_target, throughput) = options;
+    let settings = match config_mod::load_strict_v2(Some(&cfg_path)).and_then(|c| {
+        maintenance_mode(mode)
+            .configure(&c, throughput, bypass)?
+            .settings()
+    }) {
         Ok(s) => s,
         Err(err) => {
             let result =
@@ -676,7 +715,10 @@ fn cmd_maintain_plan(
     if settings.phone.port == settings.temp_core.port {
         conflicts.push("phone.port 与 temp_core.port 冲突");
     }
-    let data_dir = settings.resolve_path(&root, &settings.paths.data);
+    let data_dir = settings.resolve_path(
+        &root,
+        &cnodes_core::types::expand_vars(&settings.paths.data),
+    );
     if data_dir.join("tun-recovery.json").exists() {
         conflicts.push("存在未完成的 tun-recovery.json，需先恢复");
     }
@@ -686,21 +728,22 @@ fn cmd_maintain_plan(
     if !source_file.is_file() {
         conflicts.push("源清单不存在");
     }
-    let publish_target = "preview";
+    let budget = maintenance_mode(mode).scan_budget(settings.scan.max_profiles);
     let payload = serde_json::json!({
         "mode": mode,
         "publish_target": publish_target,
-        "bypass_mode": bypass.unwrap_or(match settings.network.bypass_mode {
+        "bypass_mode": match settings.network.bypass_mode {
             cnodes_core::schema::BypassMode::DisableTun => "disable_tun",
             cnodes_core::schema::BypassMode::Auto => "auto",
             cnodes_core::schema::BypassMode::Interface => "interface",
             cnodes_core::schema::BypassMode::Process => "process",
-        }),
+        },
+        "throughput":throughput,
         "min_interval_mins": min_interval_mins,
-        "max_profiles": settings.scan.max_profiles,
-        "scan_budget": settings.scan.max_profiles,
-        "stages": ["recover", "fetch", "pool", "scan", "verify", "phone"],
-        "writes_pc": false,
+        "max_profiles": budget,
+        "scan_budget": budget,
+        "stages": ["recover","prepare", "fetch", "pool","candidates", "scan", "verify", "phone","pc"],
+        "writes_pc": publish_target=="both","publishes_phone":publish_target!="none",
         "changes_tun_possible": true,
         "tun_recovery_pending": data_dir.join("tun-recovery.json").exists(),
         "conflicts": conflicts,
@@ -711,7 +754,7 @@ fn cmd_maintain_plan(
     } else {
         println!(
             "模式: {mode}，发布目标: {publish_target}，扫描预算: {}，冲突: {}",
-            settings.scan.max_profiles,
+            budget,
             result.data["conflicts"].as_array().map_or(0, Vec::len)
         );
     }
@@ -836,8 +879,19 @@ fn dispatch(
         Command::Status {
             check,
             json,
-            verbose,
-        } if json || verbose => status::report(cfg, check, json, verbose)?,
+            verbose: _,
+        } if json => {
+            let snapshot = status::snapshot(cfg)?;
+            println!("{snapshot}");
+            if check && snapshot["healthy"] != true {
+                return Ok(ExitCode::from(11));
+            }
+        }
+        Command::Status {
+            check,
+            verbose: true,
+            ..
+        } => status::report(cfg, check, false, true)?,
         Command::Status { check, .. } => status::run(cfg, &StatusArgs { check })?,
         Command::Resume { run, apply } => {
             cnodes_core::pipeline::resume(cfg, run.as_deref(), apply)?
@@ -867,15 +921,7 @@ fn dispatch(
                     bypass,
                     min_interval_mins,
                 },
-                {
-                    use cnodes_core::pipeline::Mode;
-                    match mode.as_str() {
-                        "quick" => Mode::Quick,
-                        "full" => Mode::Full,
-                        "custom" => Mode::Custom,
-                        _ => Mode::Daily,
-                    }
-                },
+                maintenance_mode(&mode),
                 preview,
             )?
         }

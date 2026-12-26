@@ -7,6 +7,7 @@
 | 版本 | 支持状态 |
 | --- | --- |
 | `1.x` | 支持 |
+| `2.x` | 支持 |
 
 ## 报告安全漏洞
 
@@ -37,4 +38,4 @@
    - `geo` 阶段默认使用纯本地 `coretest/Country.mmdb` 内存离线查询节点服务器国别（`geo.online_fallback` 默认 `false`），避免向外部明文 HTTP 服务批量泄漏节点 IP 清单。
 4. **局域网 HTTP 订阅服务（`cnodes serve`）安全提示**
    - 建议始终通过 `cnodes init` 生成随机 `phone.token` 或配置 `phone.token: auto`（先完整写入同目录临时文件，再以不覆盖方式发布到 `.cnodes-token`，首次并发初始化以先成功写入的值为准），启用后所有 HTTP 请求必须携带 `/<token>/` 路径前缀并通过恒定时间校验，日志自动对令牌脱敏，响应默认附加 `Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`；
-   - 若未配置 `phone.token` 且监听非回环地址，服务在接收请求前会自动持久化令牌（优先保存在配置指定的 `paths.output/.cnodes-token`），备份原配置为 `settings.yaml.pre-token.bak` 并写入 `token: auto`。已有订阅内容会保留并生成带新令牌的页面与二维码，旧匿名 URL 返回 `401`。重复启动沿用同一令牌。HTTP 路径令牌只提供访问控制，传输内容不加密。仅本机访问请使用 `--bind 127.0.0.1`。
+   - 若未配置 `phone.token` 且监听非回环地址，服务在接收请求前会自动持久化令牌（保存在实际服务目录的 `.cnodes-token`，含 `--dir` 覆盖），备份原配置为 `settings.yaml.pre-token.bak` 并写入 `token: auto`。已有订阅内容会保留并生成带新令牌的页面与二维码，旧匿名 URL 返回 `401`。重复启动沿用同一令牌。HTTP 路径令牌只提供访问控制，传输内容不加密。仅本机访问请使用 `--bind 127.0.0.1`。

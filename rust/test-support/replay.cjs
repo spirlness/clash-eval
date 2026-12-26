@@ -406,7 +406,7 @@ async function interruptDaemonFetch() {
   const sub = path.join(base,'sub.yaml');
   fs.writeFileSync(sub, 'proxies: []\n');
   fs.writeFileSync(sources,'local ' + address + '/slow-source\n');
-  fs.writeFileSync(cfg, JSON.stringify({schema_version: 2, 
+  fs.writeFileSync(cfg, JSON.stringify({schema_version: 2,
     paths: { data:base, coretest:path.join(base,'core'), output:path.join(base,'phone') },
     clash: { controller:address, exe:fixture, subscription:sub },
     network: { proxy:'', fetch_proxy_first:false, control_target:'127.0.0.1:1', control_min_ms:0 }
@@ -454,7 +454,7 @@ async function recovery() {
   const currentSummary=()=>JSON.parse(fs.readFileSync(path.join(folder,'summary.json')));
   writes=[];
   const invoke=(args,label)=>run(newExe,['--config',cfg,...args,'--run','case'],env,path.join(base,label+'.log'));
-  assert.equal(await invoke(['maintain','--preview','--sources',source],'first'),9,base);
+  assert.equal(await invoke(['maintain','--preview','--sources',source],'first'),1,base);
   assert.equal(summary().failed_stage,'phone',base);
   const metrics=JSON.parse(fs.readFileSync(path.join(folder,'metrics.json')));
   assert.equal(metrics.status,'failed');
@@ -478,12 +478,12 @@ async function recovery() {
   assert.equal(summary().counts.https_ok,0);
   failRestore=false;
   failPrepare=true;
-  assert.equal(await invoke(['resume'],'prepare-failure'),9,base);
+  assert.equal(await invoke(['resume'],'prepare-failure'),1,base);
   assert.equal(currentSummary().failed_stage,'direct_prepare');
   assert(!fs.existsSync(path.join(base,'tun-recovery.json')));
   assert.equal(tun,true);
   writes=[];
-  assert.equal(await invoke(['maintain','--preview','--sources',source],'retained'),9,base);
+  assert.equal(await invoke(['maintain','--preview','--sources',source],'retained'),1,base);
   assert.deepEqual(writes,[false,true]);
   failRestore=false;
   writes=[];
@@ -494,10 +494,10 @@ async function recovery() {
   assert.equal(summary().counts.https_ok,0);
   failRestore=false;
   writes=[];
-  assert.equal(await invoke(['maintain','--preview','--sources',source],'final'),9,base);
+  assert.equal(await invoke(['maintain','--preview','--sources',source],'final'),1,base);
   assert.deepEqual(writes,[true,false,true]);
   writes=[];
-  assert.equal(await invoke(['resume'],'retry'),9,base);
+  assert.equal(await invoke(['resume'],'retry'),1,base);
   assert.deepEqual(writes,[false,true]);
   const resumed=JSON.parse(fs.readFileSync(path.join(folder,'metrics.json')));
   assert.equal(resumed.attempt,3);
@@ -576,7 +576,7 @@ async function applyFlow(scenario = 'commit') {
 
   const cfg = path.join(base, 'settings.json');
   const address = 'http://127.0.0.1:' + controller.address().port;
-  fs.writeFileSync(cfg, JSON.stringify({schema_version: 2, 
+  fs.writeFileSync(cfg, JSON.stringify({schema_version: 2,
     paths: { coretest: path.join(base, 'core'), data: base, backup: backups, output },
     clash: { exe: fixture, controller: address, subscription: sub, profile, runtime, tun: true },
   }));
@@ -592,7 +592,7 @@ async function applyFlow(scenario = 'commit') {
   reloads = 0;
   const pcRc = await run(newExe, ['--config', cfg, 'build-pc', '--run', 'case', '--apply', ...(fault==='no-prune-mismatch'?['--no-prune']:[])], env, path.join(base, 'pc.log'));
   const commit = ['commit','dead'].includes(fault);
-  assert.equal(pcRc, commit ? 0 : 9, base);
+  assert.equal(pcRc, commit ? 0 : fault === 'rollback-fail' ? 10 : 9, base);
   assert(reloads >= 1, 'expected controller reload during apply');
   const subText = fs.readFileSync(sub, 'utf8');
   assert.equal(subText, fs.readFileSync(profile, 'utf8'));
@@ -650,7 +650,7 @@ async function crossStageReuse() {
   fs.writeFileSync(source, 'fixture ' + address + '/source-20\n');
   fs.writeFileSync(subscription, 'proxies: []\n');
   const [port, mixed_port] = await ports();
-  fs.writeFileSync(cfg, JSON.stringify({schema_version: 2, 
+  fs.writeFileSync(cfg, JSON.stringify({schema_version: 2,
     paths:{coretest:path.join(base,'core'),data:base,output:path.join(base,'output')},
     clash:{exe:fixture,controller:address,subscription},
     scan:{exit_workers:4,retry_exit:false},
@@ -661,7 +661,7 @@ async function crossStageReuse() {
   const env = {...process.env,CNODES_ROOT:base,CNODES_FIXTURE_DIR:base,CNODES_MEASURE:'0',CNODES_FIXTURE_DELAY:'50',CNODES_FAIL_SWITCH_LANES:'1'};
   writes = [];
   const rc = await run(newExe, ['--config', cfg, 'maintain', '--preview', '--sources', source, '--run', 'case'], env, path.join(base, 'maintain.log'));
-  assert.equal(rc, 9, base);
+  assert.equal(rc, 1, base);
   assert.deepEqual(writes, [false, true]);
   assert.equal(tun, true);
   checkClosed(events(base, 'primary').concat(secondaryEvents(base)));
@@ -699,7 +699,7 @@ async function directMaintainReuse() {
   fs.writeFileSync(source, 'fixture ' + address + '/source-20\n');
   fs.writeFileSync(subscription, 'proxies: []\n');
   const [port, mixed_port] = await ports();
-  fs.writeFileSync(cfg, JSON.stringify({schema_version: 2, 
+  fs.writeFileSync(cfg, JSON.stringify({schema_version: 2,
     paths:{coretest:path.join(base,'core'),data:base,output:path.join(base,'output')},
     clash:{exe:fixture,controller:address,subscription},
     scan:{exit_concurrency:8,retry_exit:false},
@@ -710,7 +710,7 @@ async function directMaintainReuse() {
   const env = {...process.env,CNODES_ROOT:base,CNODES_FIXTURE_DIR:base,CNODES_MEASURE:'0',CNODES_FIXTURE_DELAY:'50'};
   writes = [];
   const rc = await run(newExe, ['--config', cfg, 'maintain', '--preview', '--sources', source, '--run', 'case'], env, path.join(base, 'maintain.log'));
-  assert.equal(rc, 9, base);
+  assert.equal(rc, 1, base);
   assert.deepEqual(writes, [false, true]);
   assert.equal(tun, true);
   checkClosed(events(base, 'primary'));

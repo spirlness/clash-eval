@@ -20,7 +20,6 @@ fn test_config(root: &Path) -> Config {
         data: config::defaults(),
         source: None,
         root: root.to_path_buf(),
-        settings: cnodes_core::schema::Settings::default(),
     }
 }
 

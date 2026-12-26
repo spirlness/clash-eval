@@ -273,4 +273,6 @@ Fast、Offline、Bench 的可移植测试各通过 181 项，排除三项依赖�
 
 ## 发布前核对
 
-仅构建产物时，手动触发 Release 并将标签留空。正式发布使用已有的版本标签，例如 `v1.2.3`。手动触发时选择标签指向的提交，工作流会在构建前和发布前分别核对提交。构建仅有仓库读取权限。发布作业会下载同一次运行的产物、校验摘要并创建新发布。已有发布不会被覆盖。
+手动运行 Release，留空标签以生成候选。下载同一批次的 cnodes.exe 和 build-manifest.json，在对应提交上执行已授权的 Live 验收。生成正式收据时须显式提供 `-Candidate`、`-CandidateHash`、`-BuildManifest` 和 `-LiveReceipt`。Live 会改变工作站 TUN，离线回归请使用 Offline。
+
+收据使用实际输入的摘要和六项门禁结果，recent_replayed 标明是否进行了附加近期样本复测。将验收通过的收据按 `live-<commit>.json` 存入 release-receipts 分支。标签发布复用该收据指定的工作流产物，核对提交、运行编号、独立及压缩包内二进制哈希。Required checks 和发布均依赖安全与覆盖率检查。仅测试收据格式可运行 `pwsh -File rust/test-support/receipt.tests.ps1`。

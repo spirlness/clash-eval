@@ -19,32 +19,41 @@ pub enum Mode {
     Custom,
 }
 impl Mode {
-    fn configure(self, cfg: &Config, throughput: bool, bypass: Option<&str>) -> Result<Config> {
-        let mut cfg = cfg.clone();
-        if throughput {
-            // Only scheduling limits change. Keep budgets, deadlines and eligibility intact.
-            cfg.data["fetch"]["workers"] = 24.into();
-            cfg.data["scan"]["tcp_workers"] = 256.into();
-            cfg.data["scan"]["handshake_workers"] = 96.into();
-            cfg.data["scan"]["refine_workers"] = 32.into();
-            cfg.data["scan"]["exit_workers"] = 10.into();
-            cfg.data["scan"]["exit_concurrency"] = 32.into();
-            cfg.data["verify"]["workers"] = 10.into();
-            cfg.data["verify"]["concurrency"] = 24.into();
-            cfg.data["pc"]["recheck_workers"] = 10.into();
+    pub fn scan_budget(self, limit: usize) -> usize {
+        match self {
+            Self::Full => 0,
+            Self::Quick if limit == 0 => 1024,
+            Self::Quick => limit.min(1024),
+            _ => limit,
         }
-        if let Some(bypass) = bypass {
-            crate::config::validate_bypass_mode(bypass)?;
-            cfg.data["network"]["bypass_mode"] = serde_json::json!(bypass);
+    }
+    pub fn configure(self, cfg: &Config, throughput: bool, bypass: Option<&str>) -> Result<Config> {
+        let mut settings = cfg.settings()?;
+        if throughput {
+            settings.fetch.workers = 24;
+            settings.scan.tcp_workers = 256;
+            settings.scan.handshake_workers = 96;
+            settings.scan.refine_workers = 32;
+            settings.scan.exit_workers = 10;
+            settings.scan.exit_concurrency = 32;
+            settings.verify.workers = 10;
+            settings.verify.concurrency = 24;
+            settings.pc.recheck_workers = 10;
+        }
+        if let Some(value) = bypass {
+            settings.network.bypass_mode =
+                serde_json::from_value(value.trim().to_ascii_lowercase().into())?;
         }
         if self == Self::Full {
-            cfg.disable_fetch_guards();
+            settings.fetch.backoff = false;
+            settings.fetch.outage_guard = false;
+            settings.fetch.outage_retries = 0;
+            settings.fetch.total_timeout_ms = 0;
         }
         if self == Self::Quick {
-            cfg.data["scan"]["max_profiles"] =
-                serde_json::json!(cfg.get_i64("scan.max_profiles", 6144).clamp(1, 1024));
+            settings.scan.max_profiles = self.scan_budget(settings.scan.max_profiles);
         }
-        Ok(cfg)
+        crate::config::checked(settings, cfg.source.clone(), cfg.root.clone())
     }
 }
 
@@ -422,6 +431,10 @@ fn execute(
                 }
             }
         };
+        let verified = cnodes_domain::node::VerifiedBatch::from_records(
+            verified,
+            &cfg.data["verify"]["require"],
+        );
         boundary = "publish";
 
         check()?;

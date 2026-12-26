@@ -359,7 +359,7 @@ fn lan_serve_migrates_empty_token_once_and_rejects_old_urls() {
 paths:
   output: {}
 ",
-            output.display()
+            dir.path().join("different").display()
         ),
     )
     .unwrap();
@@ -370,6 +370,8 @@ paths:
             "--config",
             config.to_str().unwrap(),
             "serve",
+            "--dir",
+            output.to_str().unwrap(),
             "--port",
             &port.to_string(),
             "--bind",
@@ -397,6 +399,8 @@ paths:
             "--config",
             config.to_str().unwrap(),
             "serve",
+            "--dir",
+            output.to_str().unwrap(),
             "--port",
             &port.to_string(),
             "--bind",
@@ -412,4 +416,9 @@ paths:
         std::fs::read_to_string(output.join(".cnodes-token")).unwrap(),
         token
     );
+    assert!(http_get(port, &format!("/{token}/shadowrocket-sub.txt")).starts_with("HTTP/1.1 200"));
+    let active = cnodes_core::phone_output::active_dir(&output).unwrap();
+    assert!(std::fs::read_to_string(active.join("index.html"))
+        .unwrap()
+        .contains(&token));
 }

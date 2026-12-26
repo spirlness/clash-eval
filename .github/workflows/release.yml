@@ -87,7 +87,14 @@ jobs:
             dist/SHA256SUMS.txt
             dist/build-manifest.json
 
+  security:
+    if: (github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    uses: ./.github/workflows/security.yml
+    with:
+      revision: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+
   publish:
+    needs: security
     if: (github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     permissions:
       actions: read
@@ -117,11 +124,14 @@ jobs:
           $receiptJson = git -C $env:GITHUB_WORKSPACE show "${receiptRef}:live-$commit.json" 2>$null
           if ($LASTEXITCODE -ne 0 -or -not $receiptJson) { throw "Missing live acceptance receipt live-$commit.json on release-receipts branch" }
           $receipt = $receiptJson | ConvertFrom-Json
-          if ($receipt.accepted -ne $true -or $receipt.commit -ne $commit -or !$receipt.workflow_run_id) { throw 'Invalid live acceptance receipt' }
+          if ($receipt.accepted -isnot [bool] -or !$receipt.accepted -or $receipt.commit -ne $commit -or "$($receipt.workflow_run_id)" -notmatch '^[1-9][0-9]*$') { throw 'Invalid live acceptance receipt' }
+          foreach ($key in 'baseline_nonempty','no_count_loss','stable_nodes_retained','stable_regions_retained','stable_exits_retained','under_420_seconds') {
+            if ($receipt.gates.$key -isnot [bool] -or !$receipt.gates.$key) { throw "Missing or failed Live gate $key" }
+          }
           gh run download $receipt.workflow_run_id --repo $env:GITHUB_REPOSITORY --name cnodes-windows-release --dir dist
           if ($LASTEXITCODE -ne 0) { throw 'Artifact download failed' }
           $manifest = Get-Content -Raw dist/build-manifest.json | ConvertFrom-Json
-          if ($manifest.commit -ne $commit -or $manifest.candidate_sha256 -ne $receipt.candidate_sha256) { throw 'Build manifest identity mismatch' }
+          if ($manifest.workflow_run_id -ne $receipt.workflow_run_id -or $manifest.commit -ne $commit -or $manifest.candidate_sha256 -ne $receipt.candidate_sha256) { throw 'Build manifest identity mismatch' }
           $exeHash = (Get-FileHash -LiteralPath 'dist/cnodes.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($exeHash -ne $receipt.candidate_sha256) { throw 'EXE SHA-256 does not match Live-tested binary' }
           New-Item -ItemType Directory -Force 'unpacked' | Out-Null

@@ -1,0 +1,34 @@
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '../receipt.ps1')
+$commit = 'a' * 40
+$digest = 'b' * 64
+$manifest = @{schema_version=1; commit=$commit; candidate_sha256=$digest; workflow_run_id='12345'}
+$gates = @{baseline_nonempty=$true; no_count_loss=$true; stable_nodes_retained=$true; stable_regions_retained=$true; stable_exits_retained=$true; under_420_seconds=$true}
+$result = @{accepted=$true; candidate_sha256=$digest; baseline_sha256=('d'*64); exit_fixture_sha256=('e'*64); sources_sha256=('f'*64); recent_replayed=$false; gates=$gates; seconds=123}
+$path = Join-Path ([IO.Path]::GetTempPath()) "cnodes-receipt-$([guid]::NewGuid()).json"
+try {
+    Write-LiveReceipt $manifest $commit $digest $result $path
+    $receipt = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
+    Assert-CandidateIdentity $receipt $commit $digest
+    if ($receipt.workflow_run_id -ne $manifest.workflow_run_id -or $receipt.baseline_sha256 -ne $result.baseline_sha256) { throw 'Identity lost' }
+    $original = (Get-FileHash -LiteralPath $path).Hash
+    foreach ($case in 'commit','candidate','run','gate','digest','accepted') {
+        $m = $manifest.Clone()
+        $r = $result.Clone()
+        $r.gates = $gates.Clone()
+        switch ($case) {
+            commit { $m.commit = '0' * 40 }
+            candidate { $r.candidate_sha256 = '0' * 64 }
+            run { $m.workflow_run_id = '' }
+            gate { $r.gates.no_count_loss = $false }
+            digest { $r.sources_sha256 = '' }
+            accepted { $r.accepted = 'false' }
+        }
+        $rejected = $false
+        try { Write-LiveReceipt $m $commit $digest $r $path } catch { $rejected = $true }
+        if (!$rejected -or (Get-FileHash -LiteralPath $path).Hash -ne $original) { throw "Failed receipt case $case" }
+    }
+    Write-Output 'Receipt contract passed (1 positive, 6 rejection cases)'
+} finally {
+    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
+}

@@ -1,36 +1,24 @@
-//! Pure quality gate policy separated from network execution.
-
+//! Eligibility shared by network verification and persisted evidence.
 use crate::types::Node;
+use serde_json::{Map, Value};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QualityThresholds {
-    pub max_ms: i64,
-    pub require_exit: bool,
+pub fn passes(node: &Node) -> bool {
+    node.get("_https_ok").and_then(Value::as_bool) == Some(true)
 }
-
-impl Default for QualityThresholds {
-    fn default() -> Self {
-        Self {
-            max_ms: 4000,
-            require_exit: false,
-        }
-    }
-}
-
-pub fn passes(new_node: &Node, thresholds: QualityThresholds) -> bool {
-    if new_node.get("_https_ok").and_then(|v| v.as_bool()) != Some(true) {
-        return false;
-    }
-    if let Some(best) = new_node.get("_best").and_then(|v| v.as_i64()) {
-        if best > thresholds.max_ms {
-            return false;
-        }
-    }
-    if thresholds.require_exit {
-        return new_node
-            .get("_exit")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| s.len() == 2);
-    }
-    true
+pub fn https_ok(results: &Map<String, Value>, require: &Value) -> bool {
+    require.as_object().is_some_and(|rules| {
+        !rules.is_empty()
+            && rules.iter().all(|(key, want)| {
+                let Some(expected) = want.as_f64() else {
+                    return false;
+                };
+                (200.0..300.0).contains(&expected)
+                    && expected.fract() == 0.0
+                    && results
+                        .get(key)
+                        .and_then(|entry| entry.get(0))
+                        .and_then(Value::as_f64)
+                        == Some(expected)
+            })
+    })
 }

@@ -58,7 +58,7 @@ sources → parsing/sanitize → pool → scan → verify → build_pc / build_p
    才切换 GLOBAL；两个阶段的代理客户端均禁用连接复用。
 3. **`-t` 报错按 `proxy N:` 删除。** mihomo 索引 0-based；删后重建含 GLOBAL 的配置，
    循环到 `test is successful`；上限：扫描 300 次、下发校验 60 次。
-4. **下发只走 CLI。** `build-pc` 默认 dry-run。显式加 `--apply` 才会下发新配置，写前
+4. **下发只走 CLI。** `build-pc` 默认 dry-run。显式加 `--apply` 或使用 `maintain --publish both` 才会下发新配置，写前
    备份到 `paths.backup`（为空时为 `<paths.data>/backups/`）。恢复未完成的下发事务可以写回旧配置，
    包括在下次 dry-run 开始时。
 5. **终端节点必须有 `_https_ok`。** 电脑端历史链路节点是例外（保留，但参与全量复核；
@@ -74,8 +74,8 @@ sources → parsing/sanitize → pool → scan → verify → build_pc / build_p
   唯一必须记住的编辑陷阱：新增协议要同步的清单见 ARCHITECTURE「扩展点」，漏一处
   会被静默过滤。
 - `rust/crates/cnodes-cli/src/main.rs`：clap 子命令。维护和续跑编排在 `cnodes-core/src/pipeline.rs`。
-- `rust/crates/cnodes-cli/src/maintenance_lock.rs`：跨进程维护锁。
-- `config/settings.example.yaml` 和 `cnodes-core/src/config.rs`：配置模板与内置默认值。
+- `rust/crates/cnodes-runtime/src/maintenance_lock.rs`：跨进程维护锁。
+- `config/settings.example.yaml` 和 `cnodes-domain/src/schema.rs`：配置模板与内置默认值。
   `config/settings.yaml` 存放本机覆盖项，键表见 [运维手册](docs/RUNBOOK.md#配置键)。
 
 ## 本机事实

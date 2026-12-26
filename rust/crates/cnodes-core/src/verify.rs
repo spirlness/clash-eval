@@ -87,19 +87,7 @@ fn check_plan(cfg: &Config, diagnostics: bool) -> Result<CheckPlan> {
 /// `require` 必须是对象；非对象（如 `null`）按「不通过」处理。Python 在
 /// `require.items()` 处会抛 `AttributeError` 中止验证，这里选择 fail-closed，
 /// 避免把配置错误当成「全部通过」而放行节点。
-pub fn https_ok(results: &Map<String, Value>, require: &Value) -> bool {
-    let Value::Object(require) = require else {
-        return false;
-    };
-    require.iter().all(|(key, want)| {
-        let got = results
-            .get(key)
-            .and_then(|entry| entry.get(0))
-            .cloned()
-            .unwrap_or_else(|| Value::from(0));
-        same_status(&got, want)
-    })
-}
+pub use cnodes_domain::quality::https_ok;
 
 /// 状态码比较：数值按值比较（Python `204 == 204.0` 为真）。
 fn same_status(got: &Value, want: &Value) -> bool {
@@ -581,11 +569,14 @@ fn verify_selected(
                     recovered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            let good = https_ok(&res, &plan.require);
 
             util::log(format!(
                 "  {} {:>5}ms {:<9} {}:{} exit={} g={} go={} cf={} gh={}",
-                if good { "OK " } else { "BAD" },
+                if https_ok(&res, &plan.require) {
+                    "OK "
+                } else {
+                    "BAD"
+                },
                 util::ni64_or(node, "_best", 0),
                 util::nstr_or(node, "type", "?"),
                 util::nstr_or(node, "server", "?"),
@@ -599,8 +590,10 @@ fn verify_selected(
                 status_of(&res, "github"),
             ));
 
-            node.insert("_https_ok".to_string(), Value::Bool(good));
-            node.insert("_https".to_string(), Value::Object(res));
+            *node = cnodes_domain::node::Candidate::from_raw(std::mem::take(node))
+                .verify(res, &plan.require)
+                .map(|n| n.into_node())
+                .unwrap_or_else(|n| n);
             progress.tick();
         }
     };
@@ -773,7 +766,6 @@ mod tests {
             data: crate::config::defaults(),
             source: None,
             root: ".".into(),
-            settings: crate::schema::Settings::default(),
         }
     }
 

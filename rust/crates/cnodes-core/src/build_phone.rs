@@ -42,16 +42,19 @@ pub fn build(cfg: &Config, run: &Run, args: &BuildPhoneArgs) -> Result<Vec<Phone
         );
     }
     let nodes = parse_verified(verified)?;
-    build_checked(cfg, run, args, &nodes, &|| Ok(()))
+    let batch =
+        cnodes_domain::node::VerifiedBatch::from_records(nodes, &cfg.data["verify"]["require"]);
+    build_checked(cfg, run, args, &batch, &|| Ok(()))
 }
 
 pub(crate) fn build_checked(
     cfg: &Config,
     run: &Run,
     args: &BuildPhoneArgs,
-    nodes: &[Node],
+    batch: &cnodes_domain::node::VerifiedBatch,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<PhoneItem>> {
+    let nodes = batch.nodes();
     check()?;
     let out = match args.out.as_deref() {
         Some(path) if !path.is_empty() => PathBuf::from(path),

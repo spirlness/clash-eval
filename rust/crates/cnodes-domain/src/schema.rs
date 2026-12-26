@@ -9,20 +9,9 @@ use serde_json::Value;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
-fn validate_token(raw: &str) -> Result<()> {
-    if raw.is_empty()
-        || raw == "."
-        || raw.contains("..")
-        || !raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
-    {
-        bail!("令牌只允许 ASCII 字母、数字和 - _ . ~");
-    }
-    Ok(())
-}
+use crate::validation::validate_phone_token as validate_token;
 
-fn deep_merge(base: &Value, over: &Value) -> Value {
+pub fn deep_merge(base: &Value, over: &Value) -> Value {
     match (base, over) {
         (Value::Object(b), Value::Object(o)) => {
             let mut out = b.clone();
@@ -128,9 +117,11 @@ pub struct Network {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BypassMode {
+    #[serde(alias = "off")]
     DisableTun,
     Auto,
     Interface,
+    #[serde(alias = "process_rule")]
     Process,
 }
 
@@ -321,6 +312,11 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn snapshot(&self) -> Value {
+        let mut v = serde_json::to_value(self).expect("settings serialize");
+        v.as_object_mut().unwrap().remove("schema_version");
+        v
+    }
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).with_context(|| format!("读取配置 {}", path.display()))?;
         let value: serde_yaml_ng::Value =
@@ -365,8 +361,8 @@ impl Settings {
         {
             bail!("并发配置超出允许范围");
         }
-        if self.scan.max_profiles == 0 || self.fetch.max_download_bytes == 0 {
-            bail!("扫描预算与下载上限必须大于零");
+        if self.fetch.max_download_bytes == 0 {
+            bail!("下载上限必须大于零");
         }
         if self.fetch.outage_retries > 10 {
             bail!("fetch.outage_retries 不能超过 10");
@@ -399,7 +395,10 @@ impl Settings {
         if ports[0] == ports[1] || ports[1] == ports[2] || ports[0] == ports[2] {
             bail!("临时内核或手机端口冲突");
         }
-        if controller
+        if matches!(
+            controller.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]")
+        ) && controller
             .port_or_known_default()
             .is_some_and(|p| ports.contains(&p))
         {

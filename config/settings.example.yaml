@@ -35,7 +35,7 @@ geo:
 network:
   proxy: http://127.0.0.1:7897
   control_target: 1.2.3.4:443
-  control_min_ms: 1500
+  control_min_ms: 1500.0
   fetch_proxy_first: true
   # 直连探测旁路模式：disable_tun（默认，临时关闭 TUN）| auto（优先物理网卡/进程规则免关 TUN，失败回退）| interface | process
   bypass_mode: disable_tun
@@ -51,7 +51,7 @@ fetch:
   # 每源两条下载路径共享的时间上限，0 保持原有逐路径超时。
   total_timeout_ms: 0
   workers: 6
-  timeout: 15
+  timeout: 15.0
   max_download_bytes: 8388608
   max_decoded_bytes: 16777216
 scan:

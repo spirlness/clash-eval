@@ -16,7 +16,6 @@ fn test_config(over: Value) -> Config {
         data: config::deep_merge(&config::defaults(), &over),
         source: None,
         root: PathBuf::from("."),
-        settings: cnodes_core::schema::Settings::default(),
     }
 }
 
@@ -276,9 +275,9 @@ fn https_ok_follows_require_keys_not_hardcoded_checks() {
 }
 
 #[test]
-fn https_ok_empty_require_object_is_vacuously_true() {
+fn https_ok_empty_require_object_fails_closed() {
     let empty = Map::new();
-    assert!(https_ok(&empty, &json!({})));
+    assert!(!https_ok(&empty, &json!({})));
     // 非对象（如 null）fail-closed：配置错误不能当成全部通过。
     assert!(!https_ok(&empty, &Value::Null));
 }
