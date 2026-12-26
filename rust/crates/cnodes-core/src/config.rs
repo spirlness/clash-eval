@@ -7,138 +7,19 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::types::Config;
 use crate::util::load_yaml;
 
-/// 与 Python `config.DEFAULTS` 完全一致的默认配置。
-const DEFAULTS_JSON: &str = r#"{
-  "ops": {
-    "max_age_hours": 30,
-    "task_prefix": "cnodes",
-    "auto_prune": false,
-    "keep_runs": 20,
-    "keep_generations": 5,
-    "keep_backups": 20
-  },
-  "paths": {
-    "data": "data",
-    "output": "output/shadowrocket",
-    "coretest": "coretest",
-    "backup": ""
-  },
-  "clash": {
-    "exe": "C:\\Program Files\\Clash Verge\\verge-mihomo.exe",
-    "controller": "http://127.0.0.1:9097",
-    "secret": "",
-    "subscription": "",
-    "profile": "",
-    "runtime": "",
-    "test_url": "https://www.gstatic.com/generate_204",
-    "tun": true
-  },
-  "temp_core": {
-    "port": 9099,
-    "secret": "",
-    "switch_wait_ms": 300,
-    "mixed_port": 7893,
-    "routing_mode": "auto"
-  },
-  "geo": {
-    "online_fallback": false
-  },
-  "network": {
-    "proxy": "http://127.0.0.1:7897",
-    "control_target": "1.2.3.4:443",
-    "control_min_ms": 1500,
-    "fetch_proxy_first": true,
-    "bypass_mode": "disable_tun",
-    "bind_interface": "",
-    "bind_ip": ""
-  },
-  "fetch": {
-    "backoff": false,
-    "outage_guard": false,
-    "outage_retries": 0,
-    "outage_retry_delay_secs": 30,
-    "total_timeout_ms": 0,
-    "workers": 6,
-    "timeout": 15,
-    "max_download_bytes": 8388608,
-    "max_decoded_bytes": 16777216
-  },
-  "scan": {
-    "quality_budget": false,
-    "max_profiles": 6144,
-    "max_profiles_per_endpoint": 4,
-    "tcp_workers": 200,
-    "tcp_timeout": 2.2,
-    "handshake_workers": 80,
-    "refine_workers": 24,
-    "exit_workers": 6,
-    "exit_concurrency": 24,
-    "retry_exit": true,
-    "delay_timeout": 6000,
-    "refine_rounds": 2
-  },
-  "verify": {
-    "workers": 6,
-    "concurrency": 16,
-    "retry_transport": true,
-    "max_ms": 4000,
-    "top_extra": 14,
-    "require": {
-      "gstatic": 204,
-      "google": 204,
-      "cf": 200
-    }
-  },
-  "pc": {
-    "recheck_workers": 4,
-    "max_bases": 4,
-    "base_max_ms": 3500,
-    "keep_base_max_ms": 800,
-    "direct_max_ms": 4000,
-    "direct_per_region": 3,
-    "regions": ["US", "JP", "HK", "NL", "RO", "DE"],
-    "group_regions": ["US", "JP", "HK"],
-    "group_main": "🚀 精选节点",
-    "group_auto": "⚡ 自动优选",
-    "group_base": "🧱 链路底座"
-  },
-  "phone": {
-    "port": 59192,
-    "host": "auto",
-    "token": "auto",
-    "max_per_region": 2,
-    "regions": ["HK", "US", "JP"],
-    "extra_regions": ["SG", "NL", "DE", "GB", "CH", "CA", "FR", "SE", "FI"],
-    "title": "Shadowrocket 节点二维码"
-  }
-}"#;
+use crate::schema::Settings;
+pub use cnodes_domain::schema::deep_merge;
+pub use cnodes_runtime::runtime_cfg::defaults;
 
-/// 内置默认配置树。
-pub fn defaults() -> Value {
-    serde_json::from_str(DEFAULTS_JSON).expect("内置默认配置必须是合法 JSON")
-}
-
-/// 深合并：`over` 覆盖 `base`，两边都是对象时递归。
-pub fn deep_merge(base: &Value, over: &Value) -> Value {
-    match (base, over) {
-        (Value::Object(b), Value::Object(o)) => {
-            let mut out: Map<String, Value> = b.clone();
-            for (key, value) in o {
-                let merged = match out.get(key) {
-                    Some(existing) => deep_merge(existing, value),
-                    None => value.clone(),
-                };
-                out.insert(key.clone(), merged);
-            }
-            Value::Object(out)
-        }
-        _ => over.clone(),
-    }
+pub fn checked(settings: Settings, source: Option<PathBuf>, root: PathBuf) -> Result<Config> {
+    let cfg = Config::from_settings(settings, source, root);
+    validate(&cfg)?;
+    Ok(cfg)
 }
 
 /// 读取配置；文件不存在时使用默认值。
@@ -157,113 +38,99 @@ pub fn load(path: Option<&Path>) -> Result<Config> {
     if (path.is_some() || std::env::var_os("CNODES_CONFIG").is_some()) && !chosen.is_file() {
         bail!("指定配置文件不存在 {}", chosen.display())
     }
-    let mut data = defaults();
-    if chosen.exists() {
-        let raw = load_yaml(&chosen)?;
-        if !raw.is_object() {
-            bail!("配置文件格式错误：{}", chosen.display());
-        }
-        if raw.get("schema_version").is_some() {
-            let settings = crate::schema::Settings::load(&chosen)?;
-            let cfg = Config::from_settings(settings, Some(chosen), root);
-            validate(&cfg)?;
-            return Ok(cfg);
-        }
-        data = deep_merge(&data, &raw);
-        let settings = crate::schema::Settings::from_json_merged(serde_json::json!({
-            "schema_version": 2,
-            "ops": data["ops"], "paths": data["paths"], "clash": data["clash"],
-            "temp_core": data["temp_core"], "geo": data["geo"], "network": data["network"],
-            "fetch": data["fetch"], "scan": data["scan"], "verify": data["verify"],
-            "pc": data["pc"], "phone": data["phone"]
-        }))?;
-        let cfg = Config::from_settings(settings, Some(chosen), root);
-        validate(&cfg)?;
-        Ok(cfg)
-    } else {
-        Ok(Config::from_settings(
-            crate::schema::Settings::default(),
-            None,
-            root,
-        ))
+    if !chosen.try_exists()? {
+        return checked(Settings::default(), None, root);
     }
+    let mut raw = load_yaml(&chosen)?;
+    if raw.get("schema_version").is_none() && raw.is_object() {
+        raw["schema_version"] = 2.into();
+    }
+    checked(Settings::from_json(raw)?, Some(chosen), root)
 }
 
-/// Strict v2 production loader. Unversioned 1.x files must be migrated first.
 pub fn load_strict_v2(path: Option<&Path>) -> Result<Config> {
     let root = std::env::var_os("CNODES_ROOT")
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let cfg = load(path)?;
-    let explicit = path.is_some() || std::env::var_os("CNODES_CONFIG").is_some();
-    let source = cfg.source.clone();
-    if let Some(src) = &source {
-        let raw = load_yaml(src)?;
-        if raw.get("schema_version").and_then(Value::as_u64)
-            != Some(u64::from(crate::schema::CURRENT_SCHEMA_VERSION))
-        {
-            bail!(
-                "配置文件 {} 缺少 schema_version: 2；v2 要求先执行 `cnodes config migrate --apply --config <路径>`",
-                src.display()
-            );
-        }
-        // Ensure all typed values and raw map are identical.
-        let mut data = defaults();
-        data = deep_merge(&data, &serde_json::to_value(&cfg.settings)?);
-        if let Some(obj) = data.as_object_mut() {
-            obj.remove("schema_version");
-        }
-        return Ok(Config::from_settings(
-            cfg.settings.clone(),
-            Some(src.clone()),
-            cfg.root.clone(),
-        ));
+        .unwrap_or(std::env::current_dir()?);
+    let explicit = path
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CNODES_CONFIG").map(PathBuf::from));
+    let chosen = explicit
+        .clone()
+        .unwrap_or_else(|| root.join("config/settings.yaml"));
+    if explicit.is_none() && !chosen.try_exists()? {
+        return checked(Settings::default(), None, root);
     }
-    if explicit {
-        bail!("配置文件不存在，请执行 `cnodes init` 或 `cnodes config migrate`");
-    }
-    // Default file absent (e.g. ad-hoc `daemon --token ...`): use versioned defaults.
-    Ok(Config::from_settings(
-        crate::schema::Settings::default(),
-        None,
-        root,
-    ))
+    checked(Settings::load(&chosen)?, Some(chosen), root)
 }
 
-pub fn migrate_legacy_file(path: &Path, apply: bool) -> Result<(PathBuf, String)> {
-    use crate::schema::Settings;
-    let raw = load_yaml(path)?;
-    if raw.get("schema_version").and_then(Value::as_u64) == Some(2) {
-        Settings::load(path)?;
-        let s = Settings::load(path)?;
-        let mut value = serde_json::to_value(&s)?;
-        value["schema_version"] = Value::Number(2.into());
-        let text = crate::util::yaml_text(&value)?;
-        return Ok((path.to_path_buf(), text));
+pub fn migrate_legacy_file(path: &Path, apply: bool) -> Result<(bool, String)> {
+    use std::io::Write;
+    let original = std::fs::read(path)?;
+    let mut raw = serde_json::to_value(serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(
+        &original,
+    )?)?;
+    anyhow::ensure!(raw.is_object(), "配置必须是映射");
+    let current = raw.get("schema_version") == Some(&Value::from(2));
+    if !current {
+        anyhow::ensure!(
+            raw.get("schema_version").is_none() || raw["schema_version"] == 1,
+            "不支持此配置版本"
+        );
+        raw["schema_version"] = 2.into();
+        if raw.get("phone").is_none() {
+            raw["phone"] = serde_json::json!({});
+        }
+        anyhow::ensure!(raw["phone"].is_object(), "phone 必须是映射");
+        if raw["phone"].get("token").is_none() {
+            raw["phone"]["token"] = "".into();
+        }
+        if let Some(mode) = raw["network"]["bypass_mode"].as_str() {
+            raw["network"]["bypass_mode"] = match mode.trim().to_ascii_lowercase().as_str() {
+                "off" => "disable_tun".into(),
+                "process_rule" => "process".into(),
+                other => other.into(),
+            };
+        }
     }
-    let merged = deep_merge(&defaults(), &raw);
-    let settings: Settings = serde_json::from_value(serde_json::json!({
-        "schema_version": 2,
-        "ops": merged["ops"], "paths": merged["paths"], "clash": merged["clash"],
-        "temp_core": merged["temp_core"], "geo": merged["geo"], "network": merged["network"],
-        "fetch": merged["fetch"], "scan": merged["scan"], "verify": merged["verify"],
-        "pc": merged["pc"], "phone": merged["phone"]
-    }))?;
-    settings.validate()?;
-    let mut out = serde_json::to_value(&settings)?;
-    out["schema_version"] = Value::Number(2.into());
-    let text = crate::util::yaml_text(&out)?;
-    if apply {
+    let settings = Settings::from_json(raw)?;
+    checked(
+        settings.clone(),
+        Some(path.into()),
+        std::env::current_dir()?,
+    )?;
+    let mut value = serde_json::to_value(settings)?;
+    if apply && !current {
+        let text = crate::util::yaml_text(&value)?;
         let mut backup = path.as_os_str().to_owned();
         backup.push(".v1.bak");
         let backup = PathBuf::from(backup);
-        let original = std::fs::read(path)?;
         if !backup.try_exists()? {
-            std::fs::write(&backup, &original)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+            tmp.write_all(&original)?;
+            tmp.as_file().sync_all()?;
+            tmp.persist_noclobber(&backup)?;
         }
+        anyhow::ensure!(
+            std::fs::read(&backup)? == original,
+            "备份与原配置不一致，已停止迁移"
+        );
+        anyhow::ensure!(std::fs::read(path)? == original, "配置已改变，已停止迁移");
         crate::util::write_synced(path, text.as_bytes())?;
     }
-    Ok((path.to_path_buf(), text))
+    for (section, key) in [
+        ("phone", "token"),
+        ("clash", "secret"),
+        ("temp_core", "secret"),
+        ("network", "proxy"),
+        ("clash", "controller"),
+        ("clash", "test_url"),
+    ] {
+        if value[section][key] != "" {
+            value[section][key] = "<redacted>".into();
+        }
+    }
+    Ok((!current, crate::util::yaml_text(&value)?))
 }
 
 pub fn validate_bypass_mode(mode: &str) -> Result<()> {
@@ -563,7 +430,6 @@ mod typed_loader_tests {
             data,
             source: None,
             root: dir.path().to_path_buf(),
-            settings: crate::schema::Settings::default(),
         };
         assert_eq!(
             inspect_legacy_retirement(dir.path(), &cfg)["safe_to_retire"],

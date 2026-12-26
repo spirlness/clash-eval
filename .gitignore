@@ -2,6 +2,7 @@
 config/settings.yaml
 config/settings.yaml.bak
 *.pre-token.bak
+*.v1.bak
 config/settings.yaml.tmp
 .cnodes-token
 

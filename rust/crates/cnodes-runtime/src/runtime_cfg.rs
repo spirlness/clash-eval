@@ -1,27 +1,8 @@
 use anyhow::{bail, Result};
-use serde_json::{Map, Value};
-
-pub const DEFAULTS_JSON: &str = include_str!("defaults.json");
-
+pub use cnodes_domain::schema::deep_merge;
+use serde_json::Value;
 pub fn defaults() -> Value {
-    serde_json::from_str(DEFAULTS_JSON).expect("defaults json")
-}
-
-pub fn deep_merge(base: &Value, over: &Value) -> Value {
-    match (base, over) {
-        (Value::Object(b), Value::Object(o)) => {
-            let mut out: Map<String, Value> = b.clone();
-            for (k, v) in o {
-                let merged = match out.get(k) {
-                    Some(e) => deep_merge(e, v),
-                    None => v.clone(),
-                };
-                out.insert(k.clone(), merged);
-            }
-            Value::Object(out)
-        }
-        _ => over.clone(),
-    }
+    cnodes_domain::schema::Settings::default().snapshot()
 }
 
 pub fn validate_bypass_mode(mode: &str) -> Result<()> {

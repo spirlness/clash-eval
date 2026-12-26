@@ -797,7 +797,6 @@ mod tests {
             data,
             root: root.path().into(),
             source: None,
-            settings: crate::schema::Settings::default(),
         };
         let tun = TunGuard::new_bypass(&cfg, crate::tun::DirectPath::AlreadyOff).unwrap();
         let cores = CorePool::default();

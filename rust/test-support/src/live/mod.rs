@@ -422,6 +422,10 @@ pub fn run(args: Args) -> Result<bool> {
     })?;
     ensure!(station.unchanged()?, "final state changed");
     let mut report = evaluate(&folder)?;
+    report["baseline_sha256"] = json!(trial.baseline.digest);
+    report["candidate_sha256"] = json!(trial.candidate.digest);
+    report["exit_fixture_sha256"] = json!(fixture_digest);
+    report["recent_replayed"] = json!(folder.join("recent-exits.json").is_file());
     report["sources_sha256"] = json!(source_digest);
     report["source_count"] = json!(args.expected_sources);
     report["controller_restored"] = json!(true);

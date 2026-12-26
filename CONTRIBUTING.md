@@ -31,7 +31,7 @@ cargo fetch --locked --manifest-path rust/Cargo.toml
 
 1. **直连探测必须核对实际路径**：物理网卡、进程旁路及 TUN 已关闭时不应强制切换。仅在确需临时关闭 TUN 时执行以下步骤。`scan` 与 `verify` 须先读取 `/configs` 中 `tun.enable` 的原状态并落盘 `tun-recovery.json`，关闭 TUN 后用 `network.control_target` 耗时校验绕过生效，并在正常退出及 `Ctrl-C` 回调时恢复原状态且读回核对。
 2. **临时内核与线上完全隔离**：临时 `mihomo` 实例须使用独立的控制器/代理端口与工作目录；出口探测与 HTTPS 验证的代理客户端必须禁用连接复用（`pool_max_idle_per_host(0)`），且等待当前节点请求全部完成后再切换 `GLOBAL`。
-3. **电脑端下发默认 `dry-run`**：仅显式传入 `--apply` 时才可写入线上配置，写前必须备份并维护 `apply-journal.json` 原子事务状态，失败自动回滚。
+3. **电脑端下发默认 `dry-run`**：仅显式传入 `--apply` 或 `maintain --publish both` 时才可写入线上配置，写前必须备份并维护 `apply-journal.json` 原子事务状态，失败自动回滚。
 4. **终端节点必须通过真实 HTTPS 验证**：除电脑端保留复核的历史链路外，所有下发节点必须具有 `_https_ok == true`。
 5. **涉及 Clash 的命令共用跨进程维护锁**：`scan`、`verify`、`build-pc` 与 `maintain` 必须在维护锁保护下执行。
 
@@ -39,7 +39,7 @@ cargo fetch --locked --manifest-path rust/Cargo.toml
 
 ### 1. 新增代理协议
 
-协议白名单、手机端支持标记和底座优先级已集中在 `rust/crates/cnodes-core/src/protocols.rs`。
+协议白名单、手机端支持标记和底座优先级已集中在 `rust/crates/cnodes-domain/src/protocols.rs`。
 新增协议时应：
 
 1. 在 `protocols::PROTOCOLS` 中增加唯一注册项，声明 `ProtocolKind`、名称、`phone_supported` 与 `base_rank`。

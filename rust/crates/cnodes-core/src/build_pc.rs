@@ -47,6 +47,9 @@ const PRUNE_TIMEOUT_MS: u64 = 7000;
 
 /// 开始下发或维护前恢复上次未完成事务，防止部分新配置继续留在线上。
 pub fn recover_pending(cfg: &Config) -> Result<()> {
+    recover_inner(cfg).context(cnodes_domain::result::Failure::Recovery)
+}
+fn recover_inner(cfg: &Config) -> Result<()> {
     let mut reload = |files: &[transaction::FileBackup], controller: Option<&ControllerState>| {
         reload_recovered_runtime(cfg, files, controller, &mut |value| {
             restore_runtime(cfg, value, controller)
@@ -132,7 +135,7 @@ fn validate_recovery(
     Ok(())
 }
 
-fn backup_parents(cfg: &Config) -> Result<Vec<std::path::PathBuf>> {
+pub(crate) fn backup_parents(cfg: &Config) -> Result<Vec<std::path::PathBuf>> {
     let data = cfg.path("paths.data", Some("data"))?;
     let mut parents = vec![data.join("backups")];
     // 旧版运行名可包含任意层目录，跳过链接和已经找到的事务目录。
@@ -202,16 +205,19 @@ pub fn build(cfg: &Config, run: &Run, args: &BuildPcArgs) -> Result<PcInfo> {
     recover_pending(cfg)?;
     let raw = read_json(&run.file("verified.json"), Value::Null)?;
     let verified = verified_nodes(raw, run)?;
-    build_checked(cfg, run, args, &verified, &|| Ok(()))
+    let batch =
+        cnodes_domain::node::VerifiedBatch::from_records(verified, &cfg.data["verify"]["require"]);
+    build_checked(cfg, run, args, &batch, &|| Ok(()))
 }
 
 pub(crate) fn build_checked(
     cfg: &Config,
     run: &Run,
     args: &BuildPcArgs,
-    verified: &[Node],
+    batch: &cnodes_domain::node::VerifiedBatch,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<PcInfo> {
+    let verified = batch.nodes();
     check()?;
 
     let sub_path = required_cfg_path(cfg, "clash.subscription")?;
@@ -573,15 +579,17 @@ fn _apply_with(
     if let Err(err) = outcome {
         log("下发失败，回滚到备份……");
         if let Err(restore_error) = transaction.restore(hooks.restore) {
-            return Err(err.context(format!(
-                "回滚未完全成功，保留事务清单 {}：{restore_error:#}",
-                transaction
-                    .directory()
-                    .join(transaction::JOURNAL_NAME)
-                    .display()
-            )));
+            return Err(err
+                .context(format!(
+                    "回滚未完全成功，保留事务清单 {}：{restore_error:#}",
+                    transaction
+                        .directory()
+                        .join(transaction::JOURNAL_NAME)
+                        .display()
+                ))
+                .context(crate::result::Failure::Recovery));
         }
-        return Err(err);
+        return Err(err.context(crate::result::Failure::RolledBack));
     }
 
     log(format!(
@@ -1083,7 +1091,6 @@ mod tests {
             data,
             source: None,
             root: tmp.path().to_path_buf(),
-            settings: crate::schema::Settings::default(),
         };
         let files = vec![transaction::FileBackup {
             target: runtime.clone(),
@@ -1118,7 +1125,6 @@ mod tests {
             data,
             source: None,
             root: tmp.path().to_path_buf(),
-            settings: crate::schema::Settings::default(),
         };
         let mut subscription_data = json!({
             "proxies": [node("P1", None)],
@@ -1156,7 +1162,7 @@ mod tests {
             },
         )
         .expect_err("热加载失败必须返回错误");
-        assert!(err.to_string().contains("push boom"), "{err}");
+        assert!(format!("{err:#}").contains("push boom"), "{err}");
         assert_eq!(std::fs::read(&subscription).unwrap(), b"subscription-old");
         assert_eq!(std::fs::read(&profile).unwrap(), b"profile-old");
         assert_eq!(
@@ -1297,7 +1303,6 @@ mod tests {
             data,
             source: None,
             root: std::env::temp_dir(),
-            settings: crate::schema::Settings::default(),
         }
     }
 

@@ -47,7 +47,9 @@ v2 生产命令要求配置包含 `schema_version: 2`。升级前可继续使用
 .\cnodes.cmd maintain --plan --json --config config/settings.yaml
 ```
 
-`config validate` 要求配置带有 `schema_version: 2`，补齐默认值后检查字段类型、取值范围和端口冲突，拒绝未知键及 1.x 无版本配置。生产命令同样已接入：配置文件只要包含 `schema_version: 2`，就会先通过强类型 `Settings` 校验，再驱动 `status`、`maintain`、`scan` 等全部命令；不带 `schema_version` 的旧 1.x 配置继续兼容。`maintain --plan --json` 仅返回 JSON 格式的阶段列表、旁路策略和冲突提示，不创建运行目录、不访问网络、不切换 TUN。
+`config validate` 要求配置带有 `schema_version: 2`，补齐默认值后检查字段类型、取值范围和端口冲突，拒绝未知键及 1.x 无版本配置。生产命令拒绝未迁移的旧配置。迁移预览会隐藏密钥和地址，不能直接用作配置。已有备份与源文件内容不同时会停止迁移，重复迁移 v2 文件不写入磁盘。
+
+`maintain --plan --json` 显示模式、发布目标、有效预算、阶段和冲突，不创建运行目录、不访问网络、不切换 TUN。默认目标为 `phone`，`--publish none` 只生成预览，`--publish both` 同时下发电脑。使用 `--publish` 时不能再传 `--apply` 或 `--preview`。预算 0 表示不限。
 
 ### 旧版退役演练（只读）
 

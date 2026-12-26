@@ -83,6 +83,23 @@ impl CommandResult {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum Failure {
+    Busy,
+    Recovery,
+    RolledBack,
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Busy => "另一个 cnodes 进程正在维护 Clash，请等它结束后重试",
+            Self::Recovery => "恢复失败，需人工干预",
+            Self::RolledBack => "下发失败，已回滚",
+        })
+    }
+}
+impl std::error::Error for Failure {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

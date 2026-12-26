@@ -120,20 +120,7 @@ pub(crate) fn redacted_url(url: &str) -> String {
 }
 
 /// 校验手机订阅访问令牌，确保其可安全嵌入 URL 路径段。
-pub fn validate_phone_token(token: &str) -> Result<()> {
-    if token.is_empty() {
-        bail!("phone.token 不能为空");
-    }
-    if token == "."
-        || token.contains("..")
-        || !token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
-    {
-        bail!("phone.token 仅允许 ASCII 字母、数字和 - _ . ~，不能为 . 或包含 ..");
-    }
-    Ok(())
-}
+pub use cnodes_domain::validation::validate_phone_token;
 
 /// 解析有效手机订阅令牌；当配置为 `auto` 时使用 `paths.output` 作为令牌文件目录。
 pub fn resolve_phone_token(
@@ -332,7 +319,6 @@ mod tests {
                 data,
                 source: None,
                 root: ".".into(),
-                settings: crate::schema::Settings::default(),
             };
             assert!(config::validate(&cfg).is_err());
         }
@@ -348,7 +334,6 @@ mod tests {
             data,
             source: None,
             root: dir.path().to_path_buf(),
-            settings: crate::schema::Settings::default(),
         };
         assert_eq!(
             resolve_phone_token_in(&cfg, dir.path(), false).unwrap(),

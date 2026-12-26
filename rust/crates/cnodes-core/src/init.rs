@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use crate::config;
 use crate::mmdb::CountryDb;
 use crate::phone_output::validate_phone_token;
-use crate::types::{Config, InitArgs};
+use crate::types::InitArgs;
 use crate::util::{dump_yaml, load_yaml, log, random_hex_token};
 
 /// 可注入的环境候选路径集合，便于单元测试离线模拟。
@@ -317,14 +317,9 @@ pub fn run_with_env(
     avoid_port_collisions(&mut data);
 
     // 7. 最终配置校验
-    let mut cfg = Config {
-        data,
-        source: Some(target_cfg.clone()),
-        root: root.to_path_buf(),
-        settings: crate::schema::Settings::default(),
-    };
-    config::validate(&cfg).context("生成的配置未通过合法性校验")?;
-
+    let typed = crate::schema::Settings::from_json_merged(data)?;
+    let cfg = config::checked(typed.clone(), Some(target_cfg.clone()), root.to_path_buf())
+        .context("生成的配置未通过合法性校验")?;
     // 8. 落盘（非 dry-run）
     let wrote = if !args.dry_run {
         if target_cfg.exists() {
@@ -346,11 +341,7 @@ pub fn run_with_env(
             restrict_private_file(&backup_path);
             log(format!("已备份原配置至 {}", backup_path.display()));
         }
-        if let Ok(typed) = crate::schema::Settings::from_json_merged(cfg.data.clone()) {
-            cfg.settings = typed;
-        }
-        let mut v2 = serde_json::to_value(&cfg.settings).expect("serialize settings");
-        v2["schema_version"] = serde_json::json!(2);
+        let v2 = serde_json::to_value(typed)?;
         dump_yaml(&target_cfg, &v2)
             .with_context(|| format!("写入配置文件失败：{}", target_cfg.display()))?;
         restrict_private_file(&target_cfg);

@@ -109,7 +109,7 @@ proxypool 类项目的入口、YAML/URI 并行拉取的方式、以及为什么 
 
 使用非回环地址提供局域网服务但未配置 `phone.token` 时，服务会在开始接收请求前完成安全迁移：
 
-1. 先在 `paths.output` 下创建或复用 `.cnodes-token`；
+1. 先在实际服务目录（优先使用 `--dir`，否则使用 `paths.output`）下创建或复用 `.cnodes-token`；
 2. 将原配置文件备份为同目录的 `<配置名>.pre-token.bak`，再把配置中的令牌改为 `auto`；
 3. 复用已发布的订阅节点重建订阅页、二维码和 ZIP，原子切换活动版本；
 4. 之后的匿名请求返回 `401`，必须携带 `/<token>/` 前缀访问。
@@ -167,7 +167,7 @@ Shadowrocket 订阅地址、通用 Clash 订阅地址（`/clash.yaml`，兼容�
 
 `phone.token` 与 `--token` 使用相同的规则。显式令牌允许 ASCII 字母、数字及 `-`、`_`、`.`、`~`，不能是单独的 `.` 或包含连续两个点。空值关闭鉴权。`auto` 表示在实际服务目录中生成或读取 `.cnodes-token`，请勿使用它作为固定口令。
 
-独立运行 `serve` 不会改写已有二维码。若通过 `--port` 或 `--token` 覆盖配置，请确保已有链接仍与监听参数一致。`status` 仍按配置文件中的路径、端口和令牌检查。
+除匿名令牌迁移外，独立运行 `serve` 不会改写已有二维码。若通过 `--port` 或 `--token` 覆盖配置，请确保已有链接仍与监听参数一致。`status` 仍按配置文件中的路径、端口和令牌检查。
 
 完整订阅链接只在交互式终端显示。重定向输出、守护状态快照和日志不保存完整令牌。若旧版日志曾被共享，请更换令牌、重新生成订阅并重启服务。
 
@@ -241,6 +241,8 @@ netstat -ano | findstr 59192    # 端口以 phone.port 为准
 - 最近成功维护之后有一轮写了 `logs/maintain.log`，但缺少完成摘要。该轮可能在执行或已中断。
 - 手机端口没有监听，活动订阅缺失、无效或与 HTTP 返回内容不一致。
 - 控制器访问失败，或电脑订阅无法读取、解析。
+
+退出码 7 表示维护锁冲突，9 表示下发已失败且回滚完成，10 表示恢复失败或退役检查未通过，11 表示健康异常。一般执行错误为 1。JSON 模式只在标准输出写一个对象，诊断日志走标准错误。
 
 `status --json` 中的 `alerts` 是告警数量，`reasons` 返回故障类别，依次检查维护或端口、手机 HTTP（同时校验 `shadowrocket-sub.txt` 与非空 `clash.yaml`）、控制器、电脑订阅；`daemon` 返回脱敏后的守护状态快照（含 `alive` 存活判定，无快照时为 `null`）。仅端口监听不足以确认发布成功。
 
@@ -395,7 +397,7 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 | `pc.direct_max_ms` / `pc.direct_per_region` / `pc.regions` | `4000` / `3` / `US,JP,HK,NL,RO,DE` | 新增直连阈值、数量、地区 |
 | `pc.group_regions` | `US,JP,HK` | 地区自动组（整体替换；空列表回退默认） |
 | `pc.group_main` / `pc.group_auto` / `pc.group_base` | `🚀 精选节点` / `⚡ 自动优选` / `🧱 链路底座` | 分组名 |
-| `phone.port` / `phone.host` / `phone.token` / `phone.max_per_region` | `59192` / `auto` / 空 / `2` | 订阅服务端口、访问令牌（空不鉴权；`auto` 自动生成并持久化 `.cnodes-token`）与配额 |
+| `phone.port` / `phone.host` / `phone.token` / `phone.max_per_region` | `59192` / `auto` / `auto` / `2` | 订阅服务端口、访问令牌（空不鉴权；`auto` 自动生成并持久化 `.cnodes-token`）与配额 |
 | `phone.regions` / `phone.extra_regions` | `HK,US,JP` / `SG,NL,DE,GB,CH,CA,FR,SE,FI` | 主地区与补充地区（extra 复用 `max_per_region`） |
 | `phone.title` | `Shadowrocket 节点二维码` | 手机页标题 |
 | `ops.max_age_hours` / `ops.task_prefix` | `30` / `cnodes` | 成功维护过期阈值（小时）；计划任务名前缀（仅字母、数字、`-`、`_`、`.`） |

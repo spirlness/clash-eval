@@ -16,17 +16,19 @@ cnodes-cli（子命令组装、JSON 契约）
  ▼
 cnodes-core（应用流程与业务编排）
  │  pipeline  sources  pool  geo  scan  verify  build_pc  build_phone  retire
- │  core  tun  bypass  net  phone_output  server  daemon  init  metrics  ops  status
+ │  phone_output  server  daemon  init  metrics  ops  status
  │
  ├──► cnodes-domain（独立包，纯模型与规则，无网络/子进程）
- │      types  util  parsing  sanitize  protocols  schema  result
+ │      types  node  quality  select  util  parsing  sanitize  protocols  schema  result
  │
  └──► cnodes-runtime（独立包，运行时原语）
-        delay  interrupt  mmdb  progress  transaction  maintenance_lock
+        core  tun  bypass  net  state  scheduler  delay  interrupt  mmdb  progress  transaction  maintenance_lock
 ```
 
 `select` 只消费输入节点与配置，`parsing` 读取本地源文件。本文所列默认值来自内置配置，
 完整列表见 [配置键](RUNBOOK.md#配置键)。
+
+默认配置由 `Settings::default()` 生成。生产入口、计划和迁移使用同一校验过程。模式和吞吐选项应用到强类型参数，再生成单份运行配置快照。现有点号访问器只访问该快照。网络验证以 Candidate 接收原始节点，验证成功才返回 VerifiedNode。两端构建均接收 VerifiedBatch。读取旧版 verified.json 时仍兼容只有布尔标记的记录；有站点明细的记录还须通过当前必检规则。
 
 ## 模块职责
 
@@ -306,7 +308,7 @@ TCP 探测和缓存按端点复用。若某个端点首轮连接失败且有近�
 | 复核发现死节点 | 从订阅与所有分组剔除后二次下发 |
 | 手机端无合格节点 | 报错退出，不覆盖旧产物 |
 
-不变量：下发新配置前必须备份并显式传入 `--apply`；未完成事务允许在预览前自动
+不变量：下发新配置前必须备份并显式传入 `--apply` 或 `maintain --publish both`；未完成事务允许在预览前自动
 恢复旧配置。终端节点必须有 `_https_ok`（电脑历史链路节点参与全量复核）。
 未启用令牌时订阅 path 固定为 `/shadowrocket-sub.txt` 与 `/clash.yaml`，启用 `phone.token` 后为 `/<token>/shadowrocket-sub.txt` 与 `/<token>/clash.yaml`。
 

@@ -307,7 +307,6 @@ mod tests {
             data,
             root: root.path().into(),
             source: None,
-            settings: crate::schema::Settings::default(),
         };
         let node: Node = serde_json::from_value(json!({"server":"localhost","port":443})).unwrap();
         let dns = net::DnsCache::default();
@@ -392,7 +391,6 @@ mod tests {
             data,
             root: root.path().into(),
             source: None,
-            settings: crate::schema::Settings::default(),
         };
         let run = Run {
             path: root.path().into(),

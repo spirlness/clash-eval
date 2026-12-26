@@ -219,7 +219,7 @@ fn active_scan_blocks_other_cli_and_failed_tun_restore_is_retried() {
         .arg(&run)
         .output()
         .unwrap();
-    assert!(!phone.status.success());
+    assert_eq!(phone.status.code(), Some(7));
     assert!(String::from_utf8_lossy(&phone.stdout).contains("另一个 cnodes 进程"));
     assert!(!run.join("logs/build-phone.log").exists());
     let competing = command()
@@ -228,7 +228,7 @@ fn active_scan_blocks_other_cli_and_failed_tun_restore_is_retried() {
         .output()
         .unwrap();
     resume_tx.send(()).unwrap();
-    assert!(!competing.status.success());
+    assert_eq!(competing.status.code(), Some(7));
     assert!(String::from_utf8_lossy(&competing.stdout).contains("另一个 cnodes 进程"));
     assert!(!run.join("logs/build-pc.log").exists());
 
@@ -375,6 +375,8 @@ fn status_formats_reject_missing_content_even_with_fresh_summary_and_open_port()
             .unwrap();
         assert!(!output.status.success());
         if extra == Some("--json") {
+            assert_eq!(output.status.code(), Some(11));
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
             let doc = String::from_utf8(output.stdout).unwrap();
             assert!(doc.contains(r#""healthy":false"#));
             assert!(doc.contains(r#""alerts":3"#));
@@ -583,6 +585,12 @@ fn init_generates_valid_settings_copies_mmdb_and_respects_force() {
     assert!(!second.status.success());
 
     // 带 --force 应生成 .bak 备份并保留原有 phone.token
+    // A remote controller may legitimately share a port number with a local temporary core.
+    std::fs::write(
+        clash_dir.join("clash-verge.yaml"),
+        "external-controller: '192.0.2.10:9099'\nsecret: synthetic-secret\n",
+    )
+    .unwrap();
     let forced = binary()
         .env("CNODES_ROOT", &root)
         .args(["--config"])
@@ -597,6 +605,12 @@ fn init_generates_valid_settings_copies_mmdb_and_respects_force() {
     assert!(custom_cfg.with_file_name("settings.yaml.bak").is_file());
     let reloaded = cnodes_core::config::load(Some(&custom_cfg)).unwrap();
     assert_eq!(reloaded.get_str("phone.token", ""), token);
+    assert_eq!(
+        reloaded.get_str("clash.controller", ""),
+        "http://192.0.2.10:9099"
+    );
+    assert_eq!(reloaded.get_str("clash.secret", ""), "synthetic-secret");
+    assert!(!reloaded.get_str("clash.runtime", "").is_empty());
 }
 
 #[test]

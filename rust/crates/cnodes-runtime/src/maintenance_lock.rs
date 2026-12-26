@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Context, Result};
 
-const BUSY: &str = "另一个 cnodes 进程正在维护 Clash，请等它结束后重试";
+const BUSY: cnodes_domain::result::Failure = cnodes_domain::result::Failure::Busy;
 
 #[cfg(windows)]
 pub struct MaintenanceLock(windows_sys::Win32::Foundation::HANDLE);
@@ -96,7 +96,7 @@ fn lock_is_shared_across_session_directories() {
         let err = MaintenanceLock::acquire()
             .err()
             .expect("子进程不应取得维护锁");
-        assert_eq!(err.to_string(), BUSY);
+        assert_eq!(err.to_string(), BUSY.to_string());
         return;
     }
     let _guard = MaintenanceLock::acquire().unwrap();

@@ -499,7 +499,20 @@ fn read_daemon_status(cfg: &Config) -> Option<Value> {
     Some(Value::Object(safe))
 }
 
+pub fn snapshot(cfg: &Config) -> Result<Value> {
+    collect(cfg, true, false)
+}
 pub fn report(cfg: &Config, check: bool, json_mode: bool, verbose: bool) -> Result<()> {
+    let value = collect(cfg, json_mode, verbose)?;
+    if json_mode {
+        println!("{value}");
+    }
+    if check && value["healthy"] != true {
+        bail!("详细健康检查失败")
+    }
+    Ok(())
+}
+fn collect(cfg: &Config, json_mode: bool, verbose: bool) -> Result<Value> {
     let listening = port_open(cfg.get_i64("phone.port", 59192) as u16);
     let mut report = ops::health(cfg, listening)?;
     let http = listening && phone_http(cfg).unwrap_or(false);
@@ -542,7 +555,7 @@ pub fn report(cfg: &Config, check: bool, json_mode: bool, verbose: bool) -> Resu
             "healthy":ok,"phone_http":http,"controller":controller.is_ok(),"reasons":reasons,
             "latest":latest,"alerts":report.alerts.len(),"daemon":daemon
         });
-        println!("{snapshot}");
+        return Ok(snapshot);
     } else {
         print_status(
             cfg,
@@ -557,10 +570,7 @@ pub fn report(cfg: &Config, check: bool, json_mode: bool, verbose: bool) -> Resu
             history(cfg, 5)?;
         }
     }
-    if check && !ok {
-        bail!("详细健康检查失败")
-    }
-    Ok(())
+    Ok(serde_json::json!({"healthy":ok}))
 }
 fn yes_no(value: bool) -> &'static str {
     if value {

@@ -117,7 +117,6 @@ fn lan_ip_and_sub_url_match_python() {
         data,
         source: None,
         root: PathBuf::from("."),
-        settings: cnodes_core::schema::Settings::default(),
     };
     assert_eq!(lan_ip(&cfg), "192.168.77.5");
     assert_eq!(
@@ -167,7 +166,6 @@ fn lan_ip_auto_is_private_or_loopback() {
         data,
         source: None,
         root: PathBuf::from("."),
-        settings: cnodes_core::schema::Settings::default(),
     };
     let ip = lan_ip(&cfg);
     assert!(
