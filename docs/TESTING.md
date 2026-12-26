@@ -276,3 +276,11 @@ Fast、Offline、Bench 的可移植测试各通过 181 项，排除三项依赖�
 手动运行 Release，留空标签以生成候选。下载同一批次的 cnodes.exe 和 build-manifest.json，在对应提交上执行已授权的 Live 验收。生成正式收据时须显式提供 `-Candidate`、`-CandidateHash`、`-BuildManifest` 和 `-LiveReceipt`。Live 会改变工作站 TUN，离线回归请使用 Offline。
 
 收据使用实际输入的摘要和六项门禁结果，recent_replayed 标明是否进行了附加近期样本复测。将验收通过的收据按 `live-<commit>.json` 存入 release-receipts 分支。标签发布复用该收据指定的工作流产物，核对提交、运行编号、独立及压缩包内二进制哈希。Required checks 和发布均依赖安全与覆盖率检查。仅测试收据格式可运行 `pwsh -File rust/test-support/receipt.tests.ps1`。
+
+## 产品化交付验收
+
+1. 在仓库根运行 `cargo test --locked --workspace --manifest-path rust/Cargo.toml`、`python .github/check_product.py` 和 `./rust/test-support/receipt.tests.ps1`。Windows 另执行 `./rust/check.ps1 -Suite CI`。不要用有真实数据的目录演练。
+2. 在目标提交手动触发 Release，tag 留空。记录同次运行的两个 build-manifest.json、SHA256SUMS.txt 和原始包。Windows 继续使用原始 EXE、对应清单和 Live 套件生成 live-<commit>.json。新清单及收据须含 archive_sha256。历史收据仅保留审计用途，历史标签可沿用当时流程，不可拿旧收据推广新包。
+3. 在 Ubuntu 22.04 和 24.04 的普通账户分别下载并验证 Linux 归档，检查 glibc 符号、执行位、帮助与双语安装命令。两个平台都要独立计时，记录从资源就绪至只读计划的时间。用副本演练 v1 迁移、备份冲突和 v2 降级，核对配置、令牌与服务。检查 daemon 收到终止信号能正常清理。
+4. 经授权后，在隔离 Linux 主机使用真实内核验证声明的功能和退出恢复。审核人用 Linux 清单中的 schema_version、commit、workflow_run_id、platform、candidate_sha256、archive_sha256 生成 linux-<commit>.json。附 gates 对象，四个布尔项 ubuntu_2204、ubuntu_2404、live_core、state_restored 必须各有实测依据，全部通过才将 accepted 置为 true。将两份脱敏收据放入受控 release-receipts 分支，严禁提交原始日志、配置或凭据。
+5. 确认相同提交的必需 CI、候选和安全任务全部成功，再按发布权限审批标签。工作流只推广同一运行中的已测文件。若草稿回读失败，保留草稿供核查，不得手动绕过校验公开。修复后重新生成候选和收据。

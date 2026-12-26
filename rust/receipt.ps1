@@ -31,6 +31,10 @@ function Write-LiveReceipt($Identity, $Commit, $Digest, $Result, $Destination) {
         seconds = $Result.seconds
         accepted = $true
     }
+    if ($Identity.PSObject.Properties['archive_sha256'] -or $Identity -is [hashtable] -and $Identity.ContainsKey('archive_sha256')) {
+        if ($Identity.archive_sha256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid archive digest' }
+        $receipt['archive_sha256'] = $Identity.archive_sha256
+    }
     $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
     [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path)) | Out-Null
     $temp = "$path.$([guid]::NewGuid()).tmp"

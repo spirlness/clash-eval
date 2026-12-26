@@ -80,7 +80,10 @@ pub fn owns_listener(pid: u32, port: u16) -> Result<bool> {
             table.resize((bytes as usize).div_ceil(4), 0);
             continue;
         }
-        ensure!(rc == 0, "cannot check sandbox port owner");
+        ensure!(
+            rc == 0,
+            "cannot check sandbox port owner (GetExtendedTcpTable returned {rc})"
+        );
         let count = table[0] as usize;
         ensure!(
             count <= (table.len() - 1) * 4 / size_of::<MIB_TCPROW_OWNER_PID>(),

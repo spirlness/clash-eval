@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 私密安全报告 / Private security report
+    url: https://github.com/spirlness/clash-eval/security/advisories/new
+    about: 漏洞或凭据泄露请勿公开 / Never disclose vulnerabilities or credentials publicly.

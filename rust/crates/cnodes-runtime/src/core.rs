@@ -1728,12 +1728,12 @@ mod tests {
         let output = tempfile::tempfile().unwrap();
         let child = job::spawn_for_test(
             &[
-                std::ffi::OsStr::new("cmd.exe"),
-                std::ffi::OsStr::new("/c"),
-                std::ffi::OsStr::new("ping"),
-                std::ffi::OsStr::new("-n"),
-                std::ffi::OsStr::new("20"),
-                std::ffi::OsStr::new("127.0.0.1"),
+                // Keep the fixture alive independently of ICMP permissions.
+                std::ffi::OsStr::new("powershell.exe"),
+                std::ffi::OsStr::new("-NoProfile"),
+                std::ffi::OsStr::new("-NonInteractive"),
+                std::ffi::OsStr::new("-Command"),
+                std::ffi::OsStr::new("Start-Sleep -Seconds 20"),
             ],
             &output,
         )
@@ -1886,12 +1886,12 @@ mod tests {
         let output = tempfile::tempfile().unwrap();
         let child = job::spawn_for_test(
             &[
-                std::ffi::OsStr::new("cmd.exe"),
-                std::ffi::OsStr::new("/c"),
-                std::ffi::OsStr::new("ping"),
-                std::ffi::OsStr::new("-n"),
-                std::ffi::OsStr::new("20"),
-                std::ffi::OsStr::new("127.0.0.1"),
+                // Keep the fixture alive independently of ICMP permissions.
+                std::ffi::OsStr::new("powershell.exe"),
+                std::ffi::OsStr::new("-NoProfile"),
+                std::ffi::OsStr::new("-NonInteractive"),
+                std::ffi::OsStr::new("-Command"),
+                std::ffi::OsStr::new("Start-Sleep -Seconds 20"),
             ],
             &output,
         )

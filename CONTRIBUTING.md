@@ -56,3 +56,9 @@ cargo fetch --locked --manifest-path rust/Cargo.toml
 
 - 测试 fixture 与单测中仅允许使用合成凭据（如 `00000000-0000-4000-8000-...`）和保留域名（`.example` / `.invalid`），严禁提交真实节点、运行数据或本机 `settings.yaml`。
 - 推送或发起 PR 前，请确认 `.\rust\check.ps1 -Suite Fast` 通过，并运行 `git diff --check` 确认无多余空白或行尾符问题。
+
+## 产品化贡献 / Product changes
+
+请参照[路线图](ROADMAP.md)和[测试指南](docs/TESTING.md)。涉及命令、默认值或风险提示时，请同步中英文文档，使用临时目录和合成数据，并说明回退步骤。
+
+See the [roadmap](docs/en/ROADMAP.md). Keep both languages in sync, test with synthetic inputs in temporary directories, and explain rollback. Never attach credentials, real settings or unredacted logs.

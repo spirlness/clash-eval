@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- 新增可选的 `init --interactive` 与本地脱敏 `diagnose`。初始化先校验再写入，已有不同内容的 .bak 时停止覆盖。
+- 增加 Linux x86_64 GNU 候选打包与双平台发布核验、双语安装和回退指南、反馈模板及路线图。正式支持以通过验收的发布资产为准。
+
 ## [2.0.1] - 2026-12-26
 
 - 修正维护锁冲突、回滚与恢复退出码。退役检查按指定根目录检查嵌套事务，无法确认状态时拒绝退役。

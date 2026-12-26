@@ -38,44 +38,22 @@ jobs:
           cargo build --locked --release --manifest-path rust/Cargo.toml
           ./rust/check.ps1 -Suite CI -Candidate rust/target/release/cnodes.exe -CandidateHash (Get-FileHash rust/target/release/cnodes.exe).Hash
       - name: Package candidate assets and build manifest
+        run: python .github/release_assets.py bundle windows rust/target/release/cnodes.exe
+      - name: Smoke test Windows package in a clean directory
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = "candidate-$env:GITHUB_RUN_ID"
-          $stage = Join-Path 'dist' 'stage'
-          New-Item -ItemType Directory -Force $stage | Out-Null
-          New-Item -ItemType Directory -Force (Join-Path $stage 'config') | Out-Null
-          New-Item -ItemType Directory -Force (Join-Path $stage 'docs') | Out-Null
-          New-Item -ItemType Directory -Force (Join-Path $stage 'rust') | Out-Null
-          Copy-Item -LiteralPath 'rust/target/release/cnodes.exe' -Destination (Join-Path $stage 'cnodes.exe')
-          Copy-Item -LiteralPath 'cnodes.cmd' -Destination (Join-Path $stage 'cnodes.cmd')
-          Copy-Item -LiteralPath 'start.cmd' -Destination (Join-Path $stage 'start.cmd')
-          Copy-Item -LiteralPath 'rust/start.ps1' -Destination (Join-Path $stage 'rust/start.ps1')
-          Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $stage 'LICENSE')
-          Copy-Item -LiteralPath 'CHANGELOG.md' -Destination (Join-Path $stage 'CHANGELOG.md')
-          Copy-Item -LiteralPath 'README.md' -Destination (Join-Path $stage 'README.md')
-          Copy-Item -LiteralPath 'docs/RUNBOOK.md' -Destination (Join-Path $stage 'docs/RUNBOOK.md')
-          Copy-Item -LiteralPath 'docs/SOURCES.md' -Destination (Join-Path $stage 'docs/SOURCES.md')
-          Copy-Item -LiteralPath 'config/settings.example.yaml' -Destination (Join-Path $stage 'config/settings.example.yaml')
-          Copy-Item -LiteralPath 'config/sources.txt' -Destination (Join-Path $stage 'config/sources.txt')
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/cnodes-$tag-windows-x86_64.zip" -Force
-          Copy-Item -LiteralPath 'rust/target/release/cnodes.exe' -Destination 'dist/cnodes.exe' -Force
-          $candidateSha = (Get-FileHash -LiteralPath 'rust/target/release/cnodes.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          $commit = (git rev-parse HEAD).Trim()
-          $manifest = [ordered]@{
-            schema_version = 1
-            commit = $commit
-            tag = $tag
-            workflow_run_id = $env:GITHUB_RUN_ID
-            candidate_sha256 = $candidateSha
-          }
-          $manifest | ConvertTo-Json | Set-Content -LiteralPath 'dist/build-manifest.json' -Encoding utf8
-          $sums = @()
-          foreach ($asset in @("dist/cnodes-$tag-windows-x86_64.zip", 'dist/cnodes.exe')) {
-            $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
-            $sums += "$hash  $(Split-Path -Leaf $asset)"
-          }
-          $sums | Set-Content -LiteralPath 'dist/SHA256SUMS.txt' -Encoding ascii
+          $PSNativeCommandUseErrorActionPreference = $true
+          Expand-Archive -LiteralPath (Get-Item dist/*.zip).FullName -DestinationPath clean
+          Set-Location clean
+          ./cnodes.cmd init --dry-run
+          if (Test-Path config/settings.yaml) { throw 'Preview wrote configuration' }
+          ./cnodes.cmd init
+          ./cnodes.cmd config validate --config config/settings.yaml
+          $diag = ./cnodes.cmd diagnose --json | ConvertFrom-Json
+          if ($diag.config_state -ne 'valid') { throw 'Invalid configuration' }
+          $plan = ./cnodes.cmd maintain --plan --json --publish none | ConvertFrom-Json
+          if ($plan.data.writes_pc -ne $false -or $plan.data.publishes_phone -ne $false -or $plan.data.conflicts.Count) { throw 'Unsafe plan' }
       - name: Upload candidate artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -86,6 +64,54 @@ jobs:
             dist/cnodes.exe
             dist/SHA256SUMS.txt
             dist/build-manifest.json
+
+  linux-candidate:
+    if: github.event_name == 'workflow_dispatch' && inputs.tag == ''
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --workspace --manifest-path rust/Cargo.toml
+      - run: cargo build --locked --release --manifest-path rust/Cargo.toml
+      - run: |
+          readelf -V rust/target/release/cnodes | grep -oE 'GLIBC_[0-9.]+' | sort -Vu
+          python3 .github/release_assets.py bundle linux rust/target/release/cnodes
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cnodes-linux-release
+          retention-days: 14
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+            dist/build-manifest.json
+
+  linux-smoke:
+    needs: linux-candidate
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: cnodes-linux-release
+      - name: Exercise the unpacked CLI without network access
+        run: |
+          test "$(id -u)" != 0
+          sha256sum --check SHA256SUMS.txt
+          mkdir clean
+          tar -xzf cnodes-*.tar.gz -C clean
+          cd clean
+          ./cnodes --help
+          ./cnodes init --dry-run
+          test ! -e config/settings.yaml
+          ./cnodes init
+          ./cnodes config validate --config config/settings.yaml
+          ./cnodes diagnose --json | jq -e '.config_state == "valid"'
+          ./cnodes maintain --plan --json --publish none | jq -e '.data.writes_pc == false and .data.publishes_phone == false and .data.conflicts == []'
 
   security:
     if: (github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
@@ -118,35 +144,47 @@ jobs:
           if ($tag -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\z') { throw 'Invalid release tag' }
           $commit = (git -C $env:GITHUB_WORKSPACE rev-parse --verify "refs/tags/${tag}^{commit}").Trim()
           if (!$commit) { throw 'Tag must point to a commit' }
-          $receiptRef = "refs/remotes/origin/release-receipts"
-          git -C $env:GITHUB_WORKSPACE fetch --depth=1 origin "+refs/heads/release-receipts:$receiptRef"
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot fetch release-receipts branch' }
-          $receiptJson = git -C $env:GITHUB_WORKSPACE show "${receiptRef}:live-$commit.json" 2>$null
+          $receiptJson = gh api -H "Accept: application/vnd.github.raw+json" "repos/$env:GITHUB_REPOSITORY/contents/live-$commit.json?ref=release-receipts" 2>$null
           if ($LASTEXITCODE -ne 0 -or -not $receiptJson) { throw "Missing live acceptance receipt live-$commit.json on release-receipts branch" }
           $receipt = $receiptJson | ConvertFrom-Json
           if ($receipt.accepted -isnot [bool] -or !$receipt.accepted -or $receipt.commit -ne $commit -or "$($receipt.workflow_run_id)" -notmatch '^[1-9][0-9]*$') { throw 'Invalid live acceptance receipt' }
           foreach ($key in 'baseline_nonempty','no_count_loss','stable_nodes_retained','stable_regions_retained','stable_exits_retained','under_420_seconds') {
             if ($receipt.gates.$key -isnot [bool] -or !$receipt.gates.$key) { throw "Missing or failed Live gate $key" }
           }
+          $id = "$($receipt.workflow_run_id)"
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$id" | ConvertFrom-Json
+          if ($LASTEXITCODE -or $run.head_sha -ne $commit -or $run.conclusion -ne 'success' -or $run.event -ne 'workflow_dispatch' -or $run.path -ne '.github/workflows/release.yml') { throw 'Invalid candidate run' }
+          $checks = gh api "repos/$env:GITHUB_REPOSITORY/actions/workflows/rust.yml/runs?head_sha=$commit&status=success&per_page=50" | ConvertFrom-Json
+          if ($LASTEXITCODE -or !($checks.workflow_runs | Where-Object { $_.head_sha -eq $commit -and $_.event -in 'push','workflow_dispatch' })) { throw 'Missing successful Rust checks for this commit' }
+          $receiptJson | Set-Content windows.json -Encoding utf8
+          gh api -H "Accept: application/vnd.github.raw+json" "repos/$env:GITHUB_REPOSITORY/contents/linux-$commit.json?ref=release-receipts" | Set-Content linux.json -Encoding utf8
+          if ($LASTEXITCODE) { throw 'Missing Linux acceptance' }
+          gh run download $id --repo $env:GITHUB_REPOSITORY --name cnodes-linux-release --dir linux
+          if ($LASTEXITCODE) { throw 'Linux download failed' }
           gh run download $receipt.workflow_run_id --repo $env:GITHUB_REPOSITORY --name cnodes-windows-release --dir dist
           if ($LASTEXITCODE -ne 0) { throw 'Artifact download failed' }
-          $manifest = Get-Content -Raw dist/build-manifest.json | ConvertFrom-Json
-          if ($manifest.workflow_run_id -ne $receipt.workflow_run_id -or $manifest.commit -ne $commit -or $manifest.candidate_sha256 -ne $receipt.candidate_sha256) { throw 'Build manifest identity mismatch' }
-          $exeHash = (Get-FileHash -LiteralPath 'dist/cnodes.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($exeHash -ne $receipt.candidate_sha256) { throw 'EXE SHA-256 does not match Live-tested binary' }
-          New-Item -ItemType Directory -Force 'unpacked' | Out-Null
-          $srcZip = Get-ChildItem 'dist/cnodes-*-windows-x86_64.zip' | Select-Object -First 1
-          Expand-Archive -LiteralPath $srcZip.FullName -DestinationPath 'unpacked' -Force
-          $innerHash = (Get-FileHash -LiteralPath 'unpacked/cnodes.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($innerHash -ne $exeHash) { throw 'Archive EXE does not match standalone EXE' }
-          Copy-Item -LiteralPath 'unpacked/cnodes.exe' -Destination (Join-Path 'dist' 'cnodes.exe') -Force
+          python "$env:GITHUB_WORKSPACE/.github/release_assets.py" verify $id $commit
+          if ($LASTEXITCODE) { throw 'Candidate verification failed' }
+          $srcZip = Get-Item "dist/cnodes-candidate-$id-windows-x86_64.zip"
+          $linuxName = "cnodes-$tag-linux-x86_64.tar.gz"
+          Copy-Item "linux/cnodes-candidate-$id-linux-x86_64.tar.gz" "dist/$linuxName"
           $zipName = "cnodes-$tag-windows-x86_64.zip"
           Copy-Item -LiteralPath $srcZip.FullName -Destination (Join-Path 'dist' $zipName) -Force
           $sums = @()
-          foreach ($file in @((Join-Path 'dist' $zipName), 'dist/cnodes.exe')) {
+          $assets = @("dist/$zipName", "dist/$linuxName", "dist/cnodes.exe")
+          foreach ($file in $assets) {
             $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
             $sums += "$hash  $(Split-Path -Leaf $file)"
           }
           $sums | Set-Content -LiteralPath 'dist/SHA256SUMS.txt' -Encoding ascii
-          gh release create $tag (Join-Path 'dist' $zipName) 'dist/cnodes.exe' 'dist/SHA256SUMS.txt' --repo $env:GITHUB_REPOSITORY --verify-tag --title $tag --generate-notes
-          if ($LASTEXITCODE -ne 0) { throw 'Release creation failed' }
+          $assets += 'dist/SHA256SUMS.txt'
+          gh release create $tag @assets --draft --repo $env:GITHUB_REPOSITORY --verify-tag --title $tag --generate-notes
+          if ($LASTEXITCODE) { throw 'Draft creation failed' }
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --dir readback
+          if ($LASTEXITCODE) { throw 'Draft readback failed' }
+          foreach ($file in $assets) {
+            $copy = Join-Path readback (Split-Path -Leaf $file)
+            if ((Get-FileHash $file).Hash -ne (Get-FileHash $copy).Hash) { throw 'Draft asset mismatch' }
+          }
+          gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false
+          if ($LASTEXITCODE) { throw 'Publication failed' }

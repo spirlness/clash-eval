@@ -1,0 +1,29 @@
+name: 缺陷报告 / Bug report
+description: 使用合成数据说明如何复现 / Reproduce with synthetic data
+body:
+  - type: markdown
+    attributes:
+      value: 请勿粘贴配置、日志、二维码、订阅地址、令牌或节点。Never post settings, logs, QR codes, subscription URLs, tokens or nodes.
+  - type: input
+    id: environment
+    attributes:
+      label: 版本、平台与架构 / Version, OS and architecture
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 最小复现 / Minimal steps
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 预期及实际行为 / Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostic
+    attributes:
+      label: 已人工复核的脱敏摘要 / Reviewed diagnose summary
+      render: json
