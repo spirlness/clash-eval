@@ -326,3 +326,88 @@ fn serve_enforces_token_auth_and_handles_concurrent_requests() {
         .unwrap();
     assert!(status_out.status.success());
 }
+
+#[test]
+fn lan_serve_migrates_empty_token_once_and_rejects_old_urls() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("output/shadowrocket");
+    std::fs::create_dir_all(&output).unwrap();
+    std::fs::write(
+        output.join("shadowrocket-sub.txt"),
+        "c3M6Ly9maXh0dXJlLmV4YW1wbGU=\n",
+    )
+    .unwrap();
+    std::fs::write(
+        output.join("clash.yaml"),
+        "proxies: []
+",
+    )
+    .unwrap();
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config = config_dir.join("settings.yaml");
+    let port = free_port();
+    std::fs::write(
+        &config,
+        format!(
+            "phone:
+  port: {port}
+  host: 127.0.0.1
+  token: ''
+paths:
+  output: {}
+",
+            output.display()
+        ),
+    )
+    .unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_cnodes"))
+        .env("CNODES_ROOT", dir.path())
+        .env_remove("CNODES_CONFIG")
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "serve",
+            "--port",
+            &port.to_string(),
+            "--bind",
+            "0.0.0.0",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut guard = ChildGuard(child);
+    wait_until_listening(port);
+    assert!(http_get(port, "/shadowrocket-sub.txt").starts_with("HTTP/1.1 401"));
+    let token = std::fs::read_to_string(output.join(".cnodes-token")).unwrap();
+    assert!(http_get(port, &format!("/{token}/shadowrocket-sub.txt")).starts_with("HTTP/1.1 200"));
+    assert!(std::fs::read_to_string(&config)
+        .unwrap()
+        .contains("token: auto"));
+    assert!(config_dir.join("settings.yaml.pre-token.bak").is_file());
+    guard.0.kill().ok();
+    let _ = guard.0.wait();
+    let child2 = Command::new(env!("CARGO_BIN_EXE_cnodes"))
+        .env("CNODES_ROOT", dir.path())
+        .env_remove("CNODES_CONFIG")
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "serve",
+            "--port",
+            &port.to_string(),
+            "--bind",
+            "127.0.0.1",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _guard2 = ChildGuard(child2);
+    wait_until_listening(port);
+    assert_eq!(
+        std::fs::read_to_string(output.join(".cnodes-token")).unwrap(),
+        token
+    );
+}

@@ -1,6 +1,7 @@
 # 本机配置含密钥
 config/settings.yaml
 config/settings.yaml.bak
+*.pre-token.bak
 config/settings.yaml.tmp
 .cnodes-token
 

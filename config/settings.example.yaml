@@ -104,7 +104,7 @@ pc:
 phone:
   port: 59192
   host: auto
-  token: ''
+  token: auto
   max_per_region: 2
   regions:
   - HK

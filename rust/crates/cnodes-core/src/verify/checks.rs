@@ -244,4 +244,36 @@ mod tests {
         assert_eq!(attempts, 1);
         assert_eq!(checks, 2);
     }
+    #[test]
+    fn site_checks_overlap_and_preserve_order() {
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+        let sites = [
+            ("gstatic", "a"),
+            ("google", "b"),
+            ("cf", "c"),
+            ("github", "d"),
+        ];
+        for count in [3, 4] {
+            let entered = Mutex::new(0);
+            let ready = Condvar::new();
+            let results = run_checks(&sites[..count], |_| {
+                let mut active = entered.lock().unwrap();
+                *active += 1;
+                ready.notify_all();
+                let (n, _) = ready
+                    .wait_timeout_while(active, Duration::from_secs(3), |n| *n < count)
+                    .unwrap();
+                if *n != count {
+                    return Err("serial execution".into());
+                }
+                Ok(204)
+            });
+            assert!(results.values().all(|v| v[0] == 204));
+            assert!(results
+                .keys()
+                .map(String::as_str)
+                .eq(sites[..count].iter().map(|s| s.0)));
+        }
+    }
 }

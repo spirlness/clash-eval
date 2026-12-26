@@ -15,6 +15,11 @@ class FixtureCore {
     static string eventFile;
     static int active;
     static int requestDelay;
+    // Dedicated one-node overlap probe. No response until all distinct sites arrive.
+    static readonly HashSet<string> Sites = new HashSet<string>();
+    static readonly ManualResetEvent SitesReady = new ManualResetEvent(false);
+    static readonly int RequiredSites = int.Parse(Environment.GetEnvironmentVariable("CNODES_FIXTURE_SITES") ?? "0");
+
     static int delayCalls;
     static int slowFirst;
     static bool failSwitch;
@@ -108,6 +113,11 @@ class FixtureCore {
                                  (secondary ? "secondary"+(lane=="1"?"":lane) : handshake ? "handshake" : "primary") + ".tsv");
         File.WriteAllText(Path.ChangeExtension(eventFile, ".pid"), Process.GetCurrentProcess().Id.ToString());
         Event("pid", Process.GetCurrentProcess().Id.ToString(), controllerPort.ToString(), mixedPort.ToString());
+        // Blocking fixture handlers must not wait for CLR pool growth on a two-core runner.
+        int workers, io;
+        ThreadPool.GetMinThreads(out workers, out io);
+        if (!ThreadPool.SetMinThreads(Math.Max(workers, 48), io))
+            throw new InvalidOperationException("Cannot provision fixture worker threads");
         var mixed = Start(mixedPort);
         var controller = Start(controllerPort);
         new Thread(() => Accept(mixed, Proxy)) { IsBackground = true }.Start();
@@ -226,6 +236,15 @@ class FixtureCore {
                 cur++;
                 NodeActive[target] = cur;
                 Event("begin", target, line.Split(' ')[1], cur.ToString(), user);
+            }
+            if (RequiredSites > 0) {
+                lock (Gate) {
+                    Sites.Add(line.Split(' ')[1]);
+                    if (Sites.Count == RequiredSites) SitesReady.Set();
+                }
+                if (!SitesReady.WaitOne(3000)) {
+                    lock (Gate) Event("overlap-timeout", target);
+                }
             }
             if (Environment.GetEnvironmentVariable("CNODES_TIMEOUT_BURST") == "1") {
                 lock (Gate) Event("stall", target);

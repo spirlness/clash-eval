@@ -11,7 +11,7 @@ const samples=Number(process.env.CNODES_SAMPLES||8);
 assert(Number.isInteger(samples)&&samples>1&&samples<=1000);
 const fixture = path.join(root, 'fixture-core.exe');
 const oldExe = process.env.CNODES_BASELINE;
-const newExe = path.join(root, process.env.CNODES_PROFILE || 'debug', 'cnodes.exe');
+const newExe = process.env.CNODES_REPLAY_EXE || path.join(root, process.env.CNODES_PROFILE || 'debug', 'cnodes.exe');
 const dir = fs.mkdtempSync(path.join(root, 'fixture-'));
 // Numeric fixture shared with ops.rs. UDP profiles run only in FixtureCore, never resolve public DNS.
 const nodes = Array.from({ length: samples }, (_, i) => ({
@@ -209,7 +209,7 @@ async function exercise(label, exe, stage, extra = {}) {
     temp_core:{port,mixed_port,switch_wait_ms:extra.wait??300,...(extra.routingMode?{routing_mode:extra.routingMode}:{})},
     network:{control_target:'127.0.0.1:1',control_min_ms:0,...(extra.alreadyOff?{bypass_mode:'auto'}:{})},
   }));
-  const env = {...process.env,CNODES_ROOT:runDir,CNODES_FIXTURE_DIR:runDir,CNODES_MEASURE:extra.interrupt?'0':'1',...extra.env};
+  const env = {...process.env,CNODES_ROOT:runDir,CNODES_FIXTURE_DIR:runDir,CNODES_FIXTURE_SITES:"0",CNODES_MEASURE:extra.interrupt?'0':'1',...extra.env};
   const args = ['--config',cfgFile,stage,'--run',runDir];
   if (stage === 'scan') args.push('--all','--no-sub');
   if (extra.diagnostics) args.push('--diagnostics');
@@ -379,7 +379,15 @@ async function exercise(label, exe, stage, extra = {}) {
     assert.equal(metrics.working_lanes,extra.width-failures);
   }
   const sameNodePeak = Math.max(...requests.map(row=>+row[3]));
-  if(stage==='verify') assert.equal(sameNodePeak, extra.diagnostics ? 4 : 3);
+  if (stage === 'verify') {
+    const width = extra.diagnostics ? 4 : 3;
+    assert(sameNodePeak <= width, label);
+    if (extra.overlapProbe) {
+      assert(!rows.some(row => row[0] === 'overlap-timeout'), label);
+      assert.equal(new Set(requests.map(row => row[2])).size, width, label);
+      assert.equal(sameNodePeak, width, label);
+    }
+  }
   const peakMiB=Number(fs.readFileSync(path.join(runDir,'peak.txt'),'utf8'))/1048576;
   assert(peakMiB>0);
   const timing = process.argv.includes('--scan-schedule')
@@ -754,7 +762,18 @@ async function directAutoFallback() {
   console.log(JSON.stringify({label:'direct-forced-reject',exit,restored:tun}));
 }
 
+async function checkSiteOverlap() {
+  for (const diagnostics of [false, true]) {
+    const width = diagnostics ? 4 : 3;
+    await exercise('site-overlap-' + width, newExe, 'verify', {
+      count: 1, routingMode: 'direct', expectRouting: 'direct', diagnostics, overlapProbe: true,
+      env: {CNODES_FIXTURE_SITES: String(width), CNODES_FIXTURE_DELAY: '0'},
+    });
+  }
+}
+
 async function directScenarios() {
+  await checkSiteOverlap();
   tun=false;
   try {
     for (const stage of ['scan','verify']) {
@@ -832,6 +851,7 @@ const SMOKE_SHARDS = {
   let passed=false;
   await listen(controller);
   try {
+    if (process.argv.includes('--site-overlap')) { await checkSiteOverlap(); passed=true; return; }
     if (process.argv.includes('--direct')) { await directScenarios(); passed=true; return; }
     const smokeShard = parseFlagValue('--smoke-shard');
     if (smokeShard !== null) {

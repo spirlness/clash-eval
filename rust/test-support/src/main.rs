@@ -35,7 +35,7 @@ enum Command {
     },
     /// Run isolated Windows acceptance. Temporarily switches workstation TUN.
     #[cfg(windows)]
-    Live(live::Args),
+    Live(Box<live::Args>),
 }
 
 fn run(command: Command) -> Result<bool> {
@@ -57,7 +57,7 @@ fn run(command: Command) -> Result<bool> {
             Ok(true)
         }
         #[cfg(windows)]
-        Command::Live(args) => live::run(args),
+        Command::Live(args) => live::run(*args),
     }
 }
 

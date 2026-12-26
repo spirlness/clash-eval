@@ -201,11 +201,109 @@ pub fn resolve_phone_token_in(
     Ok(Some(raw))
 }
 
+/// Called only after binding the requested socket, before accepting any requests.
+pub(crate) fn migrate_anonymous(
+    old: &crate::types::Config,
+    effective: &crate::types::Config,
+    root: &Path,
+    args: &crate::types::ServeArgs,
+    token: &str,
+) -> Result<()> {
+    use crate::util::{load_yaml, write_synced, yaml_text};
+    // Never write a temporary --dir/--port override back to settings.
+    let _ = args;
+    let source = old.source.as_ref();
+    let mut update = None;
+    if let Some(path) = source {
+        let path = path.canonicalize()?;
+        anyhow::ensure!(
+            !path.starts_with(root.canonicalize()?),
+            "配置不能放在订阅目录内"
+        );
+        let original = fs::read(&path)?;
+        let mut doc = load_yaml(&path)?;
+        anyhow::ensure!(
+            crate::config::deep_merge(&crate::config::defaults(), &doc) == old.data,
+            "服务配置已改变，请重新启动"
+        );
+        let mut backup = path.as_os_str().to_owned();
+        backup.push(".pre-token.bak");
+        let backup = PathBuf::from(backup);
+        if !backup.try_exists()? {
+            let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("配置目录无效")?)?;
+            tmp.write_all(&original)?;
+            tmp.as_file().sync_all()?;
+            tmp.persist_noclobber(&backup)?;
+        }
+        anyhow::ensure!(
+            fs::read(&backup)? == original,
+            "已有不同的令牌迁移备份，请核对配置"
+        );
+        doc["phone"]["token"] = "auto".into();
+        update = Some((path, original, yaml_text(&doc)?));
+    }
+    // Retrying after interruption reuses the same token and the original backup.
+    crate::build_phone::refresh_subscription(effective, root, token)?;
+    if let Some((path, original, updated)) = update {
+        anyhow::ensure!(fs::read(&path)? == original, "迁移时配置已改变");
+        write_synced(&path, updated.as_bytes())?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config;
     use crate::types::Config;
+
+    #[test]
+    fn migration_backs_up_and_refreshes_active_subscription() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("phone");
+        fs::create_dir(&root)?;
+        let path = temp.path().join("settings.yaml");
+        let doc = "phone:\n  token: ''\n  host: 127.0.0.1\n";
+        fs::write(&path, doc)?;
+        let old = config::load(Some(&path))?;
+        let mut effective = old.clone();
+        effective.data["phone"]["token"] = "auto".into();
+        let tok = resolve_phone_token_in(&effective, &root, true)?.unwrap();
+        let args = crate::types::ServeArgs::default();
+        let sub = root.join("shadowrocket-sub.txt");
+        fs::write(&sub, "!bad")?;
+        assert!(migrate_anonymous(&old, &effective, &root, &args, &tok).is_err());
+        assert_eq!(fs::read_to_string(&path)?, doc);
+        assert_eq!(active_dir(&root)?, root);
+        use base64::Engine;
+        fs::write(
+            &sub,
+            base64::engine::general_purpose::STANDARD.encode("ss://fixture.invalid"),
+        )?;
+        fs::write(root.join("clash.yaml"), "proxies: []")?;
+        migrate_anonymous(&old, &effective, &root, &args, &tok)?;
+        let loaded = config::load(Some(&path))?;
+        assert_eq!(loaded.get_str("phone.token", ""), "auto");
+        assert_eq!(
+            fs::read_to_string(temp.path().join("settings.yaml.pre-token.bak"))?,
+            doc
+        );
+        assert_eq!(
+            resolve_phone_token_in(&loaded, &root, true)?.as_deref(),
+            Some(tok.as_str())
+        );
+        let dir = active_dir(&root)?;
+        let url = crate::build_phone::sub_url_with_token(&loaded, Some(&tok));
+        assert!(fs::read_to_string(dir.join("index.html"))?.contains(&url));
+        let expected = crate::build_phone::qr_png(&url)?;
+        assert_eq!(fs::read(dir.join("00-subscription.png"))?, expected);
+        let mut zip = zip::ZipArchive::new(fs::File::open(dir.join("shadowrocket-qr.zip"))?)?;
+        let mut png = Vec::new();
+        std::io::Read::read_to_end(&mut zip.by_name("00-subscription.png")?, &mut png)?;
+        assert_eq!(png, expected);
+        assert_eq!(fs::read_to_string(dir.join("clash.yaml"))?, "proxies: []");
+        Ok(())
+    }
 
     #[test]
     fn token_is_one_url_safe_path_segment() {

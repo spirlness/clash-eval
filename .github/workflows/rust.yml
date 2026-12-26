@@ -2,17 +2,7 @@ name: Rust checks
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - 'docs/**'
-      - '*.md'
-      - '.agents/**'
-      - 'LICENSE'
   pull_request:
-    paths-ignore:
-      - 'docs/**'
-      - '*.md'
-      - '.agents/**'
-      - 'LICENSE'
   workflow_dispatch:
 permissions:
   contents: read
@@ -141,3 +131,30 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --manifest-path rust/Cargo.toml -- -D warnings
       - name: Test Rust workspace on Linux
         run: cargo test --locked --workspace --manifest-path rust/Cargo.toml
+
+  msrv:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - run: cargo check --locked --workspace --all-targets --manifest-path rust/Cargo.toml
+      - run: cargo build --locked --bin cnodes --manifest-path rust/Cargo.toml
+
+  required:
+    name: Required checks
+    needs: [windows-build-test, windows-replay, linux-check, msrv]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Reject failed, cancelled or skipped prerequisites
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -e 'length == 4 and all(.[]; .result == "success")' <<< "$RESULTS"

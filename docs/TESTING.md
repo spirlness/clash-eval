@@ -1,6 +1,6 @@
 # 测试与开发
 
-在 Windows PowerShell 7 中从仓库根运行。依赖 Rust 1.88 或更新版本、rustfmt、Clippy。
+在 Windows PowerShell 7 中从仓库根运行。依赖 Rust 1.89 或更新版本、rustfmt、Clippy。
 离线验收、样本冻结和 Live 由 [cnodes-test-support](../rust/test-support/Cargo.toml) 提供，所有套件均无需 Python。默认生产构建不包含此工具。
 除 Fast 外，各套件的隔离回放还使用 Node.js 22 或更新版本及 Windows .NET Framework 4 的 csc.exe。
 所有 Cargo 命令读取仓库中的锁文件。测试脚本临时隔离本机 CNODES_CONFIG、CNODES_ROOT 和编译目录设置，退出时恢复。
@@ -28,7 +28,7 @@ cargo test --locked --manifest-path rust\Cargo.toml -p cnodes-core checkpoint_in
 | Bench | Fast、独立 release 构建和指定基线的三轮交替对照 |
 | Live | 包含 Full，另用独立的基线程序和已冻结的出口样本执行实网对照，会短暂切换并恢复工作站 TUN |
 
-Fast、Offline、Bench 强制 Cargo 离线，依赖必须事先缓存。CI 允许下载构建依赖，测试仅使用回环服务；Windows CI 拆分为 `windows-build-test` 与三个并行 `windows-replay` 分片（`transactions`、`pool`、`direct-core`），并通过 `paths-ignore` 跳过纯文档与元数据变更。本地 `Offline`/`Full`/`Bench`/`Live` 默认使用 `candidate/release`。Full 与 Live 使用默认安装位置的 mihomo 和 coretest/Country.mmdb，后者可以用 CNODES_TEST_COUNTRY_MMDB 指定。
+Fast、Offline、Bench 强制 Cargo 离线，依赖必须事先缓存。CI 允许下载构建依赖，测试仅使用回环服务；Windows CI 拆分为 `windows-build-test` 与三个并行 `windows-replay` 分片（`transactions`、`pool`、`direct-core`），包括文档 PR 在内的所有 PR 均生成 Required checks 汇总结果。本地 `Offline`/`Full`/`Bench`/`Live` 默认使用 `candidate/release`。Full 与 Live 使用默认安装位置的 mihomo 和 coretest/Country.mmdb，后者可以用 CNODES_TEST_COUNTRY_MMDB 指定。
 直接执行 `cargo test --locked --workspace --manifest-path rust\Cargo.toml` 可运行全部可移植测试。仅 `Full` / `Live` 会通过 `--ignored` 显式运行上述本机内核测试。脚本每步检查退出码。只有全部通过时才可把构建标为已验证。
 
 ## 故障回归与计时
@@ -165,7 +165,7 @@ cargo run --locked --manifest-path rust/Cargo.toml -p cnodes-test-support -- liv
 
 ### 实测口径
 
-- A 为优化之前的双内核版本，B 为待验收版本。记录 SHA-256。B 执行一条完整的 daily 维护并包含正式电脑复核。保持 77 个源、6,144 份扫描预算、两轮电脑复核及原必需站点规则。使用全新目录、独立的电脑实例、手机发布目录和文件副本。保留 TUN 的真实切换、读回及恢复检查，严禁将热加载或写入发往线上。不能用预览耗时加复核时间替代整轮实测。
+- A 为优化之前的双内核版本，B 为待验收版本。记录 SHA-256。B 执行一条完整的 daily 维护并包含正式电脑复核。冻结当前源清单的 SHA-256 和实际条数，保持 6,144 份扫描预算、两轮电脑复核及原必需站点规则。使用全新目录、独立的电脑实例、手机发布目录和文件副本。保留 TUN 的真实切换、读回及恢复检查，严禁将热加载或写入发往线上。不能用预览耗时加复核时间替代整轮实测。
 - 进程启动到退出的实测墙钟时间及 summary.json 时长都必须小于 420 秒。两者相差达到 5 秒拒收。包含下载失败和重试、手机发布、电脑热加载、剔除以及事务提交。四次额外质量复测不属于日常任务计时。
 - 从日常送验样本去掉 HTTPS 结果字段，使用固定随机种子 20261213 打乱，按地区各取一份后补到 30 份。抽样不看通过与否。按 A、B、B、A 复测，所有输入必须逐字节相同，按不含名称和元数据的连接配置识别节点。每次结果必须与 gstatic 204、google 204、cf 200 同时匹配的判断一致。
 - A 两轮都成功的连接必须在 B 至少成功一次。A 两轮都覆盖的已知地区必须至少出现一次，B 的两轮合计成功次数不得低于 A。基线没有稳定连接或地区则拒收。地区取自冻结的扫描结果，衡量的是相应配置是否通过 HTTPS，不能据此证明出口 IP 始终不变。
