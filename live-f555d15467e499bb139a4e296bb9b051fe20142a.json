@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "commit": "f555d15467e499bb139a4e296bb9b051fe20142a",
+  "candidate_sha256": "325546c3c511a57c671dc08ca7d427df915fb1a70fe959b040ded9b8f7c23744",
+  "workflow_run_id": "51914188451",
+  "gates": {
+    "baseline_nonempty": true,
+    "no_count_loss": true,
+    "stable_nodes_retained": true,
+    "stable_regions_retained": true,
+    "stable_exits_retained": true,
+    "under_420_seconds": true
+  },
+  "seconds": 139.535,
+  "exit_fixture_sha256": "5d984acb45df1bb91a9ee81cb785aef742d583f275ede3c22eef70c5a1c490d3",
+  "accepted": true
+}
