@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag matching the selected commit (e.g. v1.0.1) to publish; leave empty for dry-run artifact build'
+        description: 'Existing release tag pointing to a tested commit; leave empty to build a candidate'
         required: false
         default: ''
         type: string
@@ -16,34 +16,14 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  release-windows:
+  build-candidate:
+    if: github.event_name == 'workflow_dispatch' && inputs.tag == ''
     runs-on: windows-latest
     timeout-minutes: 40
-    outputs:
-      tag: ${{ steps.identity.outputs.tag }}
-      commit: ${{ steps.identity.outputs.commit }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - name: Validate release identity
-        id: identity
-        shell: pwsh
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = if ($env:GITHUB_EVENT_NAME -eq 'push') { $env:GITHUB_REF_NAME } else { $env:INPUT_TAG }
-          $commit = git rev-parse --verify HEAD
-          if ($LASTEXITCODE -ne 0 -or !$commit) { throw 'Missing HEAD' }
-          if ($tag) {
-            if ($tag -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:[+][0-9A-Za-z.-]+)?\z') { throw 'Invalid release tag' }
-            $target = git rev-parse --verify "refs/tags/${tag}^{commit}"
-            if ($LASTEXITCODE -ne 0 -or $target -ne $commit) { throw 'Tag must already point to the checked-out commit' }
-          }
-          "tag=$tag" >> $env:GITHUB_OUTPUT
-          "commit=$commit" >> $env:GITHUB_OUTPUT
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -52,16 +32,16 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "rust -> target"
-      - name: Run pre-release CI checks and build release binary
+      - name: Build release binary and run full offline verification
         shell: pwsh
-        run: ./rust/check.ps1 -Suite CI -BuildProfile Release
-      - name: Package release assets and checksums
+        run: |
+          cargo build --locked --release --manifest-path rust/Cargo.toml
+          ./rust/check.ps1 -Suite CI -Candidate rust/target/release/cnodes.exe -CandidateHash (Get-FileHash rust/target/release/cnodes.exe).Hash
+      - name: Package candidate assets and build manifest
         shell: pwsh
-        env:
-          RELEASE_TAG: ${{ steps.identity.outputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { "dryrun-$env:GITHUB_RUN_NUMBER" }
+          $tag = "candidate-$env:GITHUB_RUN_ID"
           $stage = Join-Path 'dist' 'stage'
           New-Item -ItemType Directory -Force $stage | Out-Null
           New-Item -ItemType Directory -Force (Join-Path $stage 'config') | Out-Null
@@ -78,29 +58,25 @@ jobs:
           Copy-Item -LiteralPath 'docs/SOURCES.md' -Destination (Join-Path $stage 'docs/SOURCES.md')
           Copy-Item -LiteralPath 'config/settings.example.yaml' -Destination (Join-Path $stage 'config/settings.example.yaml')
           Copy-Item -LiteralPath 'config/sources.txt' -Destination (Join-Path $stage 'config/sources.txt')
-          $zipPath = "dist/cnodes-$tag-windows-x86_64.zip"
-          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/cnodes-$tag-windows-x86_64.zip" -Force
           Copy-Item -LiteralPath 'rust/target/release/cnodes.exe' -Destination 'dist/cnodes.exe' -Force
-          $sums = @()
-          foreach ($asset in @($zipPath, 'dist/cnodes.exe')) {
-            $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
-            $name = Split-Path -Leaf $asset
-            $sums += "$hash  $name"
-          }
-          $sums | Set-Content -LiteralPath 'dist/SHA256SUMS.txt' -Encoding ascii
           $candidateSha = (Get-FileHash -LiteralPath 'rust/target/release/cnodes.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          $commit = (git rev-parse HEAD).Trim()
           $manifest = [ordered]@{
             schema_version = 1
             commit = $commit
             tag = $tag
             workflow_run_id = $env:GITHUB_RUN_ID
-            workflow_run_attempt = $env:GITHUB_RUN_ATTEMPT
             candidate_sha256 = $candidateSha
           }
           $manifest | ConvertTo-Json | Set-Content -LiteralPath 'dist/build-manifest.json' -Encoding utf8
-          Remove-Item -LiteralPath $stage -Recurse -Force
-          @('## Release Artifacts', '', "- **Tag**: ``$tag``", '', '```text') + $sums + @('```') | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
-      - name: Upload release artifacts
+          $sums = @()
+          foreach ($asset in @("dist/cnodes-$tag-windows-x86_64.zip", 'dist/cnodes.exe')) {
+            $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sums += "$hash  $(Split-Path -Leaf $asset)"
+          }
+          $sums | Set-Content -LiteralPath 'dist/SHA256SUMS.txt' -Encoding ascii
+      - name: Upload candidate artifacts
         uses: actions/upload-artifact@v7
         with:
           name: cnodes-windows-release
@@ -112,8 +88,7 @@ jobs:
             dist/build-manifest.json
 
   publish:
-    needs: release-windows
-    if: needs.release-windows.outputs.tag != ''
+    if: (github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     permissions:
       actions: read
       contents: write
@@ -122,38 +97,46 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: refs/tags/${{ needs.release-windows.outputs.tag }}
+          fetch-depth: 0
           persist-credentials: false
-      - name: Verify tag again and publish without overwriting assets
+      - name: Publish the exact Live-accepted artifact without rebuilding
         shell: pwsh
         working-directory: ${{ runner.temp }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ needs.release-windows.outputs.tag }}
-          BUILD_COMMIT: ${{ needs.release-windows.outputs.commit }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $target = git -C $env:GITHUB_WORKSPACE rev-parse --verify HEAD
-          if ($LASTEXITCODE -ne 0 -or $target -ne $env:BUILD_COMMIT) { throw 'Release tag changed after build' }
-          gh run download $env:GITHUB_RUN_ID --repo $env:GITHUB_REPOSITORY --name cnodes-windows-release --dir dist
-          if ($LASTEXITCODE -ne 0) { throw 'Release artifact download failed' }
-          $commit = $env:BUILD_COMMIT
+          $tag = if ($env:GITHUB_EVENT_NAME -eq 'push') { $env:GITHUB_REF_NAME } else { $env:INPUT_TAG }
+          if ($tag -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\z') { throw 'Invalid release tag' }
+          $commit = (git -C $env:GITHUB_WORKSPACE rev-parse --verify "refs/tags/${tag}^{commit}").Trim()
+          if (!$commit) { throw 'Tag must point to a commit' }
           $receiptRef = "refs/remotes/origin/release-receipts"
           git -C $env:GITHUB_WORKSPACE fetch --depth=1 origin "+refs/heads/release-receipts:$receiptRef"
           if ($LASTEXITCODE -ne 0) { throw 'Cannot fetch release-receipts branch' }
           $receiptJson = git -C $env:GITHUB_WORKSPACE show "${receiptRef}:live-$commit.json" 2>$null
           if ($LASTEXITCODE -ne 0 -or -not $receiptJson) { throw "Missing live acceptance receipt live-$commit.json on release-receipts branch" }
           $receipt = $receiptJson | ConvertFrom-Json
+          if ($receipt.accepted -ne $true -or $receipt.commit -ne $commit -or !$receipt.workflow_run_id) { throw 'Invalid live acceptance receipt' }
+          gh run download $receipt.workflow_run_id --repo $env:GITHUB_REPOSITORY --name cnodes-windows-release --dir dist
+          if ($LASTEXITCODE -ne 0) { throw 'Artifact download failed' }
           $manifest = Get-Content -Raw dist/build-manifest.json | ConvertFrom-Json
-          if ($manifest.commit -ne $env:BUILD_COMMIT -or $manifest.workflow_run_id -ne $env:GITHUB_RUN_ID) { throw 'Build manifest identity mismatch' }
-          if ($receipt.accepted -ne $true -or $receipt.commit -ne $commit -or $receipt.candidate_sha256 -ne $manifest.candidate_sha256) {
-            throw 'Live acceptance receipt does not match the exact commit and release binary SHA-256'
-          }
-          $tag = $env:RELEASE_TAG
-          $zip = "dist/cnodes-$tag-windows-x86_64.zip"
-          foreach ($file in @($zip, 'dist/cnodes.exe')) {
+          if ($manifest.commit -ne $commit -or $manifest.candidate_sha256 -ne $receipt.candidate_sha256) { throw 'Build manifest identity mismatch' }
+          $exeHash = (Get-FileHash -LiteralPath 'dist/cnodes.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($exeHash -ne $receipt.candidate_sha256) { throw 'EXE SHA-256 does not match Live-tested binary' }
+          New-Item -ItemType Directory -Force 'unpacked' | Out-Null
+          $srcZip = Get-ChildItem 'dist/cnodes-*-windows-x86_64.zip' | Select-Object -First 1
+          Expand-Archive -LiteralPath $srcZip.FullName -DestinationPath 'unpacked' -Force
+          $innerHash = (Get-FileHash -LiteralPath 'unpacked/cnodes.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($innerHash -ne $exeHash) { throw 'Archive EXE does not match standalone EXE' }
+          Copy-Item -LiteralPath 'unpacked/cnodes.exe' -Destination (Join-Path 'dist' 'cnodes.exe') -Force
+          $zipName = "cnodes-$tag-windows-x86_64.zip"
+          Copy-Item -LiteralPath $srcZip.FullName -Destination (Join-Path 'dist' $zipName) -Force
+          $sums = @()
+          foreach ($file in @((Join-Path 'dist' $zipName), 'dist/cnodes.exe')) {
             $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ((Get-Content -LiteralPath dist/SHA256SUMS.txt) -cnotcontains "$hash  $(Split-Path -Leaf $file)") { throw 'Checksum mismatch' }
+            $sums += "$hash  $(Split-Path -Leaf $file)"
           }
-          gh release create $tag $zip dist/cnodes.exe dist/SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --verify-tag --title $tag --generate-notes
-          if ($LASTEXITCODE -ne 0) { throw 'Release creation failed. Existing releases are never overwritten.' }
+          $sums | Set-Content -LiteralPath 'dist/SHA256SUMS.txt' -Encoding ascii
+          gh release create $tag (Join-Path 'dist' $zipName) 'dist/cnodes.exe' 'dist/SHA256SUMS.txt' --repo $env:GITHUB_REPOSITORY --verify-tag --title $tag --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw 'Release creation failed' }
