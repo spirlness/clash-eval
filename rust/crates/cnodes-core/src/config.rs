@@ -163,6 +163,21 @@ pub fn load(path: Option<&Path>) -> Result<Config> {
         if !raw.is_object() {
             bail!("配置文件格式错误：{}", chosen.display());
         }
+        if raw.get("schema_version").is_some() {
+            let settings = crate::schema::Settings::load(&chosen)?;
+            let mut data = defaults();
+            data = deep_merge(&data, &serde_json::to_value(settings)?);
+            data.as_object_mut()
+                .expect("defaults object")
+                .remove("schema_version");
+            let cfg = Config {
+                data,
+                source: Some(chosen),
+                root,
+            };
+            validate(&cfg)?;
+            return Ok(cfg);
+        }
         data = deep_merge(&data, &raw);
         let cfg = Config {
             data,
@@ -180,216 +195,6 @@ pub fn load(path: Option<&Path>) -> Result<Config> {
     }
 }
 
-impl Config {
-    /// 点号访问，例如 `cfg.get("clash.exe")`。
-    pub fn get(&self, dotted: &str) -> Option<&Value> {
-        let mut cur = &self.data;
-        for part in dotted.split('.') {
-            cur = cur.get(part)?;
-        }
-        Some(cur)
-    }
-
-    pub fn get_str(&self, dotted: &str, default: &str) -> String {
-        match self.get(dotted) {
-            Some(Value::Null) | None => default.to_string(),
-            Some(value) => value_to_string(value),
-        }
-    }
-
-    pub fn get_i64(&self, dotted: &str, default: i64) -> i64 {
-        match self.get(dotted) {
-            Some(value) => value_to_i64(value).unwrap_or(default),
-            None => default,
-        }
-    }
-
-    pub fn get_f64(&self, dotted: &str, default: f64) -> f64 {
-        match self.get(dotted) {
-            Some(value) => value_to_f64(value).unwrap_or(default),
-            None => default,
-        }
-    }
-
-    /// 与 Python 的 `bool(value)` 一致：非空字符串/非零数字/非空容器为真。
-    pub fn get_bool(&self, dotted: &str, default: bool) -> bool {
-        match self.get(dotted) {
-            Some(value) => truthy(value),
-            None => default,
-        }
-    }
-
-    pub fn get_string_list(&self, dotted: &str) -> Vec<String> {
-        match self.get(dotted) {
-            Some(Value::Array(items)) => items.iter().map(value_to_string).collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// 解析路径配置：展开环境变量；相对路径相对仓库根。
-    pub fn path(&self, dotted: &str, default: Option<&str>) -> Result<PathBuf> {
-        let raw = match self.get(dotted) {
-            Some(Value::Null) | None => default
-                .map(|s| s.to_string())
-                .ok_or_else(|| anyhow::anyhow!("缺少配置项 paths.{dotted}"))?,
-            Some(value) => value_to_string(value),
-        };
-        let expanded = expand_vars(&raw);
-        let p = PathBuf::from(expanded);
-        Ok(if p.is_absolute() {
-            p
-        } else {
-            self.root.join(p)
-        })
-    }
-
-    /// 必填字符串配置，缺失或为空时报错。
-    pub fn require(&self, dotted: &str) -> Result<String> {
-        match self.get(dotted) {
-            Some(value) if truthy(value) => Ok(value_to_string(value)),
-            _ => bail!("配置缺少 {dotted}，请在 config/settings.yaml 中填写"),
-        }
-    }
-}
-
-/// Python 真值语义。
-pub fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
-}
-
-fn value_to_string(value: &Value) -> String {
-    match value {
-        Value::String(s) => s.clone(),
-        Value::Null => "None".to_string(),
-        Value::Bool(b) => {
-            if *b {
-                "True".to_string()
-            } else {
-                "False".to_string()
-            }
-        }
-        other => other.to_string(),
-    }
-}
-
-fn value_to_i64(value: &Value) -> Option<i64> {
-    match value {
-        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
-        Value::String(s) => s
-            .trim()
-            .parse::<i64>()
-            .ok()
-            .or_else(|| s.trim().parse::<f64>().ok().map(|f| f as i64)),
-        Value::Bool(b) => Some(if *b { 1 } else { 0 }),
-        _ => None,
-    }
-}
-
-fn value_to_f64(value: &Value) -> Option<f64> {
-    match value {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse::<f64>().ok(),
-        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-        _ => None,
-    }
-}
-
-/// 展开 `%NAME%` 与 `$NAME` / `${NAME}` 形式的环境变量。
-pub fn expand_vars(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let chars: Vec<char> = raw.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '%' {
-            if let Some(end) = chars[i + 1..].iter().position(|c| *c == '%') {
-                let name: String = chars[i + 1..i + 1 + end].iter().collect();
-                if let Some(value) = std::env::var_os(&name) {
-                    out.push_str(&value.to_string_lossy());
-                    i += end + 2;
-                    continue;
-                }
-            }
-        } else if chars[i] == '$' {
-            let (name, consumed) = if chars.get(i + 1) == Some(&'{') {
-                match chars[i + 2..].iter().position(|c| *c == '}') {
-                    Some(end) => (
-                        chars[i + 2..i + 2 + end].iter().collect::<String>(),
-                        end + 3,
-                    ),
-                    None => (String::new(), 1),
-                }
-            } else {
-                let mut j = i + 1;
-                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
-                    j += 1;
-                }
-                (chars[i + 1..j].iter().collect::<String>(), j - i)
-            };
-            if !name.is_empty() {
-                if let Some(value) = std::env::var_os(&name) {
-                    out.push_str(&value.to_string_lossy());
-                    i += consumed;
-                    continue;
-                }
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
-}
-
-#[derive(serde::Deserialize)]
-pub(crate) struct Concurrency {
-    pub scan: ScanSettings,
-    pub fetch: FetchSettings,
-    pub verify: VerifySettings,
-    pub pc: PcSettings,
-}
-#[derive(serde::Deserialize)]
-pub(crate) struct VerifySettings {
-    pub workers: u8,
-    pub concurrency: usize,
-}
-#[derive(serde::Deserialize)]
-pub(crate) struct PcSettings {
-    pub recheck_workers: u8,
-}
-#[derive(serde::Deserialize)]
-pub(crate) struct ScanSettings {
-    pub tcp_workers: usize,
-    pub handshake_workers: usize,
-    pub refine_workers: usize,
-    pub exit_workers: i64,
-    pub exit_concurrency: usize,
-    pub retry_exit: bool,
-}
-#[derive(serde::Deserialize)]
-pub(crate) struct FetchSettings {
-    pub workers: usize,
-}
-impl Config {
-    pub(crate) fn concurrency(&self) -> Result<Concurrency> {
-        Ok(<Concurrency as serde::Deserialize>::deserialize(
-            &self.data,
-        )?)
-    }
-
-    /// 显式关闭订阅下载退避、故障熔断、断网重试与共享超时，强制完整尝试所有源。
-    pub fn disable_fetch_guards(&mut self) {
-        self.data["fetch"]["backoff"] = false.into();
-        self.data["fetch"]["outage_guard"] = false.into();
-        self.data["fetch"]["outage_retries"] = 0.into();
-        self.data["fetch"]["total_timeout_ms"] = 0.into();
-    }
-}
 pub fn validate_bypass_mode(mode: &str) -> Result<()> {
     match mode.trim().to_ascii_lowercase().as_str() {
         "disable_tun" | "off" | "auto" | "interface" | "process" | "process_rule" => Ok(()),
@@ -651,5 +456,60 @@ fn auto_prune_and_outage_retry_ranges_are_validated() {
         let mut cfg = base();
         cfg.data[section][key] = serde_json::json!(ok);
         assert!(validate(&cfg).is_ok(), "{section}.{key}={ok} 应被允许");
+    }
+}
+
+pub use crate::types::{
+    expand_vars, truthy, Concurrency, FetchSettings, PcSettings, ScanSettings, VerifySettings,
+};
+
+#[cfg(test)]
+mod typed_loader_tests {
+    use super::*;
+    use crate::retire::inspect_legacy_retirement;
+
+    #[test]
+    fn production_loader_enforces_schema_v2_and_rejects_unknown_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.yaml");
+        std::fs::write(&path, "schema_version: 2\nphone:\n  port: 59871\ntemp_core:\n  port: 59872\n  mixed_port: 59873\n").unwrap();
+        let cfg = load(Some(&path)).unwrap();
+        assert_eq!(cfg.get_i64("phone.port", 0), 59871);
+        assert_eq!(cfg.get_str("phone.token", ""), "auto");
+
+        std::fs::write(&path, "schema_version: 2\nphone:\n  unknown_key: 1\n").unwrap();
+        assert!(load(Some(&path)).is_err());
+
+        std::fs::write(
+            &path,
+            "phone:\n  port: 59871\ntemp_core:\n  port: 59872\n  mixed_port: 59873\n",
+        )
+        .unwrap();
+        assert!(
+            load(Some(&path)).is_ok(),
+            "1.x unversioned files stay compatible"
+        );
+    }
+
+    #[test]
+    fn retire_check_blocks_pending_transaction_and_allows_clean_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut data = defaults();
+        data["paths"]["data"] = serde_json::json!(dir.path().to_string_lossy());
+        let cfg = Config {
+            data,
+            source: None,
+            root: dir.path().to_path_buf(),
+        };
+        assert_eq!(
+            inspect_legacy_retirement(dir.path(), &cfg)["safe_to_retire"],
+            true
+        );
+        let b = dir.path().join("backups/b1");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("apply-journal.json"), "{\"state\":\"pending\"}").unwrap();
+        let report = inspect_legacy_retirement(dir.path(), &cfg);
+        assert_eq!(report["safe_to_retire"], false);
+        assert_eq!(report["pending_transaction_dirs_count"], 1);
     }
 }

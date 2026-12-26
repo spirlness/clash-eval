@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use crate::types::Node;
 
 #[derive(Default, Clone)]
-pub(crate) struct LogTarget(Option<Arc<Mutex<LogWriter>>>);
+pub struct LogTarget(Option<Arc<Mutex<LogWriter>>>);
 struct LogWriter {
     path: PathBuf,
     file: Option<std::fs::File>,
@@ -49,10 +49,10 @@ impl LogWriter {
     }
 }
 static LOG_FILE: Mutex<LogTarget> = Mutex::new(LogTarget(None));
-pub(crate) fn log_target() -> LogTarget {
+pub fn log_target() -> LogTarget {
     LOG_FILE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
-pub(crate) fn set_target(target: LogTarget) {
+pub fn set_target(target: LogTarget) {
     *LOG_FILE.lock().unwrap_or_else(|e| e.into_inner()) = target;
 }
 pub fn set_log(path: Option<&Path>) {
@@ -71,7 +71,7 @@ pub fn set_log(path: Option<&Path>) {
     set_target(LogTarget(writer));
 }
 impl LogTarget {
-    pub(crate) fn log(&self, msg: impl AsRef<str>) {
+    pub fn log(&self, msg: impl AsRef<str>) {
         let line = format!(
             "[{}] {}\n",
             chrono::Local::now().format("%H:%M:%S"),
@@ -224,7 +224,7 @@ pub fn write_json(path: &Path, obj: &impl serde::Serialize) -> Result<PathBuf> {
 }
 
 /// Write recovery data to a unique sibling file and flush it before replacing the target.
-pub(crate) fn write_synced(path: &Path, mut contents: impl std::io::Read) -> Result<()> {
+pub fn write_synced(path: &Path, mut contents: impl std::io::Read) -> Result<()> {
     let parent = path.parent().context("写入目标缺少父目录")?;
     std::fs::create_dir_all(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;

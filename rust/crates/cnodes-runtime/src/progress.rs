@@ -2,14 +2,14 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Instant,
 };
-pub(crate) struct Progress {
+pub struct Progress {
     start: Instant,
     label: &'static str,
     total: usize,
     done: AtomicUsize,
 }
 impl Progress {
-    pub(crate) fn new(label: &'static str, total: usize) -> Self {
+    pub fn new(label: &'static str, total: usize) -> Self {
         Self {
             label,
             total,
@@ -17,7 +17,7 @@ impl Progress {
             done: AtomicUsize::new(0),
         }
     }
-    pub(crate) fn tick(&self) {
+    pub fn tick(&self) {
         let n = self.done.fetch_add(1, Ordering::Relaxed) + 1;
         if n == self.total || n.is_multiple_of(self.total.div_ceil(10)) {
             let elapsed = self.start.elapsed().as_secs_f64();

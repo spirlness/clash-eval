@@ -502,13 +502,17 @@ pub fn qr_png(text: &str) -> Result<Vec<u8>> {
 // ---------------------------------------------------------------------------
 
 fn builder_for(kind: &str) -> Option<UriBuilder> {
-    match kind {
-        "vless" => Some(vless_uri),
-        "vmess" => Some(vmess_uri),
-        "trojan" => Some(trojan_uri),
-        "ss" => Some(ss_uri),
-        "hysteria2" => Some(hy2_uri),
-        _ => None,
+    let spec = crate::protocols::find(kind)?;
+    if !spec.phone_supported {
+        return None;
+    }
+    match spec.kind {
+        crate::protocols::ProtocolKind::Vless => Some(vless_uri),
+        crate::protocols::ProtocolKind::Vmess => Some(vmess_uri),
+        crate::protocols::ProtocolKind::Trojan => Some(trojan_uri),
+        crate::protocols::ProtocolKind::Ss => Some(ss_uri),
+        crate::protocols::ProtocolKind::Hysteria2 => Some(hy2_uri),
+        crate::protocols::ProtocolKind::Tuic => None,
     }
 }
 

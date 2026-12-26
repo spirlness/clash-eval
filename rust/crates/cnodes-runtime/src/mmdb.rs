@@ -105,7 +105,7 @@ pub mod testing {
     const DATA_SEPARATOR_BYTES: usize = 16;
     /// 一条 `/32` 路径正好消耗 32 位，因此逐位建 32 个节点。
     #[cfg(test)]
-    pub(crate) const PATH_NODE_COUNT: usize = 32;
+    pub const PATH_NODE_COUNT: usize = 32;
     #[cfg(not(test))]
     const PATH_NODE_COUNT: usize = 32;
 
@@ -141,7 +141,7 @@ pub mod testing {
         out
     }
 
-    pub(crate) fn encode_str(value: &str) -> Vec<u8> {
+    pub fn encode_str(value: &str) -> Vec<u8> {
         let mut out = encode_ctrl(2, value.len());
         out.extend_from_slice(value.as_bytes());
         out
@@ -149,11 +149,11 @@ pub mod testing {
 
     /// Boolean 没有负载字节，值直接写进长度字段。
     #[cfg(test)]
-    pub(crate) fn encode_bool(value: bool) -> Vec<u8> {
+    pub fn encode_bool(value: bool) -> Vec<u8> {
         encode_ctrl(14, usize::from(value))
     }
 
-    pub(crate) fn encode_map(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    pub fn encode_map(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut out = encode_ctrl(7, entries.len());
         for (key, value) in entries {
             out.extend_from_slice(&encode_str(key));
@@ -164,7 +164,7 @@ pub mod testing {
 
     /// 1 字节负载的指针（目标偏移必须小于 2048）。
     #[cfg(test)]
-    pub(crate) fn encode_pointer(target: usize) -> Vec<u8> {
+    pub fn encode_pointer(target: usize) -> Vec<u8> {
         assert!(target < 2048, "测试指针只覆盖 1 字节负载形式");
         vec![
             (1 << 5) | ((target >> 8) as u8 & 0x07),
@@ -173,13 +173,13 @@ pub mod testing {
     }
 
     /// 搜索树记录指向数据区 `data_offset` 时应写入的指针值。
-    pub(crate) fn record_pointer(node_count: usize, data_offset: usize) -> usize {
+    pub fn record_pointer(node_count: usize, data_offset: usize) -> usize {
         node_count + DATA_SEPARATOR_BYTES + data_offset
     }
 
     /// 24 位记录的 IPv4 搜索树：只有 `target` 沿位路径走到 `pointer`，
     /// 其余记录都指向 `PATH_NODE_COUNT`（未命中）。
-    pub(crate) fn ipv4_tree(target: Ipv4Addr, pointer: usize) -> Vec<u8> {
+    pub fn ipv4_tree(target: Ipv4Addr, pointer: usize) -> Vec<u8> {
         let bits = u32::from(target);
         let mut tree = Vec::with_capacity(PATH_NODE_COUNT * 6);
         for depth in 0..PATH_NODE_COUNT {
@@ -206,7 +206,7 @@ pub mod testing {
     }
 
     /// 搜索树 + 分隔区 + 数据区 + 元数据标记 + 元数据。
-    pub(crate) fn assemble(tree: &[u8], data: &[u8], node_count: usize) -> Vec<u8> {
+    pub fn assemble(tree: &[u8], data: &[u8], node_count: usize) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(tree);
         out.extend_from_slice(&[0u8; DATA_SEPARATOR_BYTES]);

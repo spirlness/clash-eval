@@ -28,6 +28,25 @@ cargo build --locked --release --manifest-path rust\Cargo.toml
 
 ## 日常入口
 
+### v2 契约预览命令（开发分支）
+
+在 v2 开发分支中可以单独使用以下只读接口验证强类型配置与执行计划：
+
+```powershell
+.\cnodes.cmd config validate --config config/settings.yaml
+.\cnodes.cmd maintain --plan --json --config config/settings.yaml
+```
+
+`config validate` 要求配置带有 `schema_version: 2`，补齐默认值后检查字段类型、取值范围和端口冲突，拒绝未知键及 1.x 无版本配置。生产命令同样已接入：配置文件只要包含 `schema_version: 2`，就会先通过强类型 `Settings` 校验，再驱动 `status`、`maintain`、`scan` 等全部命令；不带 `schema_version` 的旧 1.x 配置继续兼容。`maintain --plan --json` 仅返回 JSON 格式的阶段列表、旁路策略和冲突提示，不创建运行目录、不访问网络、不切换 TUN。
+
+### 旧版退役演练（只读）
+
+```powershell
+.\cnodes.cmd retire-check --root <旧版根目录>
+```
+
+该命令不停止进程或删除任何文件，只检查 `tun-recovery.json` 与备份目录中的 `apply-journal.json` 是否已完结（`committed` 或 `restored`）。若存在未完结事务则返回退出码 `10`，并输出需要人工处理的项；否则输出安全退役检查清单与回滚演练步骤。
+
 Windows 日常推荐直接双击根目录的 `start.cmd` 打开交互式中文控制台（一键高并发维护并下发、自动旁路维护（必要时临时关闭 TUN） `[7]`、查状态、重启手机订阅服务、续跑；也可在终端执行 `.\start.cmd 1`..`8` 直达对应功能）。空回车仅刷新菜单。[5] 续跑原本要求下发电脑的维护，[8] 续跑手机更新或预览。
 
 开发期间可以用 `.\cnodes-dev.cmd` 运行独立构建。它与 `.\cnodes.cmd` 共享本机配置和数据，

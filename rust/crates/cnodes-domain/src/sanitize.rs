@@ -28,7 +28,7 @@ fn is_uuid_str(s: &str) -> bool {
 ///
 /// 防止恶意订阅注入 `dialer-proxy`、`interface-name`、`routing-mark`
 /// 覆盖临时内核直连隔离设置或污染最终 PC/手机订阅。
-pub(crate) fn is_stripped_proxy_key(key: &str) -> bool {
+pub fn is_stripped_proxy_key(key: &str) -> bool {
     key.starts_with('_')
         || key.eq_ignore_ascii_case("dialer-proxy")
         || key.eq_ignore_ascii_case("interface-name")

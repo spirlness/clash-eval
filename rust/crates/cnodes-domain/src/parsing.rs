@@ -33,9 +33,6 @@ const SS_CIPHERS: &[&str] = &[
 /// Python `parsing.NETWORKS`。
 const NETWORKS: &[&str] = &["tcp", "ws", "grpc", "http", "h2"];
 
-/// Python `parsing.TYPES`。
-const TYPES: &[&str] = &["vless", "vmess", "trojan", "ss", "hysteria2", "tuic"];
-
 // ---------------------------------------------------------------------------
 // 编码工具（复刻 Python 语义）
 // ---------------------------------------------------------------------------
@@ -67,7 +64,7 @@ pub fn b64decode_any(text: &str) -> Result<Vec<u8>> {
 /// 关键行为：非法字符跳过且不清零已累计的 padding；遇到 `=` 使
 /// `quad_pos + pads >= 4` 时立即成功返回并忽略后续输入；结尾余 1 个数据字符或
 /// 填充不足时报错。
-pub(crate) fn b64decode_binascii(text: &str) -> Result<Vec<u8>> {
+pub fn b64decode_binascii(text: &str) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3);
     let mut quad_pos = 0u8;
     let mut left = 0u8;
@@ -139,7 +136,7 @@ fn unquote_plus(text: &str) -> String {
 
 /// Python `int()` 的近似实现：bool→0/1，数字截断，字符串只接受十进制整数
 /// （允许首尾空白、正负号与数字间的下划线；不接受浮点字符串）。
-pub(crate) fn py_int(value: &Value) -> Option<i64> {
+pub fn py_int(value: &Value) -> Option<i64> {
     match value {
         Value::Bool(flag) => Some(i64::from(*flag)),
         Value::Number(_) => value_i64(value),
@@ -175,7 +172,7 @@ pub(crate) fn py_int(value: &Value) -> Option<i64> {
 }
 
 /// UTF-8 解码，`errors="ignore"`：跳过非法序列与末尾残缺字节。
-pub(crate) fn decode_utf8_ignore(bytes: &[u8]) -> String {
+pub fn decode_utf8_ignore(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     let mut rest = bytes;
     loop {
@@ -200,7 +197,7 @@ pub(crate) fn decode_utf8_ignore(bytes: &[u8]) -> String {
 }
 
 /// Python `str.splitlines()`：`\n`、`\r\n`、`\r` 及若干 Unicode 行分隔符。
-pub(crate) fn py_splitlines(text: &str) -> Vec<&str> {
+pub fn py_splitlines(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut chars = text.char_indices().peekable();
@@ -838,7 +835,7 @@ pub fn is_valid(node: &Node, allow_insecure: bool) -> bool {
     let Some(kind) = node.get("type").and_then(Value::as_str) else {
         return false;
     };
-    if !TYPES.contains(&kind) {
+    if crate::protocols::find(kind).is_none() {
         return false;
     }
     let Some(server) = node.get("server").and_then(Value::as_str) else {
@@ -882,7 +879,7 @@ fn insecure_flag(node: &Node) -> bool {
 }
 
 /// Python `node.get("network", "tcp") not in NETWORKS` 的取反。
-pub(crate) fn network_ok(node: &Node) -> bool {
+pub fn network_ok(node: &Node) -> bool {
     match node.get("network") {
         None => true,
         Some(Value::String(network)) => NETWORKS.contains(&network.as_str()),
@@ -915,7 +912,7 @@ fn domain_ok(host: &str) -> bool {
 }
 
 // 保持解析器原有的 Python 分类语义，连接目标另外要求单播。
-pub(crate) fn public_endpoint(address: IpAddr) -> bool {
+pub fn public_endpoint(address: IpAddr) -> bool {
     let address = address.to_canonical();
     !address.is_multicast() && ip_is_global(address)
 }
@@ -1530,7 +1527,7 @@ pub fn parse_dir(directory: &Path, recursive: bool) -> (Vec<Node>, ParseStats) {
 }
 
 /// 按源文件顺序交付解析结果，允许调用方及时释放无效和重复的节点。
-pub(crate) fn visit_sources(
+pub fn visit_sources(
     directory: &Path,
     recursive: bool,
     mut visit: impl FnMut(Vec<Node>),

@@ -1,6 +1,6 @@
 //! cnodes 命令行入口。
 
-mod maintenance_lock;
+use cnodes_runtime::maintenance_lock;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -34,6 +34,16 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// 校验强类型 v2 配置（schema_version: 2）
+    Config {
+        #[arg(value_parser = ["validate", "schema"], default_value = "validate")]
+        action: String,
+    },
+    /// 只读检查旧版是否可以安全退役并输出回退演练步骤
+    RetireCheck {
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
     /// 下载全部免费订阅源
     Fetch {
         /// 运行目录名（默认新建）
@@ -168,6 +178,12 @@ enum Command {
     },
     /// 一次跑完抓取→池→扫描→验证→手机→电脑
     Maintain {
+        /// 只输出计划与冲突检查，不执行网络、TUN 或发布操作
+        #[arg(long, conflicts_with_all = ["preview", "apply"])]
+        plan: bool,
+        /// 机器可读 JSON 计划输出
+        #[arg(long)]
+        json: bool,
         /// 使用高并发调度。保持候选预算、复测轮数和验证规则不变
         #[arg(long)]
         throughput: bool,
@@ -316,6 +332,10 @@ enum OpsCommand {
 
 fn main() -> std::process::ExitCode {
     let Cli { config, command } = Cli::parse();
+    if let Command::Config { action } = &command {
+        return cmd_config(action, config.as_deref());
+    }
+    let plan_mode = matches!(command, Command::Maintain { plan: true, .. });
     if let Command::Init {
         force,
         dry_run,
@@ -346,6 +366,28 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    if plan_mode {
+        let Command::Maintain {
+            plan: true,
+            mode,
+            sources,
+            bypass,
+            min_interval_mins,
+            json,
+            ..
+        } = command
+        else {
+            unreachable!()
+        };
+        return cmd_maintain_plan(
+            config.as_deref(),
+            &mode,
+            sources.as_deref(),
+            bypass.as_deref(),
+            min_interval_mins,
+            json,
+        );
+    }
     let cfg = match config_mod::load(config.as_deref()) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -353,6 +395,16 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    if let Command::RetireCheck { root } = &command {
+        let root = root.clone().unwrap_or_else(|| cfg.root.clone());
+        let report = cnodes_core::retire::inspect_legacy_retirement(&root, &cfg);
+        println!("{report}");
+        return if report["safe_to_retire"] == true {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(10)
+        };
+    }
 
     let json_mode = matches!(command, Command::Status { json: true, .. });
     match dispatch(&cfg, command, config.as_deref()) {
@@ -368,6 +420,126 @@ fn main() -> std::process::ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn cmd_config(action: &str, config: Option<&std::path::Path>) -> ExitCode {
+    use cnodes_core::{result::CommandResult, schema::Settings};
+    if action == "schema" {
+        println!(
+            "{{\"schema_version\":2,\"type\":\"object\",\"required\":[\"schema_version\"],\"sections\":[\"ops\",\"paths\",\"clash\",\"temp_core\",\"geo\",\"network\",\"fetch\",\"scan\",\"verify\",\"pc\",\"phone\"]}}"
+        );
+        return ExitCode::SUCCESS;
+    }
+    let path = config
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CNODES_CONFIG").map(PathBuf::from))
+        .unwrap_or_else(|| {
+            let root = std::env::var_os("CNODES_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            root.join("config/settings.yaml")
+        });
+    match Settings::load(&path) {
+        Ok(settings) => {
+            let result = CommandResult::ok(
+                "config.validate",
+                serde_json::json!({
+                    "path": path.display().to_string(),
+                    "schema_version": settings.schema_version,
+                    "phone_token": if settings.phone.token.is_empty() { "anonymous" } else { "configured" },
+                    "valid": true,
+                }),
+            );
+            println!("{}", result.to_json());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let result = CommandResult::failure(
+                "config.validate",
+                "config_error",
+                "config",
+                false,
+                &err.to_string(),
+            );
+            println!("{}", result.to_json());
+            ExitCode::from(result.exit_code())
+        }
+    }
+}
+
+fn cmd_maintain_plan(
+    config: Option<&std::path::Path>,
+    mode: &str,
+    sources: Option<&str>,
+    bypass: Option<&str>,
+    min_interval_mins: u64,
+    json: bool,
+) -> ExitCode {
+    use cnodes_core::{result::CommandResult, schema::Settings};
+    let root = std::env::var_os("CNODES_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let cfg_path = config
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CNODES_CONFIG").map(PathBuf::from))
+        .unwrap_or_else(|| root.join("config/settings.yaml"));
+    let settings = match Settings::load(&cfg_path) {
+        Ok(s) => s,
+        Err(err) => {
+            let result =
+                CommandResult::failure("maintain", "config_error", "plan", false, &err.to_string());
+            if json {
+                println!("{}", result.to_json());
+            } else {
+                eprintln!("ERROR: {}", result.error.as_ref().unwrap().message);
+            }
+            return ExitCode::from(result.exit_code());
+        }
+    };
+    let mut conflicts = Vec::new();
+    if settings.phone.port == settings.temp_core.port {
+        conflicts.push("phone.port 与 temp_core.port 冲突");
+    }
+    let data_dir = settings.resolve_path(&root, &settings.paths.data);
+    if data_dir.join("tun-recovery.json").exists() {
+        conflicts.push("存在未完成的 tun-recovery.json，需先恢复");
+    }
+    let source_file = sources
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("config/sources.txt"));
+    if !source_file.is_file() {
+        conflicts.push("源清单不存在");
+    }
+    let publish_target = "preview";
+    let payload = serde_json::json!({
+        "mode": mode,
+        "publish_target": publish_target,
+        "bypass_mode": bypass.unwrap_or(match settings.network.bypass_mode {
+            cnodes_core::schema::BypassMode::DisableTun => "disable_tun",
+            cnodes_core::schema::BypassMode::Auto => "auto",
+            cnodes_core::schema::BypassMode::Interface => "interface",
+            cnodes_core::schema::BypassMode::Process => "process",
+        }),
+        "min_interval_mins": min_interval_mins,
+        "max_profiles": settings.scan.max_profiles,
+        "scan_budget": settings.scan.max_profiles,
+        "stages": ["recover", "fetch", "pool", "scan", "verify", "phone"],
+        "writes_pc": false,
+        "changes_tun_possible": true,
+        "tun_recovery_pending": data_dir.join("tun-recovery.json").exists(),
+        "conflicts": conflicts,
+    });
+    let result = CommandResult::ok("maintain", payload);
+    if json {
+        println!("{}", result.to_json());
+    } else {
+        println!(
+            "模式: {mode}，发布目标: {publish_target}，扫描预算: {}，冲突: {}",
+            settings.scan.max_profiles,
+            result.data["conflicts"].as_array().map_or(0, Vec::len)
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 fn dispatch(
@@ -495,6 +667,8 @@ fn dispatch(
             cnodes_core::pipeline::resume(cfg, run.as_deref(), apply)?
         }
         Command::Maintain {
+            plan: _,
+            json: _,
             throughput,
             mode,
             preview,
@@ -598,6 +772,8 @@ fn dispatch(
             },
         )?,
         Command::Init { .. } => unreachable!("Init 已在加载配置前处理"),
+        Command::Config { .. } => unreachable!("Config 已在加载配置前处理"),
+        Command::RetireCheck { .. } => unreachable!("RetireCheck 已提前处理"),
     }
     Ok(ExitCode::SUCCESS)
 }

@@ -14,24 +14,11 @@ use crate::util::{
     endpoint_key, https_verified, identity_key, nbool, ni64, nstr, strip_meta, truthy, value_string,
 };
 
-/// 手机端允许的协议。
-const PHONE_TYPES: [&str; 5] = ["vless", "vmess", "trojan", "ss", "hysteria2"];
-
 /// 底座节点名前缀（历史订阅与新增底座都用它识别）。
 const BASE_PREFIX: &str = "BASE";
 
 /// `_best` 缺失时的排序/比较哨兵值（与 Python 的 `99999` 一致）。
 const MISSING_BEST_MS: i64 = 99999;
-
-/// 底座协议优先级：数字越小越优先。
-const BASE_RANK: [(&str, u8); 6] = [
-    ("hysteria2", 0),
-    ("tuic", 0),
-    ("vless", 1),
-    ("trojan", 2),
-    ("ss", 3),
-    ("vmess", 4),
-];
 
 /// 出口国旗帜；未收录的国家回退为代码本身。
 const FLAGS: [(&str, &str); 23] = [
@@ -74,7 +61,7 @@ pub fn pick_phone(cfg: &Config, verified: &[Node]) -> Vec<PhonePick> {
         .filter(|node| https_verified(node))
         .filter(|node| {
             nstr(node, "type")
-                .map(|kind| PHONE_TYPES.contains(&kind))
+                .map(crate::protocols::phone_supported)
                 .unwrap_or(false)
         })
         .filter(|node| best(node).is_some_and(|value| value > 0))
@@ -479,10 +466,7 @@ fn exit_or(node: &Node, default: &str) -> String {
 }
 
 fn base_rank(kind: &str) -> Option<u8> {
-    BASE_RANK
-        .iter()
-        .find(|(name, _)| *name == kind)
-        .map(|(_, rank)| *rank)
+    crate::protocols::base_rank(kind)
 }
 
 fn flag(cc: &str) -> &str {

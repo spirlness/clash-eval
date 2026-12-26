@@ -16,9 +16,11 @@ name = "cnodes"
 path = "src/main.rs"
 
 [dependencies]
+cnodes-runtime = { path = "../cnodes-runtime" }
 anyhow.workspace = true
 clap.workspace = true
 cnodes-core = { path = "../cnodes-core" }
+serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }

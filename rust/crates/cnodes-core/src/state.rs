@@ -7,27 +7,6 @@ use anyhow::{bail, Result};
 use crate::types::{Config, Run};
 use crate::util::now_tag;
 
-impl Run {
-    pub fn name(&self) -> String {
-        self.path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default()
-    }
-
-    pub fn file(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-
-    pub fn logs(&self) -> PathBuf {
-        self.path.join("logs")
-    }
-
-    pub fn log_path(&self, command: &str) -> PathBuf {
-        self.logs().join(format!("{command}.log"))
-    }
-}
-
 pub fn runs_root(cfg: &Config) -> PathBuf {
     cfg.path("paths.data", Some("data"))
         .unwrap_or_else(|_| cfg.root.join("data"))
