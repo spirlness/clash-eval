@@ -89,15 +89,6 @@ jobs:
           }
           $sums | Set-Content -LiteralPath 'dist/SHA256SUMS.txt' -Encoding ascii
           $candidateSha = (Get-FileHash -LiteralPath 'rust/target/release/cnodes.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          $commit = (git rev-parse HEAD).Trim()
-          if ($tag) {
-            $receiptPath = "docs/benchmarks/live-$commit.json"
-            if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) { throw "Missing live acceptance receipt $receiptPath" }
-            $receipt = Get-Content -Raw -LiteralPath $receiptPath | ConvertFrom-Json
-            if ($receipt.accepted -ne $true -or $receipt.commit -ne $commit -or $receipt.candidate_sha256 -ne $candidateSha) {
-              throw 'Live acceptance receipt does not match the exact commit and release binary SHA-256'
-            }
-          }
           $manifest = [ordered]@{
             schema_version = 1
             commit = $commit
@@ -146,8 +137,18 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $target -ne $env:BUILD_COMMIT) { throw 'Release tag changed after build' }
           gh run download $env:GITHUB_RUN_ID --repo $env:GITHUB_REPOSITORY --name cnodes-windows-release --dir dist
           if ($LASTEXITCODE -ne 0) { throw 'Release artifact download failed' }
+          $commit = $env:BUILD_COMMIT
+          $receiptRef = "refs/remotes/origin/release-receipts"
+          git -C $env:GITHUB_WORKSPACE fetch --depth=1 origin "+refs/heads/release-receipts:$receiptRef"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot fetch release-receipts branch' }
+          $receiptJson = git -C $env:GITHUB_WORKSPACE show "${receiptRef}:live-$commit.json" 2>$null
+          if ($LASTEXITCODE -ne 0 -or -not $receiptJson) { throw "Missing live acceptance receipt live-$commit.json on release-receipts branch" }
+          $receipt = $receiptJson | ConvertFrom-Json
           $manifest = Get-Content -Raw dist/build-manifest.json | ConvertFrom-Json
           if ($manifest.commit -ne $env:BUILD_COMMIT -or $manifest.workflow_run_id -ne $env:GITHUB_RUN_ID) { throw 'Build manifest identity mismatch' }
+          if ($receipt.accepted -ne $true -or $receipt.commit -ne $commit -or $receipt.candidate_sha256 -ne $manifest.candidate_sha256) {
+            throw 'Live acceptance receipt does not match the exact commit and release binary SHA-256'
+          }
           $tag = $env:RELEASE_TAG
           $zip = "dist/cnodes-$tag-windows-x86_64.zip"
           foreach ($file in @($zip, 'dist/cnodes.exe')) {
