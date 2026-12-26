@@ -11,12 +11,18 @@
 ## 分层
 
 ```
-cnodes-cli（子命令、跨进程维护锁）
+cnodes-cli（子命令组装、JSON 契约）
  │
- ├─ 流程：pipeline  sources  pool  geo  scan  verify  build_pc  build_phone
- ├─ 策略：parsing  sanitize  select
- └─ 运行支持：core  delay  tun  bypass  interrupt  transaction  phone_output  server
-             daemon  init  mmdb  metrics  progress  config  state  util  net  types  ops  scheduler  status
+ ▼
+cnodes-core（应用流程与业务编排）
+ │  pipeline  sources  pool  geo  scan  verify  build_pc  build_phone  retire
+ │  core  tun  bypass  net  phone_output  server  daemon  init  metrics  ops  status
+ │
+ ├──► cnodes-domain（独立包，纯模型与规则，无网络/子进程）
+ │      types  util  parsing  sanitize  protocols  schema  result
+ │
+ └──► cnodes-runtime（独立包，运行时原语）
+        delay  interrupt  mmdb  progress  transaction  maintenance_lock
 ```
 
 `select` 只消费输入节点与配置，`parsing` 读取本地源文件。本文所列默认值来自内置配置，
