@@ -9,6 +9,36 @@ use serde_json::Value;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
+fn validate_token(raw: &str) -> Result<()> {
+    if raw.is_empty()
+        || raw == "."
+        || raw.contains("..")
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+    {
+        bail!("令牌只允许 ASCII 字母、数字和 - _ . ~");
+    }
+    Ok(())
+}
+
+fn deep_merge(base: &Value, over: &Value) -> Value {
+    match (base, over) {
+        (Value::Object(b), Value::Object(o)) => {
+            let mut out = b.clone();
+            for (k, v) in o {
+                let merged = match out.get(k) {
+                    Some(existing) => deep_merge(existing, v),
+                    None => v.clone(),
+                };
+                out.insert(k.clone(), merged);
+            }
+            Value::Object(out)
+        }
+        _ => over.clone(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -308,7 +338,7 @@ impl Settings {
             bail!("不支持的 schema_version {version}（当前支持 {CURRENT_SCHEMA_VERSION}）");
         }
         let base = serde_json::to_value(Self::default())?;
-        let json = crate::config::deep_merge(&base, &json);
+        let json = deep_merge(&base, &json);
         let settings: Self =
             serde_json::from_value(json).context("配置字段类型错误或包含未知字段")?;
         settings.validate()?;
@@ -369,7 +399,7 @@ impl Settings {
             bail!("端口与 Clash 控制器冲突");
         }
         if !self.phone.token.is_empty() && self.phone.token != "auto" {
-            crate::phone_output::validate_phone_token(&self.phone.token)?;
+            validate_token(&self.phone.token)?;
         }
         if !self.network.bind_ip.trim().is_empty() {
             let ip: std::net::Ipv4Addr = self

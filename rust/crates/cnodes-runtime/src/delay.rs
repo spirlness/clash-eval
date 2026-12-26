@@ -4,13 +4,13 @@ use serde_json::Value;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Observation {
+pub enum Observation {
     Measured(i64),
     Unreachable,
     Timeout,
 }
 impl Observation {
-    pub(crate) fn ms(self) -> i64 {
+    pub fn ms(self) -> i64 {
         match self {
             Self::Measured(n) => n,
             _ => -1,
@@ -19,7 +19,7 @@ impl Observation {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DelayError {
+pub enum DelayError {
     Indeterminate { status: u16, detail: String },
     ControllerFault(String),
     Cancelled,
@@ -37,7 +37,7 @@ impl fmt::Display for DelayError {
 
 impl std::error::Error for DelayError {}
 
-pub(crate) fn decode(response: Response) -> std::result::Result<Observation, DelayError> {
+pub fn decode(response: Response) -> std::result::Result<Observation, DelayError> {
     let status = response.status().as_u16();
     let body = response
         .text()

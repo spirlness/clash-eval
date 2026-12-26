@@ -16,6 +16,7 @@ name = "cnodes"
 path = "src/main.rs"
 
 [dependencies]
+cnodes-runtime = { path = "../cnodes-runtime" }
 anyhow.workspace = true
 clap.workspace = true
 cnodes-core = { path = "../cnodes-core" }

@@ -1,6 +1,6 @@
 //! cnodes 命令行入口。
 
-mod maintenance_lock;
+use cnodes_runtime::maintenance_lock;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -38,6 +38,11 @@ enum Command {
     Config {
         #[arg(value_parser = ["validate", "schema"], default_value = "validate")]
         action: String,
+    },
+    /// 只读检查旧版是否可以安全退役并输出回退演练步骤
+    RetireCheck {
+        #[arg(long)]
+        root: Option<PathBuf>,
     },
     /// 下载全部免费订阅源
     Fetch {
@@ -390,6 +395,16 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    if let Command::RetireCheck { root } = &command {
+        let root = root.clone().unwrap_or_else(|| cfg.root.clone());
+        let report = cnodes_core::retire::inspect_legacy_retirement(&root, &cfg);
+        println!("{report}");
+        return if report["safe_to_retire"] == true {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(10)
+        };
+    }
 
     let json_mode = matches!(command, Command::Status { json: true, .. });
     match dispatch(&cfg, command, config.as_deref()) {
@@ -758,6 +773,7 @@ fn dispatch(
         )?,
         Command::Init { .. } => unreachable!("Init 已在加载配置前处理"),
         Command::Config { .. } => unreachable!("Config 已在加载配置前处理"),
+        Command::RetireCheck { .. } => unreachable!("RetireCheck 已提前处理"),
     }
     Ok(ExitCode::SUCCESS)
 }

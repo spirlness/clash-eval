@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/cnodes-core", "crates/cnodes-cli", "test-support"]
+members = ["crates/cnodes-domain", "crates/cnodes-runtime", "crates/cnodes-core", "crates/cnodes-cli", "test-support"]
 default-members = ["crates/cnodes-core", "crates/cnodes-cli"]
 
 [workspace.package]

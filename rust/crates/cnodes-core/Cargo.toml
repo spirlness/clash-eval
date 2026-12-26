@@ -12,6 +12,8 @@ readme = "../../../README.md"
 description = "免费节点抓取、直连扫描、真实流量验证与双端订阅发布核心库"
 
 [dependencies]
+cnodes-domain = { path = "../cnodes-domain" }
+cnodes-runtime = { path = "../cnodes-runtime" }
 ring = "0.17"
 socket2 = { version = "0.6", features = ["all"] }
 anyhow.workspace = true

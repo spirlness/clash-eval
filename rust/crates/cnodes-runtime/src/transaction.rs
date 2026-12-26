@@ -44,7 +44,7 @@ pub fn recover_pending(parent: &Path, on_restored: &mut RestoreController<'_>) -
     recover_checked(parent, &mut |_, _| Ok(()), on_restored)
 }
 
-pub(crate) fn recover_checked(
+pub fn recover_checked(
     parent: &Path,
     check: &mut RestoreController<'_>,
     on_restored: &mut RestoreController<'_>,

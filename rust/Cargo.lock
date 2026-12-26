@@ -289,6 +289,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "cnodes-core",
+ "cnodes-runtime",
  "libc",
  "serde_json",
  "tempfile",
@@ -303,6 +304,8 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "chrono",
+ "cnodes-domain",
+ "cnodes-runtime",
  "ctrlc",
  "flate2",
  "image",
@@ -325,6 +328,55 @@ dependencies = [
  "url",
  "windows-sys 0.101.0",
  "zip",
+]
+
+[[package]]
+name = "cnodes-domain"
+version = "1.2.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "chrono",
+ "flate2",
+ "indexmap",
+ "ipnet",
+ "libc",
+ "percent-encoding",
+ "rayon",
+ "regex",
+ "ring",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "tempfile",
+ "url",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "cnodes-runtime"
+version = "1.2.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "chrono",
+ "cnodes-domain",
+ "ctrlc",
+ "flate2",
+ "indexmap",
+ "ipnet",
+ "libc",
+ "maxminddb",
+ "percent-encoding",
+ "regex",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "tempfile",
+ "url",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
