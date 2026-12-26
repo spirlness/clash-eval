@@ -39,15 +39,13 @@ cargo fetch --locked --manifest-path rust/Cargo.toml
 
 ### 1. 新增代理协议
 
-为避免新增协议在解析、清洗或筛选阶段被静默丢弃，必须同步更新以下 **7 处**：
+协议白名单、手机端支持标记和底座优先级已集中在 `rust/crates/cnodes-core/src/protocols.rs`。
+新增协议时应：
 
-1. `parsing::TYPES`（支持协议白名单）
-2. `parsing` 中的 URI 解析实现
-3. `parsing::is_valid`（协议必填字段校验）
-4. `sanitize::clean_node`（参数规范化与安全清洗）
-5. `build_phone::builder_for`（手机端 URI 序列化）
-6. `select::PHONE_TYPES`（如该协议需要下发至手机端）
-7. `select::BASE_RANK`（如该协议可作为链路底座）
+1. 在 `protocols::PROTOCOLS` 中增加唯一注册项，声明 `ProtocolKind`、名称、`phone_supported` 与 `base_rank`。
+2. 在 `parsing.rs` 中实现 URI 解析和必填字段校验（复用注册表判断协议是否受支持）。
+3. 在 `sanitize::clean_node` 中补充参数规范化与安全清洗。
+4. 若 `phone_supported: true`，必须在 `build_phone::builder_for` 中补充对应序列化实现；`registry_is_unique_and_covers_all_six_protocols` 及解析测试会检查注册表完整性。
 
 ### 2. 新增候选订阅源
 
