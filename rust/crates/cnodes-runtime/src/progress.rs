@@ -21,7 +21,7 @@ impl Progress {
         let n = self.done.fetch_add(1, Ordering::Relaxed) + 1;
         if n == self.total || n.is_multiple_of(self.total.div_ceil(10)) {
             let elapsed = self.start.elapsed().as_secs_f64();
-            crate::util::log(format!(
+            cnodes_domain::util::log(format!(
                 "{} {n}/{} 已用 {elapsed:.1}s 预计剩余 {:.0}s",
                 self.label,
                 self.total,

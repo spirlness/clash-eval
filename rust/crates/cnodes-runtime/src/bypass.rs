@@ -14,7 +14,7 @@ use serde_json::Value;
 use socket2::{SockAddr, Socket};
 
 use crate::net;
-use crate::types::Config;
+use cnodes_domain::types::Config;
 
 /// 直连探测旁路模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,10 +65,10 @@ fn active_slot() -> &'static RwLock<ActiveBypass> {
 }
 
 /// RAII 旁路会话守卫：进入扫描/验证会话时激活，退出或 unwind 时自动清空。
-pub(crate) struct BypassSessionGuard;
+pub struct BypassSessionGuard;
 
 impl BypassSessionGuard {
-    pub(crate) fn activate(active: ActiveBypass) -> Self {
+    pub fn activate(active: ActiveBypass) -> Self {
         let mut guard = active_slot().write().unwrap_or_else(|e| e.into_inner());
         *guard = active;
         Self
@@ -81,7 +81,7 @@ impl Drop for BypassSessionGuard {
     }
 }
 
-pub(crate) fn clear_active() {
+pub fn clear_active() {
     let mut guard = active_slot().write().unwrap_or_else(|e| e.into_inner());
     *guard = ActiveBypass::default();
 }
@@ -699,7 +699,7 @@ fn probe_local_ip_for_gateway(gw: Ipv4Addr, iface: Option<&str>) -> Option<Ipv4A
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config;
+    use crate::runtime_cfg as config;
     use serde_json::json;
 
     #[test]
@@ -746,6 +746,7 @@ mod tests {
             data,
             source: None,
             root: root.path().into(),
+            settings: cnodes_domain::schema::Settings::default(),
         };
         std::fs::write(&src, b"old").unwrap();
         stage_distinct_core_binary(&cfg).unwrap();
@@ -833,6 +834,7 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
             data,
             source: None,
             root: PathBuf::from("."),
+            settings: cnodes_domain::schema::Settings::default(),
         };
         let bind = resolve_outbound_bind(&cfg).unwrap();
         assert_eq!(bind.interface_name, "WLAN");
@@ -848,6 +850,7 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
             data,
             source: None,
             root: root.path().into(),
+            settings: cnodes_domain::schema::Settings::default(),
         };
         let alias = stage_distinct_core_binary(&cfg).unwrap();
         assert!(alias.is_file());

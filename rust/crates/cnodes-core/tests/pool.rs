@@ -43,11 +43,7 @@ fn endpoints(nodes: &[Value]) -> BTreeSet<String> {
 #[test]
 fn pool_keeps_distinct_transport_variants_at_known_endpoints() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = Config {
-        data: config::defaults(),
-        source: None,
-        root: dir.path().to_path_buf(),
-    };
+    let cfg = Config::new(config::defaults(), None, dir.path().to_path_buf());
     let run = Run {
         path: dir.path().join("run"),
     };
@@ -133,11 +129,7 @@ fn pool_keeps_distinct_transport_variants_at_known_endpoints() {
 #[test]
 fn rotated_credentials_reach_verification_and_do_not_retain_the_old_proxy() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = Config {
-        data: config::defaults(),
-        source: None,
-        root: dir.path().to_path_buf(),
-    };
+    let cfg = Config::new(config::defaults(), None, dir.path().to_path_buf());
     let run = Run {
         path: dir.path().join("run"),
     };
@@ -224,11 +216,7 @@ fn rotated_credentials_reach_verification_and_do_not_retain_the_old_proxy() {
 #[test]
 fn pool_counts_known_profiles_and_keeps_first_source_across_files() {
     let tmp = tempfile::tempdir().unwrap();
-    let cfg = Config {
-        data: config::defaults(),
-        source: None,
-        root: tmp.path().into(),
-    };
+    let cfg = Config::new(config::defaults(), None, tmp.path().into());
     let run = Run {
         path: tmp.path().join("run"),
     };
@@ -298,11 +286,7 @@ fn pool_run_resolves_relative_paths_and_missing_base() {
     )
     .unwrap();
     std::fs::write(root.join("sources/small.txt"), "tiny\n").unwrap();
-    let cfg = Config {
-        data: config::defaults(),
-        source: None,
-        root: root.to_path_buf(),
-    };
+    let cfg = Config::new(config::defaults(), None, root.to_path_buf());
     let run = Run {
         path: root.join("run"),
     };

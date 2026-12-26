@@ -28,8 +28,8 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::types::{Config, Node};
-use crate::util::{dump_yaml, log, truthy, value_string};
+use cnodes_domain::types::{Config, Node};
+use cnodes_domain::util::{dump_yaml, log, truthy, value_string};
 
 /// 内核报错里的节点索引，例如 `proxy 1: unsupport proxy type: nope`。
 static PROXY_ERR_RE: LazyLock<Regex> =
@@ -187,14 +187,14 @@ impl PortReservations {
 
 /// 临时内核的代理流量路由模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RoutingMode {
+pub enum RoutingMode {
     Auto,
     Direct,
     Global,
 }
 
 impl RoutingMode {
-    pub(crate) fn parse(raw: &str) -> Result<Self> {
+    pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
             "direct" => Ok(Self::Direct),
@@ -352,7 +352,7 @@ fn resolve_exe(cfg: &Config, require_existing: bool) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
-    let expanded = crate::config::expand_vars(trimmed);
+    let expanded = crate::runtime_cfg::expand_vars(trimmed);
     let candidate = PathBuf::from(&expanded);
     if candidate.is_absolute() {
         return (!require_existing || candidate.is_file()).then_some(candidate);
@@ -379,13 +379,13 @@ fn resolve_exe(cfg: &Config, require_existing: bool) -> Option<PathBuf> {
 }
 
 /// 展开环境变量并解析 `clash.exe` 对应的实际文件路径（支持绝对路径、相对仓库根路径与 `PATH` 裸命令）。
-pub(crate) fn resolve_exe_file(cfg: &Config) -> Option<PathBuf> {
+pub fn resolve_exe_file(cfg: &Config) -> Option<PathBuf> {
     resolve_exe(cfg, true)
 }
 
 /// 展开环境变量并解析 `clash.exe` 路径；含路径分隔符、相对仓库根存在或命中 `PATH` 时返回实际路径，
 /// 否则保留裸命令名以兼容 `PATH` 查找。
-pub(crate) fn resolve_exe_path(cfg: &Config) -> Option<PathBuf> {
+pub fn resolve_exe_path(cfg: &Config) -> Option<PathBuf> {
     resolve_exe(cfg, false)
 }
 
@@ -467,13 +467,13 @@ fn wait_for_test_while(
 }
 
 fn resolve_temp_secret(cfg: &Config) -> Result<String> {
-    let raw = match cfg.get("temp_core.secret") {
+    let raw = match cfg.get_value("temp_core.secret") {
         Some(Value::String(s)) => s.trim().to_string(),
         Some(Value::Null) | None => String::new(),
         Some(_) => cfg.get_str("temp_core.secret", ""),
     };
     if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
-        crate::util::random_hex_token(16)
+        cnodes_domain::util::random_hex_token(16)
     } else {
         Ok(raw)
     }
@@ -717,7 +717,7 @@ pub struct TempCore {
 
 // 请求句柄不持有槽位锁。只有 TempCore 负责结束进程。
 #[derive(Clone)]
-pub(crate) struct CoreClient {
+pub struct CoreClient {
     port: i64,
     secret: String,
     auth_header: String,
@@ -808,10 +808,10 @@ impl TempCore {
     }
 
     /// 每个辅助实例使用独立的数据目录和两个回环端口。
-    pub(crate) fn isolated(
+    pub fn isolated(
         cfg: &Config,
         nodes: Vec<Node>,
-        run: &crate::types::Run,
+        run: &cnodes_domain::types::Run,
         lane: usize,
     ) -> Result<Self> {
         Self::isolated_with(
@@ -825,10 +825,10 @@ impl TempCore {
     }
 
     /// 首轮握手分片用的临时辅助实例，使用独立前缀与日志名，测完即关。
-    pub(crate) fn isolated_handshake(
+    pub fn isolated_handshake(
         cfg: &Config,
         nodes: Vec<Node>,
-        run: &crate::types::Run,
+        run: &cnodes_domain::types::Run,
     ) -> Result<Self> {
         Self::isolated_with(cfg, nodes, run, "scan-hs-", "scan-hs", "temp-core-hs")
     }
@@ -836,7 +836,7 @@ impl TempCore {
     fn isolated_with(
         cfg: &Config,
         nodes: Vec<Node>,
-        run: &crate::types::Run,
+        run: &cnodes_domain::types::Run,
         prefix: &str,
         tag: &str,
         log_name: &str,
@@ -855,7 +855,7 @@ impl TempCore {
         let controller_port = reserved.controller_port;
         let mixed_port = reserved.mixed_port;
         let mut cfg = cfg.clone();
-        cfg.data = crate::config::deep_merge(
+        cfg.data = crate::runtime_cfg::deep_merge(
             &cfg.data,
             &json!({
                 "paths": {"coretest": home.path()},
@@ -875,7 +875,7 @@ impl TempCore {
         Ok(core)
     }
 
-    pub(crate) fn mixed_port(&self) -> i64 {
+    pub fn mixed_port(&self) -> i64 {
         self.cfg.get_i64("temp_core.mixed_port", 7893)
     }
 
@@ -893,7 +893,7 @@ impl TempCore {
     }
 
     // 只修改临时配置，保留节点原始连接身份用于去重、复测和下发。
-    pub(crate) fn restrict_endpoints(
+    pub fn restrict_endpoints(
         &mut self,
         dns: &crate::net::DnsCache,
         tun: &crate::tun::TunGuard,
@@ -904,11 +904,11 @@ impl TempCore {
                 .par_iter()
                 .map(|node| {
                     tun.ensure_active()?;
-                    let Some(host) = crate::util::nstr(node, "server") else {
+                    let Some(host) = cnodes_domain::util::nstr(node, "server") else {
                         return Ok(None);
                     };
                     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-                        return Ok(crate::parsing::public_endpoint(ip).then_some(ip));
+                        return Ok(cnodes_domain::parsing::public_endpoint(ip).then_some(ip));
                     }
                     Ok(crate::net::resolve_tcp_target(node, dns)
                         .map(|a| std::net::IpAddr::V4(*a.ip())))
@@ -920,10 +920,10 @@ impl TempCore {
             let Some(ip) = resolved.next().expect("一条节点对应一次检查") else {
                 changed = true;
                 self.dropped
-                    .push(crate::util::nstr_or(node, "name", "").to_owned());
+                    .push(cnodes_domain::util::nstr_or(node, "name", "").to_owned());
                 return false;
             };
-            let host = crate::util::nstr(node, "server").unwrap_or("");
+            let host = cnodes_domain::util::nstr(node, "server").unwrap_or("");
             if host.parse::<std::net::IpAddr>().is_err() {
                 let ip_str = ip.to_string();
                 if self.pins.get(host).map(String::as_str) != Some(ip_str.as_str()) {
@@ -966,7 +966,7 @@ impl TempCore {
             .map(|user| (user.clone(), self.control.secret.clone()))
     }
 
-    pub(crate) fn route_users(&self) -> Arc<HashMap<String, String>> {
+    pub fn route_users(&self) -> Arc<HashMap<String, String>> {
         Arc::clone(&self.route_users)
     }
 
@@ -1037,7 +1037,7 @@ impl TempCore {
         self.prepare_while(|| Ok(()))
     }
 
-    pub(crate) fn prepare_while(&mut self, ensure_active: impl Fn() -> Result<()>) -> Result<()> {
+    pub fn prepare_while(&mut self, ensure_active: impl Fn() -> Result<()>) -> Result<()> {
         let data_dir = self.cfg.path("paths.coretest", Some("coretest")).ok();
         if self.direct_routing && !can_direct_route(&self.nodes) {
             match self.routing_mode {
@@ -1104,7 +1104,7 @@ impl TempCore {
         self.start_while(|| Ok(()))
     }
 
-    pub(crate) fn start_while(&mut self, ensure_active: impl Fn() -> Result<()>) -> Result<()> {
+    pub fn start_while(&mut self, ensure_active: impl Fn() -> Result<()>) -> Result<()> {
         ensure_active()?;
         let mixed_port = self.cfg.get_i64("temp_core.mixed_port", 7893);
         let reserved = self.port_reservations.take();
@@ -1183,7 +1183,7 @@ impl TempCore {
         bail!("临时内核启动失败：\n{tail}")
     }
 
-    pub(crate) fn control(&self) -> CoreClient {
+    pub fn control(&self) -> CoreClient {
         self.control.clone()
     }
     pub fn api(
@@ -1204,7 +1204,7 @@ impl TempCore {
         self.close_confirmed();
     }
 
-    pub(crate) fn close_confirmed(&mut self) -> bool {
+    pub fn close_confirmed(&mut self) -> bool {
         let mut exited = true;
         if let Some(proc) = self.control.proc.take() {
             let mut child = proc.lock().unwrap_or_else(|err| err.into_inner());
@@ -1260,8 +1260,7 @@ impl CoreClient {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_handle(port: i64) -> Self {
+    pub fn test_handle(port: i64) -> Self {
         Self::new(
             port,
             "pw".to_string(),
@@ -1274,7 +1273,7 @@ impl CoreClient {
         )
     }
 
-    pub(crate) fn ensure_running(&self) -> Result<u32> {
+    pub fn ensure_running(&self) -> Result<u32> {
         let proc = self
             .proc
             .as_ref()
@@ -1433,11 +1432,7 @@ mod tests {
     #[test]
     fn pin_public_answers_without_changing_identity() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = Config {
-            root: dir.path().into(),
-            data: crate::config::defaults(),
-            source: None,
-        };
+        let cfg = Config::new(crate::runtime_cfg::defaults(), None, dir.path().into());
         let tun =
             crate::tun::TunGuard::new_bypass(&cfg, crate::tun::DirectPath::AlreadyOff).unwrap();
         let dns = crate::net::DnsCache::default();
@@ -1581,11 +1576,7 @@ mod tests {
     #[test]
     fn direct_config_uses_in_user_listener_reject_fallback_and_pins() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config {
-            root: dir.path().into(),
-            data: crate::config::defaults(),
-            source: None,
-        };
+        let mut cfg = Config::new(crate::runtime_cfg::defaults(), None, dir.path().into());
         cfg.data["temp_core"]["port"] = json!(9311);
         cfg.data["temp_core"]["mixed_port"] = json!(9312);
         cfg.data["temp_core"]["secret"] = json!("s3cr3t");
@@ -1653,11 +1644,7 @@ mod tests {
         assert!(!can_direct_route(&[make_node("")]));
         assert!(can_direct_route(&[make_node("m0000"), make_node("m0001")]));
 
-        let mut cfg = Config {
-            root: dir.path().into(),
-            data: crate::config::defaults(),
-            source: None,
-        };
+        let mut cfg = Config::new(crate::runtime_cfg::defaults(), None, dir.path().into());
         cfg.data["clash"]["exe"] = json!(dir.path().join("missing-mihomo.exe"));
         cfg.data["temp_core"]["routing_mode"] = json!("direct");
         let mut direct_core = TempCore::for_probe(
@@ -1690,11 +1677,7 @@ mod tests {
     #[test]
     fn temp_core_delay_propagates_controller_or_process_error() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = Config {
-            root: dir.path().into(),
-            data: crate::config::defaults(),
-            source: None,
-        };
+        let cfg = Config::new(crate::runtime_cfg::defaults(), None, dir.path().into());
         let core = TempCore::new(
             &cfg,
             vec![],
@@ -1844,11 +1827,11 @@ mod tests {
     #[test]
     fn runtime_config_pins_host_headers_for_http_h2_and_httpupgrade() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = Config {
-            data: crate::config::defaults(),
-            root: tmp.path().to_path_buf(),
-            source: None,
-        };
+        let mut cfg = Config::new(
+            crate::runtime_cfg::defaults(),
+            None,
+            tmp.path().to_path_buf(),
+        );
         cfg.data["temp_core"]["port"] = json!(19091);
         cfg.data["temp_core"]["mixed_port"] = json!(19092);
         let uuid = "11111111-1111-4111-8111-111111111111";
@@ -1959,11 +1942,7 @@ mod tests {
     #[test]
     fn temp_core_config_synced_tracks_mutations_and_skips_redundant_dump() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config {
-            root: dir.path().into(),
-            data: crate::config::defaults(),
-            source: None,
-        };
+        let mut cfg = Config::new(crate::runtime_cfg::defaults(), None, dir.path().into());
         let reserved = PortReservations::reserve().unwrap();
         cfg.data["temp_core"]["port"] = json!(reserved.controller_port);
         cfg.data["temp_core"]["mixed_port"] = json!(reserved.mixed_port);
@@ -2135,11 +2114,7 @@ mod tests {
     fn resolve_exe_file_finds_bare_path_command() {
         let root = tempfile::tempdir().unwrap();
         let bare = if cfg!(windows) { "cmd" } else { "sh" };
-        let mut cfg = Config {
-            root: root.path().into(),
-            data: crate::config::defaults(),
-            source: None,
-        };
+        let mut cfg = Config::new(crate::runtime_cfg::defaults(), None, root.path().into());
         cfg.data["clash"]["exe"] = json!(bare);
         let found = resolve_exe_file(&cfg).expect("PATH 中的裸命令应解析到文件");
         assert!(found.is_file());

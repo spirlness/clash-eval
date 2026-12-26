@@ -41,16 +41,18 @@ const CHECKS: [Check; 4] = [
     ("github", "https://api.github.com/zen"),
 ];
 
-struct CheckPlan<'a> {
-    require: &'a Value,
+struct CheckPlan {
+    require: Value,
     sites: Vec<Check>,
 }
 
 pub(crate) fn validate_rules(cfg: &Config) -> Result<()> {
     check_plan(cfg, false).map(drop)
 }
-fn check_plan(cfg: &Config, diagnostics: bool) -> Result<CheckPlan<'_>> {
-    let require = cfg.get("verify.require").context("缺少 verify.require")?;
+fn check_plan(cfg: &Config, diagnostics: bool) -> Result<CheckPlan> {
+    let require = cfg
+        .get_value("verify.require")
+        .context("缺少 verify.require")?;
     let rules = require
         .as_object()
         .filter(|rules| !rules.is_empty())
@@ -111,11 +113,7 @@ fn same_status(got: &Value, want: &Value) -> bool {
 // 执行验证
 // ---------------------------------------------------------------------------
 
-fn prepare_selection<'a>(
-    cfg: &'a Config,
-    run: &Run,
-    args: &VerifyArgs,
-) -> Result<(CheckPlan<'a>, Vec<Node>)> {
+fn prepare_selection(cfg: &Config, run: &Run, args: &VerifyArgs) -> Result<(CheckPlan, Vec<Node>)> {
     let plan = check_plan(cfg, args.diagnostics)?;
     let scan_raw = util::read_json(&run.file("scan.json"), Value::Null)?;
     if scan_raw.is_null() {
@@ -185,7 +183,7 @@ pub(crate) fn run_for_maintain(
 fn run_observed(
     cfg: &Config,
     run: &Run,
-    plan: &CheckPlan<'_>,
+    plan: &CheckPlan,
     sel: &mut [Node],
     check: &dyn Fn() -> Result<()>,
     observe: &mut dyn FnMut(MaintainStep),
@@ -286,7 +284,7 @@ impl ActiveBackend {
         cores: &CorePool,
         tun: &crate::tun::TunGuard,
         retry: bool,
-        plan: &CheckPlan<'_>,
+        plan: &CheckPlan,
         res: &mut Map<String, Value>,
         check: impl Fn() -> Map<String, Value>,
         retry_backoff_us: &std::sync::atomic::AtomicUsize,
@@ -296,7 +294,7 @@ impl ActiveBackend {
         match self {
             Self::Direct { direct, .. } => {
                 cores.ensure_primary_running(&direct.control)?;
-                if retry && isolated_transport(res, plan.require) {
+                if retry && isolated_transport(res, &plan.require) {
                     tun.ensure_active()?;
                     let at = Instant::now();
                     cores.stats.wait(RETRY_BACKOFF);
@@ -312,7 +310,7 @@ impl ActiveBackend {
                     cores.ensure_primary_running(&direct.control)?;
                     final_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     final_recovered.fetch_add(
-                        usize::from(https_ok(res, plan.require)),
+                        usize::from(https_ok(res, &plan.require)),
                         std::sync::atomic::Ordering::Relaxed,
                     );
                 }
@@ -339,7 +337,7 @@ fn verify_selected(
     sel: &mut [Node],
     cores: &CorePool,
     tun: &crate::tun::TunGuard,
-    plan: &CheckPlan<'_>,
+    plan: &CheckPlan,
 ) -> Result<()> {
     let launch_started = Instant::now();
     let concurrency = cfg.concurrency()?;
@@ -524,7 +522,7 @@ fn verify_selected(
             }
             if !retried {
                 first_failed.fetch_add(
-                    usize::from(!https_ok(&first, plan.require)),
+                    usize::from(!https_ok(&first, &plan.require)),
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 first_transport.fetch_add(
@@ -533,7 +531,7 @@ fn verify_selected(
                 );
             }
             let mut node = node;
-            let (mut res, retried) = if !retried && retry && retryable(&first, plan.require) {
+            let (mut res, retried) = if !retried && retry && retryable(&first, &plan.require) {
                 tun.ensure_active()?;
                 match pending.defer((idx, node), RETRY_BACKOFF, lanes) {
                     Ok(()) => {
@@ -545,7 +543,7 @@ fn verify_selected(
                 // At the tail, avoid another switch and keep ownership until all checks finish.
                 let mut initial = Some(first);
                 attempt_group_with_wait(
-                    plan.require,
+                    &plan.require,
                     true,
                     RETRY_BACKOFF,
                     || initial.take().unwrap_or_else(|| cores.stats.request(check)),
@@ -579,11 +577,11 @@ fn verify_selected(
                     return Ok(());
                 }
                 retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if https_ok(&res, plan.require) {
+                if https_ok(&res, &plan.require) {
                     recovered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            let good = https_ok(&res, plan.require);
+            let good = https_ok(&res, &plan.require);
 
             util::log(format!(
                 "  {} {:>5}ms {:<9} {}:{} exit={} g={} go={} cf={} gh={}",
@@ -775,6 +773,7 @@ mod tests {
             data: crate::config::defaults(),
             source: None,
             root: ".".into(),
+            settings: crate::schema::Settings::default(),
         }
     }
 
@@ -802,9 +801,9 @@ mod tests {
             regular_results.keys().collect::<Vec<_>>(),
             ["gstatic", "google", "cf"]
         );
-        assert!(https_ok(&regular_results, regular.require));
+        assert!(https_ok(&regular_results, &regular.require));
         let diagnostic_results = run_checks(&diagnostic.sites, check);
-        assert!(https_ok(&diagnostic_results, diagnostic.require));
+        assert!(https_ok(&diagnostic_results, &diagnostic.require));
         assert_eq!(
             diagnostic_results.keys().collect::<Vec<_>>(),
             ["gstatic", "google", "cf", "github"]
@@ -813,7 +812,7 @@ mod tests {
         cfg.data["verify"]["require"]["github"] = Value::from(200);
         let required = check_plan(&cfg, false).unwrap();
         assert_eq!(required.sites, CHECKS);
-        assert!(!https_ok(&diagnostic_results, required.require));
+        assert!(!https_ok(&diagnostic_results, &required.require));
     }
 
     #[test]

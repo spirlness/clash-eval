@@ -7,8 +7,8 @@ use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
-use crate::types::Config;
-use crate::util::log;
+use cnodes_domain::types::Config;
+use cnodes_domain::util::log;
 
 pub const DEFAULT_PREFIX: &str = "cnodes";
 const TASK_LOG_LIMIT: u64 = 5 * 1024 * 1024;
@@ -54,7 +54,7 @@ pub fn install(cfg: &Config, opts: &InstallOptions<'_>) -> Result<Installed> {
     let times = daily_schedule_times(opts.daily_at, opts.every_hours)?;
     let normalized_bypass = match opts.bypass {
         Some(raw) => {
-            crate::config::validate_bypass_mode(raw)?;
+            crate::runtime_cfg::validate_bypass_mode(raw)?;
             Some(raw.trim().to_ascii_lowercase())
         }
         None => None,
@@ -651,11 +651,7 @@ mod tests {
     #[test]
     fn task_plan_includes_silent_vbs_and_legacy_scripts() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = Config {
-            root: dir.path().to_owned(),
-            source: None,
-            data: crate::config::defaults(),
-        };
+        let cfg = Config::new(crate::runtime_cfg::defaults(), None, dir.path().to_owned());
         let raw = task_plan(
             &cfg,
             "install",
@@ -720,11 +716,11 @@ mod tests {
 
     #[test]
     fn task_prefix_rejects_injection_characters() {
-        let mut cfg = Config {
-            data: crate::config::defaults(),
-            source: None,
-            root: PathBuf::from(r"F:\repo"),
-        };
+        let mut cfg = Config::new(
+            crate::runtime_cfg::defaults(),
+            None,
+            PathBuf::from(r"F:\repo"),
+        );
         assert_eq!(task_prefix(&cfg).unwrap(), "cnodes");
         cfg.data["ops"]["task_prefix"] = serde_json::json!("bad name");
         assert!(task_prefix(&cfg).is_err());
@@ -745,11 +741,7 @@ mod tests {
     #[test]
     fn simulated_task_lifecycle() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config {
-            root: dir.path().to_owned(),
-            source: None,
-            data: crate::config::defaults(),
-        };
+        let mut cfg = Config::new(crate::runtime_cfg::defaults(), None, dir.path().to_owned());
         cfg.data["ops"]["task_prefix"] = serde_json::json!("custom");
         std::fs::create_dir_all(dir.path().join("data/ops")).unwrap();
         let times = daily_schedule_times("09:00", Some(3)).unwrap();

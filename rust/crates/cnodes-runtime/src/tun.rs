@@ -70,7 +70,7 @@ pub fn recover_pending(cfg: &Config) -> Result<()> {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum DirectPath {
+pub enum DirectPath {
     #[default]
     Unconfirmed,
     AlreadyOff,
@@ -80,7 +80,7 @@ pub(crate) enum DirectPath {
 }
 
 impl DirectPath {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Unconfirmed => "unconfirmed",
             Self::AlreadyOff => "already_off",
@@ -106,7 +106,7 @@ enum State {
     Finished,
 }
 
-pub(crate) struct TunGuard {
+pub struct TunGuard {
     cfg: Config,
     path: PathBuf,
     state: Mutex<State>,
@@ -115,7 +115,7 @@ pub(crate) struct TunGuard {
 }
 
 impl TunGuard {
-    pub(crate) fn new(cfg: &Config) -> Result<Self> {
+    pub fn new(cfg: &Config) -> Result<Self> {
         Ok(Self {
             cfg: cfg.clone(),
             path: journal(cfg)?,
@@ -126,7 +126,7 @@ impl TunGuard {
     }
 
     /// 旁路模式（不触碰线上 Clash TUN）：不写 `tun-recovery.json`，退出时不发 PATCH。
-    pub(crate) fn new_bypass(cfg: &Config, path: DirectPath) -> Result<Self> {
+    pub fn new_bypass(cfg: &Config, path: DirectPath) -> Result<Self> {
         Ok(Self {
             cfg: cfg.clone(),
             path: journal(cfg)?,
@@ -139,7 +139,7 @@ impl TunGuard {
         })
     }
 
-    pub(crate) fn disable(&self) -> Result<()> {
+    pub fn disable(&self) -> Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         if self.cancelled() || !matches!(*state, State::Ready | State::BypassActive) {
             bail!("TUN 操作已取消");
@@ -179,14 +179,14 @@ impl TunGuard {
         Ok(())
     }
 
-    pub(crate) fn cancel(&self) {
+    pub fn cancel(&self) {
         self.cancelled
             .store(true, std::sync::atomic::Ordering::Release);
     }
-    pub(crate) fn cancelled(&self) -> bool {
+    pub fn cancelled(&self) -> bool {
         self.cancelled.load(std::sync::atomic::Ordering::Acquire)
     }
-    pub(crate) fn ensure_active(&self) -> Result<()> {
+    pub fn ensure_active(&self) -> Result<()> {
         if self.cancelled() {
             bail!("直连操作已取消");
         }
@@ -197,7 +197,7 @@ impl TunGuard {
         Ok(())
     }
 
-    pub(crate) fn restore(&self) -> Result<()> {
+    pub fn restore(&self) -> Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         if let State::Pending(original) | State::Restoring(original) = *state {
             *state = State::Restoring(original);
@@ -212,7 +212,7 @@ impl TunGuard {
         Ok(())
     }
 
-    pub(crate) fn timing(&self) -> Value {
+    pub fn timing(&self) -> Value {
         let timing = self.timing.lock().unwrap_or_else(|err| err.into_inner());
         let off_ms = match timing.path {
             DirectPath::DisableTun => timing
@@ -229,7 +229,7 @@ impl TunGuard {
             "off_ms": off_ms,
         })
     }
-    pub(crate) fn finish<T>(&self, result: Result<T>) -> Result<T> {
+    pub fn finish<T>(&self, result: Result<T>) -> Result<T> {
         match (result, self.restore()) {
             (result, Ok(())) => result,
             (Ok(_), Err(restore)) => Err(restore),
@@ -237,7 +237,7 @@ impl TunGuard {
         }
     }
 
-    pub(crate) fn restore_or_log(&self) {
+    pub fn restore_or_log(&self) {
         if let Err(err) = self.restore() {
             util::log(format!("!! {err:#}"));
         }
@@ -253,7 +253,7 @@ impl Drop for TunGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config;
+    use crate::runtime_cfg as config;
     use serde_json::json;
 
     #[test]
@@ -278,6 +278,7 @@ mod tests {
             data,
             source: None,
             root: tmp.path().to_path_buf(),
+            settings: cnodes_domain::schema::Settings::default(),
         };
 
         let err = recover_pending(&cfg).expect_err("跨控制器恢复记录必须被拒绝");
@@ -310,6 +311,7 @@ mod tests {
             data,
             source: None,
             root: tmp.path().to_path_buf(),
+            settings: cnodes_domain::schema::Settings::default(),
         };
         let direct = TunGuard::new(&cfg).unwrap();
         assert!(direct.disable().is_err());

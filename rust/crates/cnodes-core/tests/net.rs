@@ -122,6 +122,7 @@ fn test_config(controller: &str, proxy: &str, proxy_first: bool) -> Config {
         data,
         source: None,
         root: std::env::temp_dir(),
+        settings: cnodes_core::schema::Settings::default(),
     }
 }
 

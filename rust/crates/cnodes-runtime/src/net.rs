@@ -15,8 +15,8 @@ use reqwest::{Method, Proxy};
 use serde_json::{json, Value};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
-use crate::types::{Config, Node};
 use crate::util;
+use cnodes_domain::types::{Config, Node};
 
 /// 订阅源下载使用的 User-Agent（与 Python `net.UA` 一致）。
 const UA: &str = "clash-eval/1.0";
@@ -24,7 +24,7 @@ const UA: &str = "clash-eval/1.0";
 /// 控制器请求的默认超时（Python `api` 的默认参数）。
 const DEFAULT_API_TIMEOUT: Duration = Duration::from_secs(20);
 
-pub(crate) fn controller_endpoint(cfg: &Config) -> String {
+pub fn controller_endpoint(cfg: &Config) -> String {
     let base = cfg.get_str("clash.controller", "http://127.0.0.1:9097");
     base.trim_end_matches('/').to_string()
 }
@@ -46,7 +46,7 @@ pub fn api(
         .error_for_status()?
         .text()?)
 }
-pub(crate) fn controller_request(
+pub fn controller_request(
     cfg: &Config,
     path: &str,
     method: &str,
@@ -179,15 +179,14 @@ pub fn tcp_probe(node: &Node, timeout: Duration) -> Option<(String, i64)> {
     tcp_probe_timed(node, timeout, &DnsCache::default()).connected
 }
 
-pub(crate) struct TcpProbe {
+pub struct TcpProbe {
     pub connected: Option<(String, i64)>,
     pub resolve_time: Duration,
     pub connect_time: Duration,
 }
 
-pub(crate) type DnsCache =
-    std::sync::Mutex<std::collections::HashMap<String, Option<std::net::Ipv4Addr>>>;
-pub(crate) fn tcp_probe_timed(node: &Node, timeout: Duration, dns: &DnsCache) -> TcpProbe {
+pub type DnsCache = std::sync::Mutex<std::collections::HashMap<String, Option<std::net::Ipv4Addr>>>;
+pub fn tcp_probe_timed(node: &Node, timeout: Duration, dns: &DnsCache) -> TcpProbe {
     let started = Instant::now();
     let target = resolve_tcp_target(node, dns);
     let resolve_time = started.elapsed();
@@ -200,7 +199,7 @@ pub(crate) fn tcp_probe_timed(node: &Node, timeout: Duration, dns: &DnsCache) ->
     }
 }
 
-pub(crate) fn effective_tcp_workers(workers: usize, count: usize) -> usize {
+pub fn effective_tcp_workers(workers: usize, count: usize) -> usize {
     let cap = if cfg!(windows) { 256 } else { 1024 };
     workers.clamp(1, cap).min(count)
 }
@@ -233,7 +232,7 @@ fn repeat_budget_never_cuts_a_possible_improvement() {
 }
 
 /// 批量并发 TCP 探活：纯 IP 优先零等待直发，同域名去重解析，按原始下标回填结果。
-pub(crate) fn tcp_probe_batch<'a>(
+pub fn tcp_probe_batch<'a>(
     todo: &[(&'a str, &Node)],
     timeout: Duration,
     dns: &DnsCache,
@@ -271,7 +270,7 @@ pub(crate) fn tcp_probe_batch<'a>(
                     continue;
                 };
                 if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-                    if crate::parsing::public_endpoint(ip.into()) && port != 0 {
+                    if cnodes_domain::parsing::public_endpoint(ip.into()) && port != 0 {
                         let _ = tx.send((idx, SocketAddrV4::new(ip, port)));
                     } else {
                         on_done();
@@ -290,7 +289,8 @@ pub(crate) fn tcp_probe_batch<'a>(
                     if let Some(cached) = cache.as_ref().and_then(|map| map.get(&host)) {
                         match cached {
                             Some(ip)
-                                if crate::parsing::public_endpoint((*ip).into()) && port != 0 =>
+                                if cnodes_domain::parsing::public_endpoint((*ip).into())
+                                    && port != 0 =>
                             {
                                 let _ = tx.send((idx, SocketAddrV4::new(*ip, port)));
                             }
@@ -332,7 +332,7 @@ pub(crate) fn tcp_probe_batch<'a>(
                             break;
                         }
                         let valid = resolved_ip.filter(|addr| {
-                            crate::parsing::public_endpoint((*addr).into()) && port != 0
+                            cnodes_domain::parsing::public_endpoint((*addr).into()) && port != 0
                         });
                         if let Some(addr) = valid {
                             let _ = tx.send((idx, SocketAddrV4::new(addr, port)));
@@ -665,7 +665,7 @@ fn connect_batch(
 }
 
 /// 实际节点域名可能被系统 DNS 映射为 TUN Fake-IP，而数字控制目标不会。
-pub(crate) fn has_fake_dns(nodes: &[&Node], dns: &DnsCache, workers: usize) -> Result<bool> {
+pub fn has_fake_dns(nodes: &[&Node], dns: &DnsCache, workers: usize) -> Result<bool> {
     if nodes.is_empty() {
         return Ok(false);
     }
@@ -680,9 +680,10 @@ pub(crate) fn has_fake_dns(nodes: &[&Node], dns: &DnsCache, workers: usize) -> R
     }))
 }
 
-pub(crate) fn resolve_tcp_target(node: &Node, dns: &DnsCache) -> Option<SocketAddrV4> {
-    lookup_target(node, dns)
-        .filter(|addr| crate::parsing::public_endpoint((*addr.ip()).into()) && addr.port() != 0)
+pub fn resolve_tcp_target(node: &Node, dns: &DnsCache) -> Option<SocketAddrV4> {
+    lookup_target(node, dns).filter(|addr| {
+        cnodes_domain::parsing::public_endpoint((*addr.ip()).into()) && addr.port() != 0
+    })
 }
 
 // Fake-IP 检测需要原始解析结果，发起连接前必须通过上面的公网检查。
@@ -758,8 +759,8 @@ pub fn fetch(url: &str, cfg: &Config, timeout: Option<Duration>) -> Result<Vec<u
         .map(|(bytes, _)| bytes)
 }
 
-pub(crate) fn size_limit(cfg: &Config, key: &str, default: u64) -> Result<u64> {
-    match cfg.get(key) {
+pub fn size_limit(cfg: &Config, key: &str, default: u64) -> Result<u64> {
+    match cfg.get_value(key) {
         None => Ok(default),
         Some(value) => value
             .as_u64()
@@ -768,7 +769,7 @@ pub(crate) fn size_limit(cfg: &Config, key: &str, default: u64) -> Result<u64> {
     }
 }
 
-pub(crate) fn download_limit(cfg: &Config) -> Result<u64> {
+pub fn download_limit(cfg: &Config) -> Result<u64> {
     size_limit(cfg, "fetch.max_download_bytes", 8 * 1024 * 1024)
 }
 
@@ -780,22 +781,18 @@ fn fetch_timeout(cfg: &Config) -> Duration {
 
 #[test]
 fn fractional_fetch_timeout() {
-    let mut cfg = Config {
-        data: crate::config::defaults(),
-        root: Default::default(),
-        source: None,
-    };
+    let mut cfg = Config::new(crate::runtime_cfg::defaults(), None, Default::default());
     assert_eq!(fetch_timeout(&cfg), Duration::from_secs(15));
     for (seconds, ms) in [(0.5, 500), (1.9, 1900), (15.0, 15000), (30.0, 30000)] {
         cfg.data["fetch"]["timeout"] = serde_json::json!(seconds);
-        crate::config::validate(&cfg).unwrap();
+        crate::runtime_cfg::validate(&cfg).unwrap();
         assert_eq!(fetch_timeout(&cfg), Duration::from_millis(ms));
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum FetchErrorKind {
+pub enum FetchErrorKind {
     Http,
     Timeout,
     Connect,
@@ -814,7 +811,7 @@ impl FetchErrorKind {
         Self::Other,
     ];
 
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Http => "http",
             Self::Timeout => "timeout",
@@ -825,7 +822,7 @@ impl FetchErrorKind {
         }
     }
 
-    pub(crate) fn parse(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|kind| kind.as_str() == s)
     }
 
@@ -842,14 +839,14 @@ impl FetchErrorKind {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct FetchError {
+pub struct FetchError {
     pub message: String,
     pub kind: FetchErrorKind,
     pub both_unreachable: bool,
 }
 
 impl FetchError {
-    pub(crate) fn new(kind: FetchErrorKind, message: impl Into<String>) -> Self {
+    pub fn new(kind: FetchErrorKind, message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             kind,
@@ -857,8 +854,7 @@ impl FetchError {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_both_unreachable(mut self) -> Self {
+    pub fn with_both_unreachable(mut self) -> Self {
         self.both_unreachable = true;
         self
     }
@@ -912,22 +908,22 @@ impl RouteFailure {
 
 type RouteClient = std::result::Result<Client, RouteFailure>;
 
-pub(crate) struct FetchClients {
+pub struct FetchClients {
     total_timeout: Option<Duration>,
     timeout: Duration,
     order: Vec<(RouteLabel, RouteClient)>,
 }
 
 impl FetchClients {
-    pub(crate) fn new(cfg: &Config, timeout: Option<Duration>) -> Self {
+    pub fn new(cfg: &Config, timeout: Option<Duration>) -> Self {
         let timeout = match timeout {
             Some(value) if !value.is_zero() => value,
             _ => fetch_timeout(cfg),
         };
         let proxy = cfg
-            .get("network.proxy")
-            .filter(|value| util::truthy(value))
-            .map(util::value_string);
+            .get_value("network.proxy")
+            .filter(util::truthy)
+            .map(|v| util::value_string(&v));
         let proxy_first = cfg.get_bool("network.fetch_proxy_first", true);
         let direct = build_fetch_client(None, timeout)
             .map_err(|err| route_failure(RouteLabel::Direct, &err));
@@ -957,7 +953,7 @@ impl FetchClients {
         }
     }
 
-    pub(crate) fn fetch_file_until(
+    pub fn fetch_file_until(
         &self,
         url: &str,
         directory: &Path,
@@ -969,7 +965,7 @@ impl FetchClients {
         })
     }
 
-    pub(crate) fn fetch_into<W: Write>(
+    pub fn fetch_into<W: Write>(
         &self,
         url: &str,
         limit: u64,
@@ -1126,7 +1122,7 @@ fn route_failure(label: RouteLabel, error: &reqwest::Error) -> RouteFailure {
 }
 
 fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
-    !crate::parsing::public_endpoint(ip)
+    !cnodes_domain::parsing::public_endpoint(ip)
 }
 
 fn origin_is_loopback(origin: Option<&url::Url>) -> bool {
@@ -1310,7 +1306,7 @@ fn fetch_with_client(
     request.send()?.error_for_status()
 }
 
-pub(crate) enum CopyError {
+pub enum CopyError {
     Read(io::Error),
     Write(io::Error),
     Limit,
@@ -1320,7 +1316,7 @@ pub(crate) enum CopyError {
 
 /// 带总截止时间与取消检查的流式限长拷贝，避免慢速滴流无限重置单次读超时，
 /// 并多读一字节以区分恰好达限与超限。
-pub(crate) fn copy_limited_until_cancel(
+pub fn copy_limited_until_cancel(
     reader: &mut impl Read,
     writer: &mut impl Write,
     limit: u64,
@@ -1398,7 +1394,9 @@ mod tests {
     #[test]
     fn public_check_applies_to_both_literals_and_cache_hits() {
         for host in ["::1", "ff02::1", "::ffff:224.0.0.1", "::ffff:127.0.0.1"] {
-            assert!(!crate::parsing::public_endpoint(host.parse().unwrap()));
+            assert!(!cnodes_domain::parsing::public_endpoint(
+                host.parse().unwrap()
+            ));
         }
         let dns = DnsCache::default();
         let mut node: Node =

@@ -4,6 +4,14 @@
 //! 电脑端组装顺序固定为 `bases + existing_direct + new_direct + chained`，
 //! 分组里的 `proxies` 按首次出现顺序去重。
 
+#[cfg(test)]
+fn test_defaults() -> serde_json::Value {
+    serde_json::json!({
+        "pc": {"regions": ["US"], "max_bases": 4, "base_max_ms": 3500, "keep_base_max_ms": 800, "direct_max_ms": 4000, "direct_per_region": 3, "group_regions": ["US"], "group_main": "m", "group_auto": "a", "group_base": "b"},
+        "phone": {"regions": ["HK"], "extra_regions": [], "max_per_region": 2}
+    })
+}
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
@@ -114,8 +122,8 @@ pub fn compose_pc(cfg: &Config, verified: &[Node], sub: &Value) -> Result<(Value
     let group_auto = cfg.get_str("pc.group_auto", "⚡ 自动优选");
     let group_base = cfg.get_str("pc.group_base", "🧱 链路底座");
     let test_url = cfg
-        .get("clash.test_url")
-        .map(value_string)
+        .get_value("clash.test_url")
+        .map(|v| value_string(&v))
         .unwrap_or_else(|| "None".to_string());
 
     let surv: Vec<&Node> = verified
@@ -537,11 +545,7 @@ fn subscription_proxies(root: &Map<String, Value>) -> Result<Vec<&Node>> {
 
 #[test]
 fn direct_name_skips_occupied_sequence() {
-    let mut cfg = Config {
-        data: crate::config::defaults(),
-        root: Default::default(),
-        source: None,
-    };
+    let mut cfg = Config::new(test_defaults(), None, Default::default());
     cfg.data["pc"]["max_bases"] = json!(0);
     let old = json!({"name":"US02-ss-direct-0.20s","server":"a.example","type":"ss","port":443});
     let mut first = old.clone();
@@ -579,11 +583,7 @@ fn output_proxy_strips_routing_control_fields() {
 
 #[test]
 fn compose_pc_preserves_stable_order_and_ownership_assembly() {
-    let mut cfg = Config {
-        data: crate::config::defaults(),
-        root: Default::default(),
-        source: None,
-    };
+    let mut cfg = Config::new(test_defaults(), None, Default::default());
     cfg.data["pc"]["max_bases"] = json!(1);
     cfg.data["pc"]["direct_per_region"] = json!(2);
     cfg.data["pc"]["regions"] = json!(["HK", "US"]);

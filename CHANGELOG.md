@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-26
+
+### Breaking changes
+
+- 生产配置强制要求 `schema_version: 2`（强类型 `Settings`，拒绝未知键与端口冲突）。1.x 配置使用 `cnodes config migrate --apply` 自动备份并迁移到 `config/settings.yaml.v1.bak`；`cnodes init` 直接生成 v2 配置。
+- 引入统一 v2 退出码：配置错误 `3`、锁冲突 `7`、下发失败并已回滚 `9`、恢复失败需干预 `10`、健康检查异常 `11`。
+- 新增 `maintain --publish none|phone|both` 明确发布目标，`--publish none` 强制只预览，`--publish both` 等同于 `--apply`。
+
+### Architecture
+
+- 物理拆分为四个独立 crate：`cnodes-cli`、`cnodes-core`（流程编排）、`cnodes-domain`（类型、强类型配置、协议注册表、解析清洗、选点策略、节点状态类型与质量规则）、`cnodes-runtime`（内核生命周期、网络与 DNS、TUN 与旁路、状态目录、计划任务、事务、MMDB、互斥锁）。
+- `Config` 携带强类型 `settings` 作为数据源，新增类型化节点状态 `Candidate` 与 `VerifiedNode`（只能通过 HTTPS 验证构造）和纯质量策略模块 `quality`。
+- 新增 `cnodes recover` 显式恢复未完成 TUN 与下发事务，支持 `--json`。
+
+### Security and quality
+
+- 集成 `cargo-deny`（漏洞公告、许可证、来源策略，配置于 `rust/deny.toml`）与 `cargo-llvm-cov` 覆盖率基线门禁（70%），实测全工作区行覆盖率约 76%。
+- 严格 Live 验收兼容 v2 配置，实网收据继续在 `release-receipts` 分支绑定精确二进制 SHA-256。
+
 ## [1.3.0] - 2026-12-26
 
 ### Fixed

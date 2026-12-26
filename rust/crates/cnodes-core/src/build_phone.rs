@@ -147,8 +147,8 @@ pub(crate) fn format_host_port(host: &str, port: &str) -> String {
 
 /// 局域网 IP（`phone.host=auto` 时探测）。
 pub fn lan_ip(cfg: &Config) -> String {
-    let host = match cfg.get("phone.host") {
-        Some(value) => value_string(value),
+    let host = match cfg.get_value("phone.host") {
+        Some(value) => value_string(&value),
         None => "auto".to_string(),
     };
     if !host.is_empty() && host != "auto" {
@@ -988,11 +988,7 @@ mod tests {
         let item_png =
             render_qr_png("vless://example", &dir.path().join("01-vless.png")).expect("节点二维码");
 
-        let cfg = Config {
-            data: crate::config::defaults(),
-            source: None,
-            root: PathBuf::from("."),
-        };
+        let cfg = Config::new(crate::config::defaults(), None, PathBuf::from("."));
         let run = Run {
             path: PathBuf::from("data/runs/20261209-1700"),
         };

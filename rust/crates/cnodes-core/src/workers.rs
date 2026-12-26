@@ -307,6 +307,7 @@ mod tests {
             data,
             root: root.path().into(),
             source: None,
+            settings: crate::schema::Settings::default(),
         };
         let node: Node = serde_json::from_value(json!({"server":"localhost","port":443})).unwrap();
         let dns = net::DnsCache::default();
@@ -367,11 +368,7 @@ mod tests {
     #[test]
     fn sleep_while_active_aborts_promptly_when_cancelled() {
         let root = tempfile::tempdir().unwrap();
-        let cfg = Config {
-            data: crate::config::defaults(),
-            root: root.path().into(),
-            source: None,
-        };
+        let cfg = Config::new(crate::config::defaults(), None, root.path().into());
         let tun = Arc::new(TunGuard::new_bypass(&cfg, DirectPath::Interface).unwrap());
         let tun_bg = Arc::clone(&tun);
         let started = Instant::now();
@@ -395,6 +392,7 @@ mod tests {
             data,
             root: root.path().into(),
             source: None,
+            settings: crate::schema::Settings::default(),
         };
         let run = Run {
             path: root.path().into(),

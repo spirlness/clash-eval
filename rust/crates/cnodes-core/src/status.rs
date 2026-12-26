@@ -678,11 +678,7 @@ mod tests {
 
     fn temp_config() -> (tempfile::TempDir, Config) {
         let dir = tempfile::tempdir().expect("创建临时目录");
-        let cfg = Config {
-            data: config::defaults(),
-            source: None,
-            root: dir.path().to_path_buf(),
-        };
+        let cfg = Config::new(config::defaults(), None, dir.path().to_path_buf());
         (dir, cfg)
     }
 

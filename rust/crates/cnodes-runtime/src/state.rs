@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Result};
 
-use crate::types::{Config, Run};
-use crate::util::now_tag;
+use cnodes_domain::types::{Config, Run};
+use cnodes_domain::util::now_tag;
 
 pub fn runs_root(cfg: &Config) -> PathBuf {
     cfg.path("paths.data", Some("data"))
@@ -122,11 +122,11 @@ mod tests {
     #[test]
     fn latest_run_is_selected_by_creation_time_even_after_a_custom_run() {
         let root = tempfile::tempdir().unwrap();
-        let cfg = Config {
-            data: crate::config::defaults(),
-            source: None,
-            root: root.path().to_path_buf(),
-        };
+        let cfg = Config::new(
+            crate::runtime_cfg::defaults(),
+            None,
+            root.path().to_path_buf(),
+        );
 
         let manual = new_run(&cfg, Some("manual-check")).unwrap();
         std::thread::sleep(Duration::from_millis(100));
@@ -142,11 +142,11 @@ mod tests {
     #[test]
     fn new_run_rejects_traversal_and_nested_tags() {
         let root = tempfile::tempdir().unwrap();
-        let cfg = Config {
-            data: crate::config::defaults(),
-            source: None,
-            root: root.path().to_path_buf(),
-        };
+        let cfg = Config::new(
+            crate::runtime_cfg::defaults(),
+            None,
+            root.path().to_path_buf(),
+        );
         for bad in ["", ".", "..", "../escape", "a/b", "a\\b", "a\0b"] {
             assert!(new_run(&cfg, Some(bad)).is_err(), "should reject {bad:?}");
         }

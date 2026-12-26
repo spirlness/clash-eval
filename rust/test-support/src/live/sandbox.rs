@@ -239,6 +239,9 @@ pub fn with_sandbox(
     clash.insert("secret".into(), json!(sandbox.target.token));
     clash.insert("tun".into(), json!(false));
     clash.insert("exe".into(), json!(exe));
+    if let Some(obj) = cfg.as_object_mut() {
+        obj.insert("schema_version".into(), json!(2));
+    }
     save(&trial.join("settings.json"), cfg)?;
 
     let mut restore = Restore(Some(station));

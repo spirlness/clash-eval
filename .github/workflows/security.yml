@@ -1,0 +1,42 @@
+name: Security and coverage
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "30 18 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cargo-deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: rust/Cargo.toml
+          command: check
+          arguments: advisories licenses bans sources
+
+  coverage-baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Measure domain and core coverage baseline
+        run: |
+          cargo llvm-cov --locked --workspace --manifest-path rust/Cargo.toml --json --summary-only > coverage.json
+          python3 - <<'PY'
+          import json
+          d=json.load(open("coverage.json"))
+          t=d["data"][0]["totals"]
+          lines=t["lines"]["percent"]
+          print(f"Workspace line coverage baseline: {lines:.2f}%")
+          assert lines >= 70.0, f"Coverage regressed below 70% baseline: {lines:.2f}%"
+          PY
