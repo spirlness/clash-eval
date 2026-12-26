@@ -16,6 +16,7 @@ fn test_config(over: Value) -> Config {
         data: config::deep_merge(&config::defaults(), &over),
         source: None,
         root: PathBuf::from("."),
+        settings: cnodes_core::schema::Settings::default(),
     }
 }
 

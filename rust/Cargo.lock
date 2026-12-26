@@ -283,7 +283,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cnodes-cli"
-version = "1.3.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "cnodes-core"
-version = "1.3.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "cnodes-domain"
-version = "1.3.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "cnodes-runtime"
-version = "1.3.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -368,20 +368,23 @@ dependencies = [
  "libc",
  "maxminddb",
  "percent-encoding",
+ "rayon",
  "regex",
  "reqwest",
  "ring",
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "socket2",
  "tempfile",
+ "tiny_http",
  "url",
  "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "cnodes-test-support"
-version = "1.3.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "chrono",

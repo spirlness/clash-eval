@@ -1,4 +1,5 @@
 # clash-eval 配置模板：复制为 config/settings.yaml 后按需修改。
+schema_version: 2
 # 本机路径与 Clash 控制器密钥填入 config/settings.yaml，该本机配置不入库。
 ops:
   max_age_hours: 30

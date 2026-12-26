@@ -200,11 +200,7 @@ mod tests {
     #[test]
     fn pool_run_dedups_against_base_and_preserves_order() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = Config {
-            data: config::defaults(),
-            source: None,
-            root: dir.path().to_path_buf(),
-        };
+        let cfg = Config::new(config::defaults(), None, dir.path().to_path_buf());
         let run = Run {
             path: dir.path().join("run"),
         };

@@ -317,10 +317,11 @@ pub fn run_with_env(
     avoid_port_collisions(&mut data);
 
     // 7. 最终配置校验
-    let cfg = Config {
+    let mut cfg = Config {
         data,
         source: Some(target_cfg.clone()),
         root: root.to_path_buf(),
+        settings: crate::schema::Settings::default(),
     };
     config::validate(&cfg).context("生成的配置未通过合法性校验")?;
 
@@ -345,7 +346,12 @@ pub fn run_with_env(
             restrict_private_file(&backup_path);
             log(format!("已备份原配置至 {}", backup_path.display()));
         }
-        dump_yaml(&target_cfg, &cfg.data)
+        if let Ok(typed) = crate::schema::Settings::from_json_merged(cfg.data.clone()) {
+            cfg.settings = typed;
+        }
+        let mut v2 = serde_json::to_value(&cfg.settings).expect("serialize settings");
+        v2["schema_version"] = serde_json::json!(2);
+        dump_yaml(&target_cfg, &v2)
             .with_context(|| format!("写入配置文件失败：{}", target_cfg.display()))?;
         restrict_private_file(&target_cfg);
         true

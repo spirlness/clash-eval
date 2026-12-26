@@ -22,6 +22,7 @@ fn default_config() -> Config {
         data: config::defaults(),
         source: None,
         root: PathBuf::from("."),
+        settings: cnodes_core::schema::Settings::default(),
     }
 }
 

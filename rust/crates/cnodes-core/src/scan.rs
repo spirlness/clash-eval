@@ -894,11 +894,7 @@ mod tests {
     #[test]
     fn retry_history_filters_endpoints_but_requires_the_same_profile() {
         let root = tempdir().unwrap();
-        let cfg = Config {
-            root: root.path().into(),
-            source: None,
-            data: crate::config::defaults(),
-        };
+        let cfg = Config::new(crate::config::defaults(), None, root.path().into());
         let run = crate::state::new_run(&cfg, Some("history")).unwrap();
         let mut profile = json!({"type":"trojan", "server":"Node.example", "port":"443",
             "password":"same", "network":"tcp", "_https_ok":true});

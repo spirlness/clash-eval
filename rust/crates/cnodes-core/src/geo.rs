@@ -398,11 +398,7 @@ mod tests {
     #[test]
     fn geo_run_annotates_cached_ips_domains_and_missing_servers() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = Config {
-            data: config::defaults(),
-            source: None,
-            root: dir.path().to_path_buf(),
-        };
+        let cfg = Config::new(config::defaults(), None, dir.path().to_path_buf());
         let run = Run {
             path: dir.path().join("run"),
         };

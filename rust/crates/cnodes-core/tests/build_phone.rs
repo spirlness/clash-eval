@@ -117,6 +117,7 @@ fn lan_ip_and_sub_url_match_python() {
         data,
         source: None,
         root: PathBuf::from("."),
+        settings: cnodes_core::schema::Settings::default(),
     };
     assert_eq!(lan_ip(&cfg), "192.168.77.5");
     assert_eq!(
@@ -141,11 +142,7 @@ fn lan_ip_and_sub_url_match_python() {
     let mut auto_data = config::defaults();
     auto_data["phone"]["host"] = Value::String("192.168.77.5".to_string());
     auto_data["phone"]["token"] = serde_json::json!("auto");
-    let auto_cfg = Config {
-        data: auto_data,
-        source: None,
-        root: run_dir.path().to_path_buf(),
-    };
+    let auto_cfg = Config::new(auto_data, None, run_dir.path().to_path_buf());
     let run = Run {
         path: run_dir.path().to_path_buf(),
     };
@@ -170,6 +167,7 @@ fn lan_ip_auto_is_private_or_loopback() {
         data,
         source: None,
         root: PathBuf::from("."),
+        settings: cnodes_core::schema::Settings::default(),
     };
     let ip = lan_ip(&cfg);
     assert!(
@@ -200,11 +198,7 @@ fn generated_qr_pngs_decode() {
 fn missing_verified_does_not_touch_output() {
     let run_dir = tempfile::tempdir().expect("临时目录");
     let out_dir = tempfile::tempdir().expect("临时目录");
-    let cfg = Config {
-        data: config::defaults(),
-        source: None,
-        root: PathBuf::from("."),
-    };
+    let cfg = Config::new(config::defaults(), None, PathBuf::from("."));
     let run = Run {
         path: run_dir.path().to_path_buf(),
     };
@@ -235,11 +229,7 @@ fn build_writes_python_compatible_artifacts() {
     )
     .expect("复制 verified.json");
 
-    let cfg = Config {
-        data: config::defaults(),
-        source: None,
-        root: PathBuf::from("."),
-    };
+    let cfg = Config::new(config::defaults(), None, PathBuf::from("."));
     let run = Run {
         path: run_dir.path().to_path_buf(),
     };
@@ -325,11 +315,7 @@ fn build_writes_python_compatible_artifacts() {
 
 #[test]
 fn clash_sub_url_respects_token_and_explicit_host() {
-    let mut cfg = Config {
-        data: config::defaults(),
-        source: None,
-        root: PathBuf::from("."),
-    };
+    let mut cfg = Config::new(config::defaults(), None, PathBuf::from("."));
     cfg.data["phone"]["host"] = serde_json::json!("10.0.0.8");
     cfg.data["phone"]["port"] = serde_json::json!(60001);
     assert_eq!(

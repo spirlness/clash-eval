@@ -416,11 +416,7 @@ mod tests {
     fn daemon_publication_matches_http_overrides() -> Result<()> {
         use crate::types::{BuildPhoneArgs, Run, ServeArgs};
         let tmp = tempfile::tempdir()?;
-        let mut cfg = Config {
-            data: crate::config::defaults(),
-            source: None,
-            root: tmp.path().into(),
-        };
+        let mut cfg = Config::new(crate::config::defaults(), None, tmp.path().into());
         cfg.data["phone"]["host"] = "127.0.0.1".into();
         cfg.data["phone"]["token"] = "original".into();
         let run = Run {

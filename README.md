@@ -30,7 +30,17 @@ cargo build --locked --release --manifest-path rust\Cargo.toml
 
 ### v2 契约预览命令（开发分支）
 
-在 v2 开发分支中可以单独使用以下只读接口验证强类型配置与执行计划：
+### 从 v1.3.0 升级到 v2.0（配置迁移）
+
+```powershell
+.\cnodes.cmd config migrate --config config/settings.yaml            # 预览迁移后的 v2 配置
+.\cnodes.cmd config migrate --apply --config config/settings.yaml   # 备份为 .v1.bak 并写入 schema_version: 2
+.\cnodes.cmd config validate --config config/settings.yaml
+```
+
+v2 生产命令要求配置包含 `schema_version: 2`。升级前可继续使用 1.3.0 程序运行；迁移后回滚 1.3.0 程序前，可将 `settings.yaml.v1.bak` 复制回 `settings.yaml`。全新安装可直接执行 `cnodes init`，生成的即为 v2 格式配置。
+
+在 v2 分支中可以单独使用以下只读接口验证强类型配置与执行计划：
 
 ```powershell
 .\cnodes.cmd config validate --config config/settings.yaml

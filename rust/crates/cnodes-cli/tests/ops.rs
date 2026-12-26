@@ -129,7 +129,7 @@ fn active_scan_blocks_other_cli_and_failed_tun_restore_is_retried() {
     std::fs::write(
         &conf,
         format!(
-            "clash:\n  controller: http://{}\nnetwork:\n  control_min_ms: 0\n  control_target: 127.0.0.1:1\n",
+            "schema_version: 2\nclash:\n  controller: http://{}\nnetwork:\n  control_min_ms: 0\n  control_target: 127.0.0.1:1\n",
             server.server_addr()
         ),
     )
@@ -265,7 +265,7 @@ fn scan_aborts_when_control_probe_is_too_fast_and_restores_tun() {
     std::fs::write(
         &conf,
         format!(
-            "clash:\n  controller: http://{}\nnetwork:\n  control_min_ms: 1500\n  control_target: {}\n",
+            "schema_version: 2\nclash:\n  controller: http://{}\nnetwork:\n  control_min_ms: 1500\n  control_target: {}\n",
             server.server_addr(),
             probe_addr
         ),
@@ -346,7 +346,7 @@ fn status_formats_reject_missing_content_even_with_fresh_summary_and_open_port()
     std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
     std::fs::write(
         &settings,
-        format!("clash:\n  controller: http://127.0.0.1:1\nops:\n  max_age_hours: 30\nphone:\n  port: {port}\n"),
+        format!("schema_version: 2\nclash:\n  controller: http://127.0.0.1:1\nops:\n  max_age_hours: 30\nphone:\n  port: {port}\n"),
     )
     .unwrap();
 
@@ -356,11 +356,11 @@ fn status_formats_reject_missing_content_even_with_fresh_summary_and_open_port()
     std::fs::create_dir_all(run.logs()).unwrap();
     let mut summary = RunSummary::new(&run, true);
     summary.succeed(
-        &cnodes_core::types::Config {
-            data: cnodes_core::config::defaults(),
-            source: None,
-            root: tmp.path().to_path_buf(),
-        },
+        &cnodes_core::types::Config::new(
+            cnodes_core::config::defaults(),
+            None,
+            tmp.path().to_path_buf(),
+        ),
         &run,
         true,
     );
@@ -404,11 +404,11 @@ fn reject_missing_config_invalid_workers_and_conflicting_modes() {
     assert!(!run(&["maintain", "--mode", "fastest"]).status.success());
     std::fs::create_dir(tmp.path().join("config")).unwrap();
     for invalid in [
-        "verify:\n  workers: 13",
-        "scan:\n  exit_workers: 13",
-        "temp_core:\n  mixed_port: 9099",
-        "network:\n  fetch_proxy_first: 'false'",
-        "scan:\n  tcp_workers: -1",
+        "schema_version: 2\nverify:\n  workers: 13",
+        "schema_version: 2\nscan:\n  exit_workers: 13",
+        "schema_version: 2\ntemp_core:\n  mixed_port: 9099",
+        "schema_version: 2\nnetwork:\n  fetch_proxy_first: 'false'",
+        "schema_version: 2\nscan:\n  tcp_workers: -1",
     ] {
         std::fs::write(tmp.path().join("config/settings.yaml"), invalid).unwrap();
         assert!(!run(&["history"]).status.success(), "{invalid}");
@@ -421,7 +421,7 @@ fn read_only_reports_work_without_a_run() {
     std::fs::create_dir(tmp.path().join("config")).unwrap();
     std::fs::write(
         tmp.path().join("config/settings.yaml"),
-        "clash:\n  controller: http://127.0.0.1:1\nphone:\n  port: 2\n",
+        "schema_version: 2\nclash:\n  controller: http://127.0.0.1:1\nphone:\n  port: 2\n",
     )
     .unwrap();
     for args in [
@@ -676,7 +676,7 @@ fn scan_interface_bypass_leaves_online_tun_untouched_and_injects_interface_name(
     std::fs::write(
         &conf,
         format!(
-            "clash:\n  exe: {}\n  controller: http://{}\nnetwork:\n  bypass_mode: interface\n  bind_interface: TestPhysicalNic0\n  bind_ip: 127.0.0.1\n  control_min_ms: 0\n  control_target: {}\n",
+            "schema_version: 2\nclash:\n  exe: {}\n  controller: http://{}\nnetwork:\n  bypass_mode: interface\n  bind_interface: TestPhysicalNic0\n  bind_ip: 127.0.0.1\n  control_min_ms: 0\n  control_target: {}\n",
             fake_exe.display(),
             server.server_addr(),
             probe_addr
@@ -758,7 +758,7 @@ exec sleep 15
         let mixed = TcpListener::bind("127.0.0.1:0").unwrap();
         let config = root.join("settings.yaml");
         std::fs::write(&config, format!(
-            "clash:\n  exe: '{}'\n  controller: http://{}\nnetwork:\n  bind_interface: lo\n  bind_ip: 127.0.0.1\n  control_target: {}\n  control_min_ms: 0\ntemp_core:\n  port: {}\n  mixed_port: {}\n",
+            "schema_version: 2\nclash:\n  exe: '{}'\n  controller: http://{}\nnetwork:\n  bind_interface: lo\n  bind_ip: 127.0.0.1\n  control_target: {}\n  control_min_ms: 0\ntemp_core:\n  port: {}\n  mixed_port: {}\n",
             stub.display(), probe.local_addr().unwrap(), probe.local_addr().unwrap(),
             controller.local_addr().unwrap().port(), mixed.local_addr().unwrap().port()
         )).unwrap();
@@ -869,7 +869,7 @@ fn scan_auto_bypass_falls_back_to_disable_tun_when_bypass_probe_is_intercepted()
     std::fs::write(
         &conf,
         format!(
-            "clash:\n  controller: http://{}\nnetwork:\n  bypass_mode: auto\n  bind_interface: TestNicFallback\n  bind_ip: 127.0.0.1\n  control_min_ms: 1500\n  control_target: {}\n",
+            "schema_version: 2\nclash:\n  controller: http://{}\nnetwork:\n  bypass_mode: auto\n  bind_interface: TestNicFallback\n  bind_ip: 127.0.0.1\n  control_min_ms: 1500\n  control_target: {}\n",
             server.server_addr(),
             probe_addr
         ),
@@ -914,7 +914,11 @@ fn prune_defaults_to_dry_run_and_apply_protects_pending_state() {
     let cfg_path = root.path().join("config/settings.yaml");
     std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
     // 指向不可达控制器，验证 prune 无需在线 Clash 控制器即可运行。
-    std::fs::write(&cfg_path, "clash:\n  controller: http://127.0.0.1:1\n").unwrap();
+    std::fs::write(
+        &cfg_path,
+        "schema_version: 2\nclash:\n  controller: http://127.0.0.1:1\n",
+    )
+    .unwrap();
 
     let runs = root.path().join("data/runs");
     let old_failed = runs.join("20260101-0001");
@@ -994,7 +998,7 @@ fn status_reports_sanitized_daemon_snapshot_in_text_and_json() {
     std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
     std::fs::write(
         &cfg_path,
-        "clash:\n  controller: http://127.0.0.1:1\nphone:\n  port: 2\n",
+        "schema_version: 2\nclash:\n  controller: http://127.0.0.1:1\nphone:\n  port: 2\n",
     )
     .unwrap();
     let ops_dir = tmp.path().join("data/ops");

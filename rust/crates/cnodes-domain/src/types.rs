@@ -16,8 +16,52 @@ pub type Node = Map<String, Value>;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub data: Value,
+    pub settings: crate::schema::Settings,
     pub source: Option<PathBuf>,
     pub root: PathBuf,
+}
+
+impl Config {
+    pub fn new(data: Value, source: Option<PathBuf>, root: PathBuf) -> Self {
+        let mut full = data.clone();
+        if let Some(obj) = full.as_object_mut() {
+            obj.insert(
+                "schema_version".into(),
+                Value::Number(crate::schema::CURRENT_SCHEMA_VERSION.into()),
+            );
+        }
+        let settings = crate::schema::Settings::from_json_merged(full.clone()).unwrap_or_default();
+        Self {
+            data: full,
+            settings,
+            source,
+            root,
+        }
+    }
+
+    pub fn from_settings(
+        settings: crate::schema::Settings,
+        source: Option<PathBuf>,
+        root: PathBuf,
+    ) -> Self {
+        let mut value = serde_json::to_value(&settings).expect("settings serialize");
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("schema_version");
+        }
+        Self {
+            data: value,
+            settings,
+            source,
+            root,
+        }
+    }
+
+    pub fn sync_data(&mut self) {
+        self.data = serde_json::to_value(&self.settings).expect("settings serialize");
+        if let Some(obj) = self.data.as_object_mut() {
+            obj.remove("schema_version");
+        }
+    }
 }
 
 /// 一次运行目录（`data/runs/<YYYYMMDD-HHMM>/`）。
@@ -224,58 +268,60 @@ impl Run {
 use anyhow::{bail, Result};
 
 impl Config {
-    /// 点号访问，例如 `cfg.get("clash.exe")`。
-    pub fn get(&self, dotted: &str) -> Option<&Value> {
-        let mut cur = &self.data;
+    pub fn get_value(&self, dotted: &str) -> Option<Value> {
+        let mut val = serde_json::to_value(&self.settings).expect("settings serialize");
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("schema_version");
+        }
+        let merged = overlay_data_diff(&val, &self.data);
+        let mut cur = &merged;
         for part in dotted.split('.') {
             cur = cur.get(part)?;
         }
-        Some(cur)
+        Some(cur.clone())
     }
 
     pub fn get_str(&self, dotted: &str, default: &str) -> String {
-        match self.get(dotted) {
+        match self.get_value(dotted) {
             Some(Value::Null) | None => default.to_string(),
-            Some(value) => value_to_string(value),
+            Some(value) => value_to_string(&value),
         }
     }
 
     pub fn get_i64(&self, dotted: &str, default: i64) -> i64 {
-        match self.get(dotted) {
-            Some(value) => value_to_i64(value).unwrap_or(default),
+        match self.get_value(dotted) {
+            Some(value) => value_to_i64(&value).unwrap_or(default),
             None => default,
         }
     }
 
     pub fn get_f64(&self, dotted: &str, default: f64) -> f64 {
-        match self.get(dotted) {
-            Some(value) => value_to_f64(value).unwrap_or(default),
+        match self.get_value(dotted) {
+            Some(value) => value_to_f64(&value).unwrap_or(default),
             None => default,
         }
     }
 
-    /// 与 Python 的 `bool(value)` 一致：非空字符串/非零数字/非空容器为真。
     pub fn get_bool(&self, dotted: &str, default: bool) -> bool {
-        match self.get(dotted) {
-            Some(value) => truthy(value),
+        match self.get_value(dotted) {
+            Some(value) => truthy(&value),
             None => default,
         }
     }
 
     pub fn get_string_list(&self, dotted: &str) -> Vec<String> {
-        match self.get(dotted) {
+        match self.get_value(dotted) {
             Some(Value::Array(items)) => items.iter().map(value_to_string).collect(),
             _ => Vec::new(),
         }
     }
 
-    /// 解析路径配置：展开环境变量；相对路径相对仓库根。
     pub fn path(&self, dotted: &str, default: Option<&str>) -> Result<PathBuf> {
-        let raw = match self.get(dotted) {
+        let raw = match self.get_value(dotted) {
             Some(Value::Null) | None => default
                 .map(|s| s.to_string())
                 .ok_or_else(|| anyhow::anyhow!("缺少配置项 paths.{dotted}"))?,
-            Some(value) => value_to_string(value),
+            Some(value) => value_to_string(&value),
         };
         let expanded = expand_vars(&raw);
         let p = PathBuf::from(expanded);
@@ -286,12 +332,28 @@ impl Config {
         })
     }
 
-    /// 必填字符串配置，缺失或为空时报错。
     pub fn require(&self, dotted: &str) -> Result<String> {
-        match self.get(dotted) {
-            Some(value) if truthy(value) => Ok(value_to_string(value)),
+        match self.get_value(dotted) {
+            Some(value) if truthy(&value) => Ok(value_to_string(&value)),
             _ => bail!("配置缺少 {dotted}，请在 config/settings.yaml 中填写"),
         }
+    }
+}
+
+fn overlay_data_diff(base: &Value, over: &Value) -> Value {
+    match (base, over) {
+        (Value::Object(b), Value::Object(o)) => {
+            let mut out = b.clone();
+            for (k, v) in o {
+                if let Some(bv) = b.get(k) {
+                    out.insert(k.clone(), overlay_data_diff(bv, v));
+                } else {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            Value::Object(out)
+        }
+        _ => over.clone(),
     }
 }
 

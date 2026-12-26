@@ -329,7 +329,10 @@ impl Settings {
     }
 
     pub fn from_yaml(value: serde_yaml_ng::Value) -> Result<Self> {
-        let json: Value = serde_json::to_value(value)?;
+        Self::from_json(serde_json::to_value(value)?)
+    }
+
+    pub fn from_json(json: Value) -> Result<Self> {
         let version = json
             .get("schema_version")
             .and_then(Value::as_u64)
@@ -337,6 +340,10 @@ impl Settings {
         if version != u64::from(CURRENT_SCHEMA_VERSION) {
             bail!("不支持的 schema_version {version}（当前支持 {CURRENT_SCHEMA_VERSION}）");
         }
+        Self::from_json_merged(json)
+    }
+
+    pub fn from_json_merged(json: Value) -> Result<Self> {
         let base = serde_json::to_value(Self::default())?;
         let json = deep_merge(&base, &json);
         let settings: Self =

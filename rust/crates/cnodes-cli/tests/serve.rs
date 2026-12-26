@@ -61,6 +61,8 @@ fn serve_static_files_and_reject_traversal() {
             &port.to_string(),
             "--bind",
             "127.0.0.1",
+            "--token",
+            "",
             "--dir",
             dir.path().to_str().expect("临时目录路径"),
         ])
@@ -236,7 +238,7 @@ fn serve_enforces_token_auth_and_handles_concurrent_requests() {
     let port = free_port();
     std::fs::write(
         config_dir.join("settings.yaml"),
-        format!("phone:\n  port: {port}\n  host: 127.0.0.1\n  token: auto\n"),
+        format!("schema_version: 2\nphone:\n  port: {port}\n  host: 127.0.0.1\n  token: auto\n"),
     )
     .unwrap();
 
@@ -350,7 +352,7 @@ fn lan_serve_migrates_empty_token_once_and_rejects_old_urls() {
     std::fs::write(
         &config,
         format!(
-            "phone:
+            "schema_version: 2\nphone:
   port: {port}
   host: 127.0.0.1
   token: ''

@@ -418,7 +418,10 @@ fn _ensure_groups(data: &mut Value) {
             let mut dropped = BTreeSet::new();
             let mut drop_flags = Vec::new();
             for (idx, proxy) in proxies.iter().enumerate() {
-                if let Some(reference) = proxy.get("dialer-proxy").filter(|value| truthy(value)) {
+                if let Some(reference) = proxy
+                    .get("dialer-proxy")
+                    .and_then(|v| truthy(v).then_some(v))
+                {
                     let ref_str = value_string(reference);
                     if !groups.contains(ref_str.as_str()) && !names.contains(ref_str.as_str()) {
                         let name = node_name(proxy).unwrap_or_default();
@@ -814,9 +817,9 @@ fn set_global(cfg: &Config, data: &Value) -> Result<String> {
         .ok_or_else(|| anyhow!("没有 proxy-groups"))?;
     let names: Vec<String> = groups.iter().filter_map(node_name).collect();
     let auto = cfg
-        .get("pc.group_auto")
-        .filter(|value| truthy(value))
-        .map(value_string);
+        .get_value("pc.group_auto")
+        .and_then(|v| truthy(&v).then_some(v))
+        .map(|v| value_string(&v));
     let target = auto
         .filter(|name| names.iter().any(|candidate| candidate == name))
         .or_else(|| names.first().cloned())
@@ -1027,11 +1030,7 @@ mod tests {
     #[test]
     fn recovers_deeply_nested_legacy_backup() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let mut cfg = Config {
-            data: config::defaults(),
-            root: tmp.path().to_owned(),
-            source: None,
-        };
+        let mut cfg = Config::new(config::defaults(), None, tmp.path().to_owned());
         let target = cfg.root.join("subscription.yaml");
         cfg.data["clash"]["subscription"] = json!(target);
         std::fs::write(&target, b"original")?;
@@ -1049,11 +1048,7 @@ mod tests {
     #[test]
     fn recovery_accepts_runtime_case_change_through_reload() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let mut cfg = Config {
-            data: config::defaults(),
-            root: tmp.path().to_owned(),
-            source: None,
-        };
+        let mut cfg = Config::new(config::defaults(), None, tmp.path().to_owned());
         let runtime = cfg.root.join("Runtime.yaml");
         cfg.data["clash"]["runtime"] = json!("runtime.yaml");
         let parent = cfg.root.join("data/backups");
@@ -1088,6 +1083,7 @@ mod tests {
             data,
             source: None,
             root: tmp.path().to_path_buf(),
+            settings: crate::schema::Settings::default(),
         };
         let files = vec![transaction::FileBackup {
             target: runtime.clone(),
@@ -1122,6 +1118,7 @@ mod tests {
             data,
             source: None,
             root: tmp.path().to_path_buf(),
+            settings: crate::schema::Settings::default(),
         };
         let mut subscription_data = json!({
             "proxies": [node("P1", None)],
@@ -1300,6 +1297,7 @@ mod tests {
             data,
             source: None,
             root: std::env::temp_dir(),
+            settings: crate::schema::Settings::default(),
         }
     }
 

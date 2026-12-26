@@ -543,6 +543,7 @@ mod tests {
             data: crate::config::defaults(),
             source: None,
             root: root.to_path_buf(),
+            settings: crate::schema::Settings::default(),
         }
     }
 

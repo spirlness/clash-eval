@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::util::{read_json, stamp, write_synced};
+use cnodes_domain::util::{read_json, stamp, write_synced};
 
 pub const JOURNAL_NAME: &str = "apply-journal.json";
 const VERSION: u64 = 1;

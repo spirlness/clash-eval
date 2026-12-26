@@ -518,11 +518,7 @@ mod tests {
     }
     #[test]
     fn throughput_preserves_quality_policy() {
-        let cfg = Config {
-            root: ".".into(),
-            source: None,
-            data: crate::config::defaults(),
-        };
+        let cfg = Config::new(crate::config::defaults(), None, ".".into());
         let mut tuned = Mode::Daily.configure(&cfg, true, None).unwrap();
         crate::config::validate(&tuned).unwrap();
         for (section, key, value) in [
@@ -545,11 +541,7 @@ mod tests {
     #[test]
     fn checkpoint_invalidates_changed_inputs_and_expired_evidence() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut cfg = Config {
-            root: root.path().to_owned(),
-            source: None,
-            data: crate::config::defaults(),
-        };
+        let mut cfg = Config::new(crate::config::defaults(), None, root.path().to_owned());
         cfg.data["clash"]["exe"] = "core".into();
         cfg.data["clash"]["subscription"] = "sub".into();
         for f in ["core", "sub", "sources"] {
@@ -612,11 +604,7 @@ mod tests {
     #[test]
     fn checkpoint_accepts_bare_path_clash_exe() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut cfg = Config {
-            root: root.path().to_owned(),
-            source: None,
-            data: crate::config::defaults(),
-        };
+        let mut cfg = Config::new(crate::config::defaults(), None, root.path().to_owned());
         cfg.data["clash"]["exe"] = if cfg!(windows) { "cmd" } else { "sh" }.into();
         cfg.data["clash"]["subscription"] = "sub".into();
         for f in ["sub", "sources"] {
@@ -716,11 +704,7 @@ mod tests {
     #[test]
     fn min_interval_skips_only_when_latest_non_preview_succeeded_and_covers_apply() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let cfg = Config {
-            root: root.path().to_owned(),
-            source: None,
-            data: crate::config::defaults(),
-        };
+        let cfg = Config::new(crate::config::defaults(), None, root.path().to_owned());
         let write_run = |name: &str, status: &str, preview: bool, pc_applied: bool| -> Result<()> {
             let run = state::new_run(&cfg, Some(name))?;
             let mut s = ops::RunSummary::new(&run, pc_applied);
@@ -757,11 +741,7 @@ mod tests {
     #[test]
     fn auto_prune_removes_old_runs_and_protects_latest() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mut cfg = Config {
-            root: root.path().to_owned(),
-            source: None,
-            data: crate::config::defaults(),
-        };
+        let mut cfg = Config::new(crate::config::defaults(), None, root.path().to_owned());
         cfg.data["ops"]["auto_prune"] = true.into();
         cfg.data["ops"]["keep_runs"] = 1.into();
         let old_dir = state::runs_root(&cfg).join("20200101-0000");

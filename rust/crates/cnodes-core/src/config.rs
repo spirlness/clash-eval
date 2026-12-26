@@ -110,7 +110,7 @@ const DEFAULTS_JSON: &str = r#"{
   "phone": {
     "port": 59192,
     "host": "auto",
-    "token": "",
+    "token": "auto",
     "max_per_region": 2,
     "regions": ["HK", "US", "JP"],
     "extra_regions": ["SG", "NL", "DE", "GB", "CH", "CA", "FR", "SE", "FI"],
@@ -165,34 +165,105 @@ pub fn load(path: Option<&Path>) -> Result<Config> {
         }
         if raw.get("schema_version").is_some() {
             let settings = crate::schema::Settings::load(&chosen)?;
-            let mut data = defaults();
-            data = deep_merge(&data, &serde_json::to_value(settings)?);
-            data.as_object_mut()
-                .expect("defaults object")
-                .remove("schema_version");
-            let cfg = Config {
-                data,
-                source: Some(chosen),
-                root,
-            };
+            let cfg = Config::from_settings(settings, Some(chosen), root);
             validate(&cfg)?;
             return Ok(cfg);
         }
         data = deep_merge(&data, &raw);
-        let cfg = Config {
-            data,
-            source: Some(chosen),
-            root,
-        };
+        let settings = crate::schema::Settings::from_json_merged(serde_json::json!({
+            "schema_version": 2,
+            "ops": data["ops"], "paths": data["paths"], "clash": data["clash"],
+            "temp_core": data["temp_core"], "geo": data["geo"], "network": data["network"],
+            "fetch": data["fetch"], "scan": data["scan"], "verify": data["verify"],
+            "pc": data["pc"], "phone": data["phone"]
+        }))?;
+        let cfg = Config::from_settings(settings, Some(chosen), root);
         validate(&cfg)?;
         Ok(cfg)
     } else {
-        Ok(Config {
-            data,
-            source: None,
+        Ok(Config::from_settings(
+            crate::schema::Settings::default(),
+            None,
             root,
-        })
+        ))
     }
+}
+
+/// Strict v2 production loader. Unversioned 1.x files must be migrated first.
+pub fn load_strict_v2(path: Option<&Path>) -> Result<Config> {
+    let root = std::env::var_os("CNODES_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let cfg = load(path)?;
+    let explicit = path.is_some() || std::env::var_os("CNODES_CONFIG").is_some();
+    let source = cfg.source.clone();
+    if let Some(src) = &source {
+        let raw = load_yaml(src)?;
+        if raw.get("schema_version").and_then(Value::as_u64)
+            != Some(u64::from(crate::schema::CURRENT_SCHEMA_VERSION))
+        {
+            bail!(
+                "配置文件 {} 缺少 schema_version: 2；v2 要求先执行 `cnodes config migrate --apply --config <路径>`",
+                src.display()
+            );
+        }
+        // Ensure all typed values and raw map are identical.
+        let mut data = defaults();
+        data = deep_merge(&data, &serde_json::to_value(&cfg.settings)?);
+        if let Some(obj) = data.as_object_mut() {
+            obj.remove("schema_version");
+        }
+        return Ok(Config::from_settings(
+            cfg.settings.clone(),
+            Some(src.clone()),
+            cfg.root.clone(),
+        ));
+    }
+    if explicit {
+        bail!("配置文件不存在，请执行 `cnodes init` 或 `cnodes config migrate`");
+    }
+    // Default file absent (e.g. ad-hoc `daemon --token ...`): use versioned defaults.
+    Ok(Config::from_settings(
+        crate::schema::Settings::default(),
+        None,
+        root,
+    ))
+}
+
+pub fn migrate_legacy_file(path: &Path, apply: bool) -> Result<(PathBuf, String)> {
+    use crate::schema::Settings;
+    let raw = load_yaml(path)?;
+    if raw.get("schema_version").and_then(Value::as_u64) == Some(2) {
+        Settings::load(path)?;
+        let s = Settings::load(path)?;
+        let mut value = serde_json::to_value(&s)?;
+        value["schema_version"] = Value::Number(2.into());
+        let text = crate::util::yaml_text(&value)?;
+        return Ok((path.to_path_buf(), text));
+    }
+    let merged = deep_merge(&defaults(), &raw);
+    let settings: Settings = serde_json::from_value(serde_json::json!({
+        "schema_version": 2,
+        "ops": merged["ops"], "paths": merged["paths"], "clash": merged["clash"],
+        "temp_core": merged["temp_core"], "geo": merged["geo"], "network": merged["network"],
+        "fetch": merged["fetch"], "scan": merged["scan"], "verify": merged["verify"],
+        "pc": merged["pc"], "phone": merged["phone"]
+    }))?;
+    settings.validate()?;
+    let mut out = serde_json::to_value(&settings)?;
+    out["schema_version"] = Value::Number(2.into());
+    let text = crate::util::yaml_text(&out)?;
+    if apply {
+        let mut backup = path.as_os_str().to_owned();
+        backup.push(".v1.bak");
+        let backup = PathBuf::from(backup);
+        let original = std::fs::read(path)?;
+        if !backup.try_exists()? {
+            std::fs::write(&backup, &original)?;
+        }
+        crate::util::write_synced(path, text.as_bytes())?;
+    }
+    Ok((path.to_path_buf(), text))
 }
 
 pub fn validate_bypass_mode(mode: &str) -> Result<()> {
@@ -210,10 +281,10 @@ pub fn validate(cfg: &Config) -> Result<()> {
     let known = defaults();
     for (section, fields) in known.as_object().unwrap() {
         let actual = cfg
-            .get(section)
-            .and_then(Value::as_object)
+            .get_value(section)
+            .and_then(|v| v.as_object().cloned())
             .ok_or_else(|| anyhow::anyhow!("{section} 应为配置表"))?;
-        for (key, value) in actual {
+        for (key, value) in &actual {
             let dotted = format!("{section}.{key}");
             let Some(default) = fields.get(key) else {
                 eprintln!("警告 未识别配置 {dotted}");
@@ -335,8 +406,8 @@ fn template_matches_builtin_defaults() {
     // New installs opt in to persistent credentials. Missing keys in 1.x
     // must stay distinguishable until the legacy service has been migrated.
     let mut expected = defaults();
-    assert_eq!(expected["phone"]["token"], "");
-    expected["phone"]["token"] = "auto".into();
+    assert_eq!(expected["phone"]["token"], "auto");
+    expected["schema_version"] = serde_json::json!(2);
     assert_eq!(template, expected);
 }
 
@@ -346,7 +417,7 @@ fn legacy_config_without_switch_wait_ms_loads_and_validates() {
     let cfg_path = dir.path().join("settings.yaml");
     std::fs::write(
         &cfg_path,
-        "temp_core:\n  port: 9099\n  mixed_port: 7893\n  secret: ''\n",
+        "schema_version: 2\ntemp_core:\n  port: 9099\n  mixed_port: 7893\n  secret: ''\n",
     )
     .unwrap();
     let cfg = load(Some(&cfg_path)).unwrap();
@@ -359,11 +430,7 @@ fn legacy_config_without_switch_wait_ms_loads_and_validates() {
 
 #[test]
 fn invalid_routing_mode_and_direct_concurrency_are_rejected() {
-    let base = || Config {
-        data: defaults(),
-        source: None,
-        root: ".".into(),
-    };
+    let base = || Config::new(defaults(), None, ".".into());
     let mut cfg = base();
     cfg.data["temp_core"]["routing_mode"] = serde_json::json!("bogus");
     assert!(validate(&cfg)
@@ -385,11 +452,7 @@ fn invalid_routing_mode_and_direct_concurrency_are_rejected() {
 
 #[test]
 fn fetch_total_timeout_ms_rejects_negative_and_overflow_and_guards_reset() {
-    let base = || Config {
-        data: defaults(),
-        source: None,
-        root: ".".into(),
-    };
+    let base = || Config::new(defaults(), None, ".".into());
     for bad in [-1, -100, 86_400_001] {
         let mut cfg = base();
         cfg.data["fetch"]["total_timeout_ms"] = serde_json::json!(bad);
@@ -420,11 +483,7 @@ fn fetch_total_timeout_ms_rejects_negative_and_overflow_and_guards_reset() {
 
 #[test]
 fn auto_prune_and_outage_retry_ranges_are_validated() {
-    let base = || Config {
-        data: defaults(),
-        source: None,
-        root: ".".into(),
-    };
+    let base = || Config::new(defaults(), None, ".".into());
     for (section, key, bad) in [
         ("fetch", "outage_retries", -1),
         ("fetch", "outage_retries", 11),
@@ -472,12 +531,16 @@ mod typed_loader_tests {
     fn production_loader_enforces_schema_v2_and_rejects_unknown_keys() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.yaml");
-        std::fs::write(&path, "schema_version: 2\nphone:\n  port: 59871\ntemp_core:\n  port: 59872\n  mixed_port: 59873\n").unwrap();
+        std::fs::write(
+            &path,
+            "phone:\n  port: 59871\ntemp_core:\n  port: 59872\n  mixed_port: 59873\n",
+        )
+        .unwrap();
         let cfg = load(Some(&path)).unwrap();
         assert_eq!(cfg.get_i64("phone.port", 0), 59871);
         assert_eq!(cfg.get_str("phone.token", ""), "auto");
 
-        std::fs::write(&path, "schema_version: 2\nphone:\n  unknown_key: 1\n").unwrap();
+        std::fs::write(&path, "phone:\n  unknown_key: 1\n").unwrap();
         assert!(load(Some(&path)).is_err());
 
         std::fs::write(
@@ -500,6 +563,7 @@ mod typed_loader_tests {
             data,
             source: None,
             root: dir.path().to_path_buf(),
+            settings: crate::schema::Settings::default(),
         };
         assert_eq!(
             inspect_legacy_retirement(dir.path(), &cfg)["safe_to_retire"],

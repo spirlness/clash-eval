@@ -114,3 +114,106 @@ fn production_status_accepts_versioned_settings_and_retire_check_blocks_pending_
     assert_eq!(report["safe_to_retire"], false);
     assert!(report["rollback_steps"].as_array().unwrap().len() >= 2);
 }
+
+#[test]
+fn legacy_migration_requires_explicit_v2_before_production_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_dir = dir.path().join("config");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("sources.txt"),
+        "https://example.invalid/sub
+",
+    )
+    .unwrap();
+    let cfg = cfg_dir.join("settings.yaml");
+    fs::write(
+        &cfg,
+        "phone:
+  token: ''
+  port: 59651
+temp_core:
+  port: 59652
+  mixed_port: 59653
+",
+    )
+    .unwrap();
+
+    let legacy = cnodes(
+        dir.path(),
+        &["status", "--json", "--config", cfg.to_str().unwrap()],
+    );
+    assert_eq!(
+        legacy.status.code(),
+        Some(3),
+        "legacy config must be rejected with exit code 3"
+    );
+
+    let preview = cnodes(
+        dir.path(),
+        &["config", "migrate", "--config", cfg.to_str().unwrap()],
+    );
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("schema_version: 2"));
+    assert!(
+        fs::read_to_string(&cfg).unwrap().contains("token: ''"),
+        "dry-run must not write"
+    );
+
+    let apply = cnodes(
+        dir.path(),
+        &[
+            "config",
+            "migrate",
+            "--apply",
+            "--config",
+            cfg.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        apply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    assert!(fs::read_to_string(&cfg)
+        .unwrap()
+        .contains("schema_version: 2"));
+    assert!(fs::read_to_string(cfg_dir.join("settings.yaml.v1.bak"))
+        .unwrap()
+        .contains("token: ''"));
+
+    let valid = cnodes(
+        dir.path(),
+        &["config", "validate", "--config", cfg.to_str().unwrap()],
+    );
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stdout)
+    );
+    let status = cnodes(
+        dir.path(),
+        &["status", "--json", "--config", cfg.to_str().unwrap()],
+    );
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    let recover = cnodes(
+        dir.path(),
+        &["recover", "--json", "--config", cfg.to_str().unwrap()],
+    );
+    assert!(
+        recover.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recover.stdout)
+    );
+    let rec_json: serde_json::Value = serde_json::from_slice(&recover.stdout).unwrap();
+    assert_eq!(rec_json["data"]["recovered"], true);
+}

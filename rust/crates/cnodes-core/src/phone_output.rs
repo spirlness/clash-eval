@@ -223,7 +223,11 @@ pub(crate) fn migrate_anonymous(
         let original = fs::read(&path)?;
         let mut doc = load_yaml(&path)?;
         anyhow::ensure!(
-            crate::config::deep_merge(&crate::config::defaults(), &doc) == old.data,
+            doc.get("phone")
+                .and_then(|v| v.get("token"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                == old.get_str("phone.token", ""),
             "服务配置已改变，请重新启动"
         );
         let mut backup = path.as_os_str().to_owned();
@@ -263,7 +267,7 @@ mod tests {
         let root = temp.path().join("phone");
         fs::create_dir(&root)?;
         let path = temp.path().join("settings.yaml");
-        let doc = "phone:\n  token: ''\n  host: 127.0.0.1\n";
+        let doc = "schema_version: 2\nphone:\n  token: ''\n  host: 127.0.0.1\n";
         fs::write(&path, doc)?;
         let old = config::load(Some(&path))?;
         let mut effective = old.clone();
@@ -328,6 +332,7 @@ mod tests {
                 data,
                 source: None,
                 root: ".".into(),
+                settings: crate::schema::Settings::default(),
             };
             assert!(config::validate(&cfg).is_err());
         }
@@ -343,6 +348,7 @@ mod tests {
             data,
             source: None,
             root: dir.path().to_path_buf(),
+            settings: crate::schema::Settings::default(),
         };
         assert_eq!(
             resolve_phone_token_in(&cfg, dir.path(), false).unwrap(),
@@ -362,11 +368,7 @@ mod tests {
     #[test]
     fn concurrent_first_use_returns_only_the_persisted_token() {
         let root = tempfile::tempdir().unwrap();
-        let mut cfg = Config {
-            data: config::defaults(),
-            root: root.path().into(),
-            source: None,
-        };
+        let mut cfg = Config::new(config::defaults(), None, root.path().into());
         cfg.data["phone"]["token"] = "auto".into();
         for i in 0..12 {
             let dir = root.path().join(i.to_string());

@@ -636,6 +636,7 @@ mod tests {
             data: crate::config::defaults(),
             source: None,
             root: root.to_path_buf(),
+            settings: crate::schema::Settings::default(),
         }
     }
 
@@ -1105,11 +1106,7 @@ mod scheduling_tests {
     #[test]
     fn guard_requires_independent_hosts_and_double_confirmation() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let mut cfg = Config {
-            root: temp.path().into(),
-            data: crate::config::defaults(),
-            source: None,
-        };
+        let mut cfg = Config::new(crate::config::defaults(), None, temp.path().into());
         cfg.data["fetch"]["outage_guard"] = true.into();
         let prev = crate::state::new_run(&cfg, Some("prev"))?;
         let rows: Vec<_> = (0..14)
@@ -1197,11 +1194,7 @@ mod scheduling_tests {
     #[test]
     fn backoff_preserves_source_indexes_and_recovers() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let mut cfg = Config {
-            root: temp.path().to_owned(),
-            source: None,
-            data: crate::config::defaults(),
-        };
+        let mut cfg = Config::new(crate::config::defaults(), None, temp.path().to_owned());
         cfg.data["fetch"]["backoff"] = true.into();
         let items = vec![
             ("bad".to_owned(), "a".to_owned()),
@@ -1234,11 +1227,7 @@ mod scheduling_tests {
     #[test]
     fn history_strips_src_prefix_when_counting_verified_nodes() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let cfg = Config {
-            root: temp.path().to_owned(),
-            source: None,
-            data: crate::config::defaults(),
-        };
+        let cfg = Config::new(crate::config::defaults(), None, temp.path().to_owned());
         let run = crate::state::new_run(&cfg, Some("hist-run"))?;
         crate::util::write_json(
             &run.file("sources.index.json"),
@@ -1264,11 +1253,7 @@ mod scheduling_tests {
     #[test]
     fn lpt_order_schedules_largest_sources_first_and_preserves_manifest_index() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let cfg = Config {
-            root: temp.path().to_owned(),
-            source: None,
-            data: crate::config::defaults(),
-        };
+        let cfg = Config::new(crate::config::defaults(), None, temp.path().to_owned());
         let prev = crate::state::new_run(&cfg, Some("prev-run"))?;
         crate::util::write_json(
             &prev.file("sources.index.json"),
