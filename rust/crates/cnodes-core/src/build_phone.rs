@@ -691,6 +691,70 @@ fn render_qr_png(text: &str, path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Rebuild address-bearing assets using the active generation, without network probes.
+pub(crate) fn refresh_subscription(cfg: &Config, root: &Path, token: &str) -> Result<()> {
+    let active = crate::phone_output::active_dir(root)?;
+    let sub = active.join("shadowrocket-sub.txt");
+    if !sub.try_exists()? {
+        util::log("缺少已发布的手机订阅，请生成手机订阅后再导入。");
+        return Ok(());
+    }
+    anyhow::ensure!(sub.symlink_metadata()?.is_file(), "订阅文件类型无效");
+    let encoded = std::fs::read_to_string(sub)?;
+    let decoded = String::from_utf8(STANDARD.decode(encoded.trim())?)?;
+    let staging = crate::phone_output::stage(root)?;
+    let out = staging.path();
+    let mut items = Vec::new();
+    let mut pngs = Vec::new();
+    let mut uris = Vec::new();
+    for (i, uri) in decoded.lines().enumerate() {
+        let kind = uri.split_once("://").map(|s| s.0).unwrap_or("");
+        anyhow::ensure!(
+            !kind.is_empty()
+                && kind.len() <= 32
+                && kind.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "订阅条目格式无效"
+        );
+        let file = out.join(format!("{:02}-{kind}.png", i + 1));
+        pngs.push(render_qr_png(uri, &file)?);
+        items.push(PhoneItem {
+            label: format!("节点 {}", i + 1),
+            kind: kind.into(),
+            uri: uri.into(),
+            desc: kind.into(),
+            png: Some(file),
+        });
+        uris.push(uri.to_owned());
+    }
+    anyhow::ensure!(!items.is_empty(), "空订阅无法迁移");
+    write_subscription_files(out, &uris)?;
+    for name in ["clash.yaml", "clash-meta.yaml"] {
+        let from = active.join(name);
+        if from.try_exists()? {
+            anyhow::ensure!(from.symlink_metadata()?.is_file(), "订阅文件类型无效");
+            std::fs::copy(from, out.join(name))?;
+        }
+    }
+    let url = sub_url_with_token(cfg, Some(token));
+    let clash = clash_sub_url_with_token(cfg, Some(token));
+    let png = render_qr_png(&url, &out.join("00-subscription.png"))?;
+    let html = index_html(
+        cfg,
+        &Run {
+            path: "安全升级".into(),
+        },
+        &url,
+        &clash,
+        &items,
+        &png,
+        &pngs,
+    )?;
+    util::write_text(&out.join("index.html"), &html)?;
+    write_zip(out, &items, &png, &pngs)?;
+    crate::phone_output::publish(root, staging)?;
+    Ok(())
+}
+
 fn write_subscription_files(out: &Path, uris: &[String]) -> Result<()> {
     let text = uris.join("\n");
     // 与 Python `write_text` 一致：Windows 上落盘为 CRLF（见 `util::write_text`）。

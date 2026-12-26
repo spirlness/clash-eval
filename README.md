@@ -3,7 +3,7 @@
 [![Rust CI](https://github.com/spirlness/clash-eval/actions/workflows/rust.yml/badge.svg)](https://github.com/spirlness/clash-eval/actions/workflows/rust.yml)
 [![Release](https://github.com/spirlness/clash-eval/actions/workflows/release.yml/badge.svg)](https://github.com/spirlness/clash-eval/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)
+![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)
 
 个人免费节点流水线：从公开订阅源抓取节点，经直连扫描和真实流量验证后，下发到
 电脑端 Clash Verge（mihomo）、手机端 Shadowrocket 以及通用 Clash Meta 客户端。默认在本机手动执行，也可通过
@@ -14,7 +14,9 @@
 
 ## 快速开始
 
-锁定依赖要求 Rust 1.88+。构建与测试使用已提交的 `rust/Cargo.lock`。
+Windows 用户可下载 [最新 Release](https://github.com/spirlness/clash-eval/releases/latest) 的完整 ZIP，按 SHA256SUMS.txt 校验并解压，直接使用 cnodes.cmd，无需安装 Rust。请先执行 `.\cnodes.cmd init --dry-run` 检查探测结果，再执行 `.\cnodes.cmd init` 和 `.\cnodes.cmd doctor`。扫描和验证可能临时切换 TUN。
+
+从源码构建时，锁定依赖要求 Rust 1.89+。构建与测试使用已提交的 `rust/Cargo.lock`。
 
 ```powershell
 cargo build --locked --release --manifest-path rust\Cargo.toml
@@ -58,7 +60,6 @@ Windows 日常推荐直接双击根目录的 `start.cmd` 打开交互式中文�
 | 命令 | 作用 | 关键参数 |
 | --- | --- | --- |
 | `init` | 自动探测本机 Clash 客户端并生成 `config/settings.yaml` | `--dry-run` `--force` `--clash-dir` `--mihomo` `--mmdb` |
-| --- | --- | --- |
 | `fetch` | 下载候选源并生成 `sources.index.json` | `--sources` `--workers` |
 | `pool` | 解析源并合并候选池 | `--dir` `--base` |
 | `geo` | 标注服务器国别（按国家扫描前使用） | `--country` |

@@ -11,6 +11,12 @@ param(
     [string]$Mihomo = $env:CNODES_TEST_MIHOMO,
     [string]$CountryDb = $env:CNODES_TEST_COUNTRY_MMDB,
     [string]$ExitFixture,
+    [string]$Candidate,
+    [string]$CandidateHash,
+    [string]$Sources = 'config/sources.txt',
+    [string]$BasePool,
+    [string]$VerifiedSeed,
+    [string]$LiveReceipt,
     [string]$Config = 'config/settings.yaml',
     [ValidateRange(2,1000)][int]$Samples = 8
 )
@@ -32,13 +38,16 @@ function Wait-MaintenanceLock {
         }
     }
 }
+if ($Candidate -and ($CandidateHash -notmatch '^[a-fA-F0-9]{64}$' -or $Suite -eq 'Fast')) { throw 'Use a non-Fast suite with -CandidateHash SHA256' }
+if ($CandidateHash -and !$Candidate) { throw 'Supply -Candidate with -CandidateHash' }
+    if ($LiveReceipt -and $Suite -ne 'Live') { throw '-LiveReceipt requires -Suite Live' }
 if ($SkipReplay -and $ReplayOnly) { throw '-SkipReplay and -ReplayOnly cannot be used together' }
 if ($SkipReplay -and $Suite -ne 'CI') { throw '-SkipReplay is only valid with -Suite CI' }
 if ($ReplayOnly -and $Suite -ne 'CI') { throw '-ReplayOnly is only valid with -Suite CI' }
 if ($SmokeShard -and $Suite -ne 'CI') { throw '-SmokeShard is only valid with -Suite CI' }
 if ($BuildProfile -notin 'Auto','CandidateRelease' -and $Suite -ne 'CI') { throw "-BuildProfile $BuildProfile is only valid with -Suite CI" }
 Push-Location (Split-Path $PSScriptRoot -Parent)
-$names = @('CNODES_REJECT_IN_USER','CNODES_FAIL_SWITCH_LANES','CNODES_FAIL_HS','CNODES_SLOW_FIRST','CNODES_TIMEOUT_BURST','CNODES_FAIL_LANES','CNODES_CRASH_PHASE','CNODES_PRIMARY_FAULT','CNODES_CONFIG','CNODES_ROOT','CNODES_PROFILE','CNODES_BASELINE','CNODES_SAMPLES','CNODES_FAIL_SWITCH','CNODES_FAIL_SECONDARY','CNODES_FIXTURE_DELAY','CNODES_INTERRUPT_DELAY','CARGO_TARGET_DIR','CARGO_NET_OFFLINE','CNODES_MEASURE','CNODES_TEST_MIHOMO','CNODES_TEST_COUNTRY_MMDB')
+$names = @('CNODES_REPLAY_EXE','CNODES_REJECT_IN_USER','CNODES_FAIL_SWITCH_LANES','CNODES_FAIL_HS','CNODES_SLOW_FIRST','CNODES_TIMEOUT_BURST','CNODES_FAIL_LANES','CNODES_CRASH_PHASE','CNODES_PRIMARY_FAULT','CNODES_CONFIG','CNODES_ROOT','CNODES_PROFILE','CNODES_BASELINE','CNODES_SAMPLES','CNODES_FAIL_SWITCH','CNODES_FAIL_SECONDARY','CNODES_FIXTURE_DELAY','CNODES_INTERRUPT_DELAY','CARGO_TARGET_DIR','CARGO_NET_OFFLINE','CNODES_MEASURE','CNODES_TEST_MIHOMO','CNODES_TEST_COUNTRY_MMDB')
 $previous = @{}
 try {
     foreach ($name in $names) {
@@ -66,6 +75,12 @@ try {
             $candidateExe = 'rust/target/candidate/release/cnodes.exe'
             $buildArgs = @('build','--locked','--release','--target-dir','rust\target\candidate')
         }
+    }
+    if ($Candidate) {
+        $candidateExe = (Resolve-Path -LiteralPath $Candidate).Path
+        if ((Get-FileHash -LiteralPath $candidateExe).Hash -ne $CandidateHash) { throw 'Candidate SHA256 mismatch' }
+        $env:CNODES_REPLAY_EXE = $candidateExe
+        $profileDir = 'external'
     }
     $report = if ($SmokeShard) { "rust/target/check-$Suite-$SmokeShard.json" } else { "rust/target/check-$Suite.json" }
     $smokePath = if ($SmokeShard) { "rust/target/smoke-$SmokeShard.jsonl" } else { "rust/target/smoke.jsonl" }
@@ -103,7 +118,7 @@ try {
         if ($Suite -eq 'Fast') { $metadata.passed=$true; $metadata | ConvertTo-Json | Set-Content $report; return }
         $compiler = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
         Invoke-CheckedCommand $compiler @('/nologo','/out:rust\target\fixture-core.exe','rust\test-support\FixtureCore.cs')
-        Invoke-CheckedCommand cargo ($buildArgs + $manifest)
+        if (!$Candidate) { Invoke-CheckedCommand cargo ($buildArgs + $manifest) }
     } else {
         foreach ($artifact in 'rust/target/fixture-core.exe',$candidateExe) {
             if (!(Test-Path -LiteralPath $artifact -PathType Leaf) -or !(Get-Item -LiteralPath $artifact).Length) { throw "Missing or empty prerequisite $artifact" }
@@ -112,6 +127,7 @@ try {
     }
     $env:CNODES_PROFILE = $profileDir
     $metadata.candidate=(Get-FileHash -LiteralPath $candidateExe).Hash
+    if ($Candidate -and $metadata.candidate -ne $CandidateHash) { throw 'Candidate changed' }
     $metadata | ConvertTo-Json | Set-Content $report
     if ($SkipReplay) {
         $metadata.passed=$true
@@ -161,18 +177,42 @@ try {
             @('rust/test-support/replay.cjs','--smoke')
         }
         Invoke-CheckedCommand node $replayArgs | Tee-Object -FilePath $smokePath
-        if (!$SmokeShard) { $metadata.smokeCompleted = $true }
+        $metadata.smokeCompleted = $true
     }
     if ($Suite -eq 'Live') {
         $liveArgs = @('run','--locked','--quiet','-p','cnodes-test-support') + $manifest +
             @('--','live','--config',$Config,'--candidate-hash',$metadata.candidate)
+        $sourceCount = @(Get-Content -LiteralPath $Sources | Where-Object { $_ -match '^\s*[^#\s]' }).Count
+        $liveArgs += @('--candidate',$candidateExe,'--sources',$Sources,'--expected-sources',"$sourceCount",'--sources-hash',(Get-FileHash -LiteralPath $Sources).Hash)
+        if ($BasePool) { $liveArgs += @('--base-pool',$BasePool) }
+        if ($VerifiedSeed) { $liveArgs += @('--verified-seed',$VerifiedSeed) }
         if ($Baseline) { $liveArgs += @('--baseline',$Baseline) }
         if ($BaselineHash) { $liveArgs += @('--baseline-hash',$BaselineHash) }
         if ($ExitFixture) { $liveArgs += @('--exit-fixture',$ExitFixture) }
         $metadata | ConvertTo-Json | Set-Content $report
         Invoke-CheckedCommand cargo $liveArgs
-        $metadata.evidence = (Get-Content -Raw rust/target/live-result.json | ConvertFrom-Json).evidence
+        $liveResult = Get-Content -Raw rust/target/live-result.json | ConvertFrom-Json
+        $ExitFixtureHash = if ($ExitFixture) { (Get-FileHash -LiteralPath $ExitFixture).Hash.ToLowerInvariant() } else { '' }
+        $metadata.evidence = $liveResult.evidence
+        if ($LiveReceipt) {
+            $receipt = [ordered]@{
+                schema_version = 1
+                commit = (git rev-parse HEAD).Trim()
+                candidate_sha256 = $metadata.candidate
+                baseline_sha256 = $BaselineHash
+                exit_fixture_sha256 = $ExitFixtureHash
+                sources_sha256 = (Get-FileHash -LiteralPath $Sources).Hash.ToLowerInvariant()
+                accepted = ($liveResult.accepted -eq $true)
+                gates = $liveResult.gates
+                seconds = $liveResult.seconds
+            }
+            $receiptDir = Split-Path -Parent $LiveReceipt
+            if ($receiptDir) { New-Item -ItemType Directory -Force $receiptDir | Out-Null }
+            $receipt | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $LiveReceipt -Encoding utf8
+            if (-not $receipt.accepted) { throw 'Live receipt did not pass all gates' }
+        }
     }
+    if ((Get-FileHash -LiteralPath $candidateExe).Hash -ne $metadata.candidate) { throw 'Candidate changed during verification' }
     $metadata.passed=$true
     $metadata | ConvertTo-Json | Set-Content $report
 } finally {

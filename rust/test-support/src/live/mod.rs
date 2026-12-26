@@ -4,7 +4,7 @@ mod sandbox;
 mod station;
 
 use crate::{
-    evidence::{nodes, read, EXIT_DIGEST, SITES},
+    evidence::{is_registered_exit_digest, nodes, read, SITES},
     gate::{evaluate, SIDES},
     sample::{detect_fallback, file_sha, fixed_sample, recent_sample, verify_baseline},
 };
@@ -40,6 +40,14 @@ pub struct Args {
     exit_fixture: PathBuf,
     #[arg(long)]
     candidate_hash: String,
+    #[arg(long, default_value = "rust/target/candidate/release/cnodes.exe")]
+    candidate: PathBuf,
+    #[arg(long)]
+    base_pool: Option<PathBuf>,
+    #[arg(long)]
+    verified_seed: Option<PathBuf>,
+    #[arg(long)]
+    sources_hash: Option<String>,
     #[arg(long, default_value = "config/sources.txt")]
     sources: PathBuf,
     #[arg(long)]
@@ -109,7 +117,7 @@ fn validate(cfg: &Value, sources: &str, expected: Option<usize>) -> Result<()> {
     Ok(())
 }
 
-fn latest_seed(data: &Path) -> Result<PathBuf> {
+fn latest_seed(data: &Path) -> Result<Option<PathBuf>> {
     let mut candidates = Vec::new();
     for entry in fs::read_dir(data.join("runs"))? {
         let file = entry?.path().join("verified.json");
@@ -117,11 +125,7 @@ fn latest_seed(data: &Path) -> Result<PathBuf> {
             candidates.push((file.metadata()?.modified()?, file));
         }
     }
-    Ok(candidates
-        .into_iter()
-        .max()
-        .context("missing verified seed")?
-        .1)
+    Ok(candidates.into_iter().max().map(|(_, path)| path))
 }
 
 struct Program {
@@ -294,7 +298,7 @@ pub fn run(args: Args) -> Result<bool> {
     )?;
     ensure!(exe.is_file() && db.is_file(), "missing mihomo or database");
     let candidate = Program {
-        path: cwd.join("rust/target/candidate/release/cnodes.exe"),
+        path: cwd.join(&args.candidate),
         digest: args.candidate_hash.to_ascii_lowercase(),
     };
     ensure!(
@@ -305,9 +309,11 @@ pub fn run(args: Args) -> Result<bool> {
         digest: verify_baseline(&args.baseline, args.baseline_hash.as_deref())?,
         path: cwd.join(&args.baseline),
     };
+    let fixture_digest =
+        file_sha(&args.exit_fixture).context("missing or unreadable exit fixture")?;
     ensure!(
-        file_sha(&args.exit_fixture).context("missing or unreadable exit fixture")? == EXIT_DIGEST,
-        "expected pinned 21-node input"
+        is_registered_exit_digest(&fixture_digest),
+        "unregistered pinned exit input"
     );
     let station = Workstation::new(&cfg).context("cannot verify workstation state")?;
     ensure!(
@@ -321,9 +327,24 @@ pub fn run(args: Args) -> Result<bool> {
             .success(),
         "doctor failed"
     );
-    let base = station.data.join("pools/base.json");
+    let source_digest = file_sha(&args.sources)?;
+    ensure!(
+        args.sources_hash
+            .as_ref()
+            .is_none_or(|h| h.eq_ignore_ascii_case(&source_digest)),
+        "source list changed"
+    );
+    let base = args
+        .base_pool
+        .unwrap_or_else(|| station.data.join("pools/base.json"));
     ensure!(base.is_file(), "missing base pool");
-    let seed = latest_seed(&station.data)?;
+    let seed = match args.verified_seed {
+        Some(path) => Some(path),
+        None if station.data.join("runs").try_exists()? => latest_seed(&station.data)?,
+        None => None,
+    };
+    let seed_digest = seed.as_ref().map(|path| file_sha(path)).transpose()?;
+    let base_digest = file_sha(&base)?;
     if args.preflight {
         println!("Live preflight passed");
         return Ok(true);
@@ -343,7 +364,11 @@ pub fn run(args: Args) -> Result<bool> {
         &root.join("baseline.json"),
         &json!({
             "programs": {"A": baseline.digest, "B": candidate.digest},
-            "exit_fixture_sha256": EXIT_DIGEST,
+            "exit_fixture_sha256": fixture_digest,
+            "sources_sha256": source_digest,
+            "source_count": args.expected_sources,
+            "base_pool_sha256":base_digest,
+            "verified_seed_sha256":seed_digest,
         }),
     )?;
     for name in ["pools", "runs/seed", "coretest"] {
@@ -351,14 +376,30 @@ pub fn run(args: Args) -> Result<bool> {
     }
     fs::copy(base, folder.join("pools/base.json"))?;
     let copy = folder.join("runs/seed/verified.json");
-    fs::copy(&seed, &copy)?;
-    File::options()
-        .write(true)
-        .open(copy)?
-        .set_modified(seed.metadata()?.modified()?)?;
+    ensure!(
+        file_sha(&folder.join("pools/base.json"))? == base_digest,
+        "base pool changed"
+    );
+    if let Some(seed) = seed {
+        fs::copy(&seed, &copy)?;
+        ensure!(
+            Some(file_sha(&copy)?) == seed_digest,
+            "verified seed changed"
+        );
+        File::options()
+            .write(true)
+            .open(copy)?
+            .set_modified(seed.metadata()?.modified()?)?;
+    } else {
+        save(&copy, &json!([]))?;
+    }
     fs::copy(&db, folder.join("coretest/Country.mmdb"))?;
     fs::copy(&station.files[0], folder.join("subscription.yaml"))?;
     fs::copy(args.sources, folder.join("sources.txt"))?;
+    ensure!(
+        file_sha(&folder.join("sources.txt"))? == source_digest,
+        "source list changed during copy"
+    );
     for (key, path) in [
         ("data", folder.clone()),
         ("backup", folder.join("backups")),
@@ -381,6 +422,8 @@ pub fn run(args: Args) -> Result<bool> {
     })?;
     ensure!(station.unchanged()?, "final state changed");
     let mut report = evaluate(&folder)?;
+    report["sources_sha256"] = json!(source_digest);
+    report["source_count"] = json!(args.expected_sources);
     report["controller_restored"] = json!(true);
     report["mihomo_sha256"] = json!(file_sha(&exe)?);
     report["country_db_sha256"] = json!(file_sha(&db)?);

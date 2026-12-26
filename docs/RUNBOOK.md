@@ -105,6 +105,17 @@ proxypool 类项目的入口、YAML/URI 并行拉取的方式、以及为什么 
 旧版平铺目录会在首次成功发布前继续提供服务。完整的旧版本会保留在本机。如需腾出空间，
 优先使用 [cnodes prune](#文件保留与清理) 安全清理过期版本（自动保留 `.cnodes-current` 指向的活动版本）。
 
+### 匿名订阅自动安全升级
+
+使用非回环地址提供局域网服务但未配置 `phone.token` 时，服务会在开始接收请求前完成安全迁移：
+
+1. 先在 `paths.output` 下创建或复用 `.cnodes-token`；
+2. 将原配置文件备份为同目录的 `<配置名>.pre-token.bak`，再把配置中的令牌改为 `auto`；
+3. 复用已发布的订阅节点重建订阅页、二维码和 ZIP，原子切换活动版本；
+4. 之后的匿名请求返回 `401`，必须携带 `/<token>/` 前缀访问。
+
+重启或重复执行迁移不会更换令牌。仅绑定 `127.0.0.1` 等回环地址时允许保持匿名。如果本机日志未显示令牌（非交互终端默认脱敏），在本机终端交互运行 `.\cnodes.cmd serve` 查看新订阅地址，或在本地页面 `index.html` 中查看。升级期间不要同时运行旧版匿名服务。
+
 ## 下发与回滚
 
 ```powershell
@@ -394,7 +405,7 @@ Get-ChildItem -LiteralPath data\runs -Directory |
 
 ## 从零重建
 
-1. 安装 Rust 1.88+ 与 Clash Verge，按 [README](../README.md#快速开始) 构建。
+1. 安装 Rust 1.89+ 与 Clash Verge，按 [README](../README.md#快速开始) 构建。
 2. 运行 `.\cnodes.cmd init` 自动探测本机 Clash 目录、控制器密钥、复制 `coretest/Country.mmdb`、生成随机 `phone.token` 与种子订阅（也可手动复制 `config/settings.example.yaml` 为 `config/settings.yaml` 并按需修改）。
 3. `.\cnodes.cmd status` 应能看到订阅、控制器、手机端三块信息。
 4. `.\cnodes.cmd fetch` 开始第一次抓取。

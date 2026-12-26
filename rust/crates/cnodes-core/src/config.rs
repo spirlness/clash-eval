@@ -527,7 +527,12 @@ pub fn validate(cfg: &Config) -> Result<()> {
 fn template_matches_builtin_defaults() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config/settings.example.yaml");
     let template = load_yaml(&path).unwrap();
-    assert_eq!(template, defaults());
+    // New installs opt in to persistent credentials. Missing keys in 1.x
+    // must stay distinguishable until the legacy service has been migrated.
+    let mut expected = defaults();
+    assert_eq!(expected["phone"]["token"], "");
+    expected["phone"]["token"] = "auto".into();
+    assert_eq!(template, expected);
 }
 
 #[test]

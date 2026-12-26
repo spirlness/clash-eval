@@ -1,6 +1,8 @@
 //! Offline acceptance. Malformed evidence is an error, a complete losing trial is a report.
+#[cfg(test)]
+use crate::evidence::EXIT_DIGEST;
 use crate::evidence::{
-    country, identity, nodes, read, sha, EXIT_DIGEST, LEGACY_EXIT_DIGEST, SITES,
+    country, identity, is_registered_exit_digest, nodes, read, sha, LEGACY_EXIT_DIGEST, SITES,
 };
 use anyhow::{ensure, Context, Result};
 use cnodes_core::util::truthy;
@@ -118,10 +120,14 @@ fn within_deadline(wall: f64, ms: f64) -> Result<bool> {
 fn pinned_exit_digest(manifest: &Value) -> Result<&str> {
     match manifest.get("exit_fixture_sha256") {
         None => Ok(LEGACY_EXIT_DIGEST),
-        Some(value) => value
-            .as_str()
-            .filter(|s| matches!(*s, LEGACY_EXIT_DIGEST | EXIT_DIGEST))
-            .context("unregistered exit fixture"),
+        Some(value) => {
+            let digest = value.as_str().context("unregistered exit fixture")?;
+            ensure!(
+                is_registered_exit_digest(digest),
+                "unregistered exit fixture"
+            );
+            Ok(digest)
+        }
     }
 }
 

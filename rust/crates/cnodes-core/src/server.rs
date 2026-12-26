@@ -55,9 +55,6 @@ impl RunningServer {
             effective.data["phone"]["token"] = serde_json::json!(token);
         }
         let directory = effective.path("paths.output", Some("output/shadowrocket"))?;
-        let token = crate::phone_output::resolve_phone_token_in(&effective, &directory, true)?;
-        std::fs::create_dir_all(&directory)?;
-        effective.data["phone"]["token"] = serde_json::json!(token.as_deref().unwrap_or_default());
 
         let configured_port = args
             .port
@@ -77,11 +74,36 @@ impl RunningServer {
             .unwrap_or(configured_port);
         let listen_addr = server.server_addr().to_string();
 
-        if token.is_none() && !is_loopback_bind(bind) {
-            log("!! 警告：未启用 phone.token 且绑定非回环地址，同网段设备可直接访问订阅；建议运行 `cnodes init`、设置 phone.token 或改用 --bind 127.0.0.1");
-        }
-
         effective.data["phone"]["port"] = actual_port.into();
+        let local = server
+            .server_addr()
+            .to_ip()
+            .is_some_and(|addr| addr.ip().is_loopback());
+        let migrate = !local && effective.get_str("phone.token", "").is_empty();
+        if migrate {
+            anyhow::ensure!(args.token.is_none(), "局域网服务不能使用空的 --token");
+            effective.data["phone"]["token"] = "auto".into();
+        }
+        std::fs::create_dir_all(&directory)?;
+        let token_dir = if migrate {
+            cfg.path("paths.output", Some("output/shadowrocket"))?
+        } else {
+            directory.clone()
+        };
+        std::fs::create_dir_all(&token_dir)?;
+        let token = crate::phone_output::resolve_phone_token_in(&effective, &token_dir, true)?;
+        anyhow::ensure!(local || token.is_some(), "局域网服务必须启用令牌");
+        effective.data["phone"]["token"] = serde_json::json!(token.as_deref().unwrap_or_default());
+        if migrate {
+            crate::phone_output::migrate_anonymous(
+                cfg,
+                &effective,
+                &directory,
+                args,
+                token.as_deref().unwrap(),
+            )?;
+            log("手机订阅已启用令牌，请在本机查看新地址并重新导入。");
+        }
         let ip = lan_ip(&effective);
         let host_port = format_host_port(&ip, &actual_port.to_string());
         let sub_url = sub_url_with_token(&effective, token.as_deref());
@@ -175,10 +197,6 @@ pub fn serve(cfg: &Config, args: &ServeArgs) -> Result<()> {
     log("Ctrl-C 停止");
     running.join();
     Ok(())
-}
-
-fn is_loopback_bind(bind: &str) -> bool {
-    matches!(bind.trim(), "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 
 /// Ctrl-C 时打印停止信息并唤醒阻塞的 `server.recv()`；退出码 130 由进程级分发器处理。

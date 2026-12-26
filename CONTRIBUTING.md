@@ -4,7 +4,7 @@
 
 ## 开发环境准备
 
-- **Rust 工具链**：`1.88+`（需包含 `rustfmt` 与 `clippy`）
+- **Rust 工具链**：`1.89+`（需包含 `rustfmt` 与 `clippy`）
 - **PowerShell**：Windows PowerShell 7（`pwsh`）
 - **离线回放与完整 CI 套件（可选）**：Node.js `22+` 与 Windows `.NET Framework 4` 的 `csc.exe`
 
@@ -13,6 +13,9 @@
 所有 Cargo 命令均在仓库根目录执行，并显式传入 `--manifest-path rust\Cargo.toml` 与 `--locked`：
 
 ```powershell
+# 首次开发先缓存依赖，Fast 强制离线
+cargo fetch --locked --manifest-path rust/Cargo.toml
+
 # 日常开发快速检查（格式、Clippy 零警告、离线验收规则及全部可移植 Rust 单元与集成测试）
 .\rust\check.ps1 -Suite Fast
 
@@ -26,7 +29,7 @@
 
 修改核心逻辑前请务必熟悉 [架构设计文档](docs/ARCHITECTURE.md)，确保始终遵守以下不变量：
 
-1. **直连探测必须先记录并关闭 TUN**：`scan` 与 `verify` 须先读取 `/configs` 中 `tun.enable` 的原状态并落盘 `tun-recovery.json`，关闭 TUN 后用 `network.control_target` 耗时校验绕过生效，并在正常退出及 `Ctrl-C` 回调时恢复原状态且读回核对。
+1. **直连探测必须核对实际路径**：物理网卡、进程旁路及 TUN 已关闭时不应强制切换。仅在确需临时关闭 TUN 时执行以下步骤。`scan` 与 `verify` 须先读取 `/configs` 中 `tun.enable` 的原状态并落盘 `tun-recovery.json`，关闭 TUN 后用 `network.control_target` 耗时校验绕过生效，并在正常退出及 `Ctrl-C` 回调时恢复原状态且读回核对。
 2. **临时内核与线上完全隔离**：临时 `mihomo` 实例须使用独立的控制器/代理端口与工作目录；出口探测与 HTTPS 验证的代理客户端必须禁用连接复用（`pool_max_idle_per_host(0)`），且等待当前节点请求全部完成后再切换 `GLOBAL`。
 3. **电脑端下发默认 `dry-run`**：仅显式传入 `--apply` 时才可写入线上配置，写前必须备份并维护 `apply-journal.json` 原子事务状态，失败自动回滚。
 4. **终端节点必须通过真实 HTTPS 验证**：除电脑端保留复核的历史链路外，所有下发节点必须具有 `_https_ok == true`。
