@@ -2,7 +2,8 @@
 #[cfg(test)]
 use crate::evidence::EXIT_DIGEST;
 use crate::evidence::{
-    country, identity, is_registered_exit_digest, nodes, read, sha, LEGACY_EXIT_DIGEST, SITES,
+    country, endpoint, identity, is_registered_exit_digest, nodes, read, sha, LEGACY_EXIT_DIGEST,
+    SITES,
 };
 use anyhow::{ensure, Context, Result};
 use cnodes_core::util::truthy;
@@ -63,6 +64,60 @@ struct Comparison {
     repeatability: Value,
 }
 
+fn symmetric_diff_count(left: &Ids, right: &Ids) -> usize {
+    left.symmetric_difference(right).count()
+}
+
+fn endpoint_map(inputs: &[Value]) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for node in inputs {
+        let id = identity(node)?;
+        let key = match endpoint(node) {
+            Some((host, port)) => format!("ep:{host}:{port}"),
+            None => format!("id:{id}"),
+        };
+        map.insert(id, key);
+    }
+    Ok(map)
+}
+
+fn cohort_diagnostics(
+    inputs: &[Value],
+    samples: &[Sample; 4],
+    id_to_endpoint: &BTreeMap<String, String>,
+) -> Value {
+    let unique_endpoints = id_to_endpoint.values().collect::<BTreeSet<_>>().len();
+    let passed_ep: [Ids; 4] = std::array::from_fn(|i| {
+        samples[i]
+            .keys()
+            .filter_map(|id| id_to_endpoint.get(id).cloned())
+            .collect()
+    });
+    let passed_node_ids: [Ids; 4] = std::array::from_fn(|i| samples[i].keys().cloned().collect());
+    let ep_counts = passed_ep.each_ref().map(Ids::len);
+    let node_counts = passed_node_ids.each_ref().map(Ids::len);
+    let count_diff =
+        (node_counts[1] + node_counts[2]) as isize - (node_counts[0] + node_counts[3]) as isize;
+    let endpoint_sum_diff =
+        (ep_counts[1] + ep_counts[2]) as isize - (ep_counts[0] + ep_counts[3]) as isize;
+    json!({
+        "total_nodes": inputs.len(),
+        "unique_endpoints": unique_endpoints,
+        "duplicate_endpoint_nodes": inputs.len().saturating_sub(unique_endpoints),
+        "passed_unique_endpoints": ep_counts,
+        "count_diff": count_diff,
+        "endpoint_sum_diff": endpoint_sum_diff,
+        "within_version_node_flips": [
+            symmetric_diff_count(&passed_node_ids[0], &passed_node_ids[3]),
+            symmetric_diff_count(&passed_node_ids[1], &passed_node_ids[2]),
+        ],
+        "within_version_endpoint_flips": [
+            symmetric_diff_count(&passed_ep[0], &passed_ep[3]),
+            symmetric_diff_count(&passed_ep[1], &passed_ep[2]),
+        ],
+    })
+}
+
 fn compare(samples: &[Sample; 4], count: usize) -> Comparison {
     let [a1, b1, b2, a2] = samples;
     let stable: Vec<_> = a1.keys().filter(|id| a2.contains_key(*id)).collect();
@@ -89,6 +144,10 @@ fn compare(samples: &[Sample; 4], count: usize) -> Comparison {
         .iter()
         .filter(|(id, cc)| b2.get(*id).is_some_and(|other| other != *cc))
         .count();
+    let a1_ids: Ids = a1.keys().cloned().collect();
+    let a2_ids: Ids = a2.keys().cloned().collect();
+    let b1_ids: Ids = b1.keys().cloned().collect();
+    let b2_ids: Ids = b2.keys().cloned().collect();
     Comparison {
         stable: n,
         retained,
@@ -105,6 +164,10 @@ fn compare(samples: &[Sample; 4], count: usize) -> Comparison {
             "both_kept": both, "both_rate": rate(both, n),
             "changed_region_between_candidates": between,
             "changed_region_from_baseline": changed, "missing_regions": missing,
+            "within_version_flips": [
+                symmetric_diff_count(&a1_ids, &a2_ids),
+                symmetric_diff_count(&b1_ids, &b2_ids),
+            ],
         }),
     }
 }
@@ -342,6 +405,7 @@ pub fn evaluate(folder: &Path) -> Result<Value> {
         .as_f64()
         .context("missing duration")?;
     let stats = compare(&samples, inputs.len());
+    let diagnostics = cohort_diagnostics(&inputs, &samples, &endpoint_map(&inputs)?);
     let mut gates = stats.gates;
     gates["stable_exits_retained"] =
         json!(exits["stable"] != 0 && exits["stable"] == exits["retained"]);
@@ -356,6 +420,7 @@ pub fn evaluate(folder: &Path) -> Result<Value> {
     Ok(json!({
         "accepted": accepted, "gates": gates, "seconds": rows[0]["seconds"],
         "exit_replay": exits, "repeatability": stats.repeatability, "recent_exits": recent,
+        "cohort_diagnostics": diagnostics,
         "stages_ms": times, "counts": counts, "regions": regions(&all_pass),
         "peak_mib": rows[0]["peakMiB"], "fixed": inputs.len(), "order": "ABBA",
         "passed": samples.each_ref().map(Sample::len),

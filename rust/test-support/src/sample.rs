@@ -1,10 +1,10 @@
 //! Deterministic cohorts and process-independent Live checks.
-use crate::evidence::{country, hex, identity, read};
+use crate::evidence::{country, endpoint, hex, identity, read};
 use anyhow::{ensure, Context as _, Result};
 use ring::digest::{Context, SHA256};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::Read,
     path::Path,
@@ -124,16 +124,78 @@ pub fn fixed_sample(results: &[Value]) -> Result<Vec<Value>> {
     );
     let mut items: Vec<_> = results.iter().collect();
     shuffle(&mut items);
-    let mut regions = HashSet::new();
-    let (mut first, rest): (Vec<_>, Vec<_>) =
-        items.into_iter().partition(|n| regions.insert(&n["_exit"]));
-    first.extend(rest);
-    first
+    for node in &items {
+        ensure!(node.is_object(), "invalid sample");
+    }
+
+    let mut region_order: Vec<&Value> = Vec::new();
+    let mut region_items: HashMap<&Value, Vec<usize>> = HashMap::new();
+    let mut region_eps: HashMap<&Value, HashSet<(String, i64)>> = HashMap::new();
+    for (idx, node) in items.iter().enumerate() {
+        let region = &node["_exit"];
+        let entry = region_items.entry(region).or_insert_with(|| {
+            region_order.push(region);
+            Vec::new()
+        });
+        entry.push(idx);
+        if let Some(ep) = endpoint(node) {
+            region_eps.entry(region).or_default().insert(ep);
+        }
+    }
+    // Pick representatives for endpoint-scarce regions first so a shared endpoint
+    // claimed by a broad region does not shadow a single-endpoint region.
+    if !region_eps.is_empty() {
+        region_order.sort_by_key(|region| region_eps.get(*region).map_or(0, HashSet::len));
+    }
+
+    let mut chosen = vec![false; items.len()];
+    let mut seen_endpoints = HashSet::new();
+    let mut picked = Vec::with_capacity(items.len());
+    let mut fallback_regions = Vec::new();
+    for region in region_order {
+        let idxs = &region_items[region];
+        if let Some(&idx) = idxs
+            .iter()
+            .find(|&&i| endpoint(items[i]).is_none_or(|ep| !seen_endpoints.contains(&ep)))
+        {
+            chosen[idx] = true;
+            if let Some(ep) = endpoint(items[idx]) {
+                seen_endpoints.insert(ep);
+            }
+            picked.push(idx);
+        } else {
+            fallback_regions.push(idxs[0]);
+        }
+    }
+    picked.sort();
+    fallback_regions.sort();
+    for idx in fallback_regions {
+        chosen[idx] = true;
+        picked.push(idx);
+    }
+
+    let mut duplicate_fill = Vec::new();
+    for (idx, node) in items.iter().enumerate() {
+        if chosen[idx] {
+            continue;
+        }
+        if let Some(ep) = endpoint(node) {
+            if seen_endpoints.insert(ep) {
+                picked.push(idx);
+            } else {
+                duplicate_fill.push(idx);
+            }
+        } else {
+            duplicate_fill.push(idx);
+        }
+    }
+    picked.extend(duplicate_fill);
+
+    picked
         .into_iter()
         .take(30)
-        .cloned()
-        .map(|mut n| {
-            ensure!(n.is_object(), "invalid sample");
+        .map(|idx| {
+            let mut n = items[idx].clone();
             n.as_object_mut()
                 .unwrap()
                 .retain(|key, _| !key.starts_with("_https"));
@@ -274,6 +336,58 @@ mod tests {
     #[test]
     fn fixed_rejects_short_inputs() {
         assert!(fixed_sample(&vec![json!({"_exit":"US"}); 29]).is_err());
+    }
+
+    #[test]
+    fn fixed_prefers_distinct_endpoints_without_losing_regions() -> Result<()> {
+        let mut inputs = Vec::new();
+        for i in 0..20 {
+            inputs.push(json!({
+                "id": format!("dup-{i}"),
+                "server": "Shared.Example",
+                "port": if i % 2 == 0 { json!(443) } else { json!("443") },
+                "_exit": if i == 0 { "JP" } else { "US" },
+                "_https_ok": true,
+            }));
+        }
+        for i in 0..30 {
+            inputs.push(json!({
+                "id": format!("uniq-{i}"),
+                "server": format!("node-{i}.example"),
+                "port": 443,
+                "_exit": if i == 0 { "DE" } else { "US" },
+                "_https_ok": true,
+            }));
+        }
+        let sample = fixed_sample(&inputs)?;
+        assert_eq!(sample.len(), 30);
+        let regions: HashSet<_> = sample.iter().filter_map(|n| n["_exit"].as_str()).collect();
+        assert_eq!(regions, HashSet::from(["US", "JP", "DE"]));
+        let eps: HashSet<_> = sample.iter().filter_map(endpoint).collect();
+        assert_eq!(eps.len(), 30);
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_falls_back_to_duplicate_endpoints_when_pool_is_narrow() -> Result<()> {
+        let inputs: Vec<_> = (0..35)
+            .map(|i| {
+                json!({
+                    "id": i,
+                    "server": format!("ep-{}.example", i % 16),
+                    "port": 443,
+                    "_exit": format!("R{}", i % 5),
+                    "_https_ok": true,
+                })
+            })
+            .collect();
+        let sample = fixed_sample(&inputs)?;
+        assert_eq!(sample.len(), 30);
+        let regions: HashSet<_> = sample.iter().filter_map(|n| n["_exit"].as_str()).collect();
+        assert_eq!(regions.len(), 5);
+        let eps: HashSet<_> = sample.iter().filter_map(endpoint).collect();
+        assert_eq!(eps.len(), 16);
+        Ok(())
     }
 
     #[test]

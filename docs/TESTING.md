@@ -167,13 +167,13 @@ cargo run --locked --manifest-path rust/Cargo.toml -p cnodes-test-support -- liv
 
 - A 为优化之前的双内核版本，B 为待验收版本。记录 SHA-256。B 执行一条完整的 daily 维护并包含正式电脑复核。冻结当前源清单的 SHA-256 和实际条数，保持 6,144 份扫描预算、两轮电脑复核及原必需站点规则。使用全新目录、独立的电脑实例、手机发布目录和文件副本。保留 TUN 的真实切换、读回及恢复检查，严禁将热加载或写入发往线上。不能用预览耗时加复核时间替代整轮实测。
 - 进程启动到退出的实测墙钟时间及 summary.json 时长都必须小于 420 秒。两者相差达到 5 秒拒收。包含下载失败和重试、手机发布、电脑热加载、剔除以及事务提交。四次额外质量复测不属于日常任务计时。
-- 从日常送验样本去掉 HTTPS 结果字段，使用固定随机种子 20261213 打乱，按地区各取一份后补到 30 份。抽样不看通过与否。按 A、B、B、A 复测，所有输入必须逐字节相同，按不含名称和元数据的连接配置识别节点。每次结果必须与 gstatic 204、google 204、cf 200 同时匹配的判断一致。
+- 从日常送验样本去掉 HTTPS 结果字段，使用固定随机种子 20261213 打乱，优先按地区和不同 `server:port` 端点各取一份，再补足未覆盖地区及不同端点，池内唯一端点不足时才补重复端点至 30 份。抽样不看通过与否。按 A、B、B、A 复测，所有输入必须逐字节相同，按不含名称和元数据的连接配置识别节点。每次结果必须与 gstatic 204、google 204、cf 200 同时匹配的判断一致。
 - A 两轮都成功的连接必须在 B 至少成功一次。A 两轮都覆盖的已知地区必须至少出现一次，B 的两轮合计成功次数不得低于 A。基线没有稳定连接或地区则拒收。地区取自冻结的扫描结果，衡量的是相应配置是否通过 HTTPS，不能据此证明出口 IP 始终不变。
 - 同一试验目录保存 runs/live 下的阶段数据、backups 下的单个 committed 事务、phone 的活动指针、隔离的 profile.yaml 和 subscription.yaml 以及 q1A、q2B、q3B、q4A 四组 scan.json 和 verified.json。父目录中 baseline.json 记录程序哈希，metrics.jsonl 连续记录整轮及四次复测的 slot、side、stage、rc、unchanged、seconds、peakMiB 和验证 passed、fallback。原始证据含凭据，只保存在忽略目录内。
 
 ### 连续两轮质量
 
-既有六项验收规则保留。`repeatability` 另列基线稳定分母、候选两轮各自保留数与比例、两轮共同保留率、缺失地区、候选轮间地区变化（`changed_region_between_candidates`，覆盖候选两轮共同出现的所有节点）及相对稳定基线的每轮地区变化（`changed_region_from_baseline`）。分母为零时比例为空，小于 10 标注 `small_sample`，标注仅作提示。出口组按实际扫描返回数计算未知比例，并单列每轮返回数。
+既有六项验收规则保留。`repeatability` 另列基线稳定分母、候选两轮各自保留数与比例、两轮共同保留率、缺失地区、候选轮间地区变化（`changed_region_between_candidates`，覆盖候选两轮共同出现的所有节点）、相对稳定基线的每轮地区变化（`changed_region_from_baseline`）及同版本连续两轮通过集合对称差（`within_version_flips`，依次为 A 与 B）。报告顶层另附脱敏的 `cohort_diagnostics`，记录 `total_nodes`、`unique_endpoints`、`duplicate_endpoint_nodes`、`passed_unique_endpoints`、`count_diff`、`endpoint_sum_diff`、`within_version_node_flips` 及 `within_version_endpoint_flips`，便于区分节点抖动与重复上游端点放大。分母为零时比例为空，小于 10 标注 `small_sample`，标注仅作提示。出口组按实际扫描返回数计算未知比例，并单列每轮返回数。
 
 Live 在历史组之外，从上次与本次都通过 HTTPS 且出口已知的配置中固定最多 21 份，剥离测量字段后按 ABBA 复测。该组最多额外执行 4 次隔离扫描，仍需真实 TUN 切换。没有合适样本时 `recent_exits` 为空。输入、摘要和逐轮结果存放在私有试验目录中。离线规则测试不触发该流程。
 
