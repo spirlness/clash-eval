@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-26
+
 ### Fixed
 
 - 提高最低 Rust 版本声明为 1.89，与锁定依赖 `zip 9.10.0` 的要求一致，并在 CI 中验证。
