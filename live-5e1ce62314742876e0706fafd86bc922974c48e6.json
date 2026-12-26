@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "commit": "5e1ce62314742876e0706fafd86bc922974c48e6",
+  "candidate_sha256": "e64e7ec1a8bf55ce87316fc702fe90c0594593db30d674ef972efe7ea752dfd9",
+  "workflow_run_id": "51900604118",
+  "artifact_tag": {
+    "baseline_nonempty": true,
+    "no_count_loss": true,
+    "stable_nodes_retained": true,
+    "stable_regions_retained": true,
+    "stable_exits_retained": true,
+    "under_420_seconds": true
+  },
+  "gates": {
+    "baseline_nonempty": true,
+    "no_count_loss": true,
+    "stable_nodes_retained": true,
+    "stable_regions_retained": true,
+    "stable_exits_retained": true,
+    "under_420_seconds": true
+  },
+  "seconds": 156.707,
+  "exit_fixture_sha256": "5d984acb45df1bb91a9ee81cb785aef742d583f275ede3c22eef70c5a1c490d3",
+  "accepted": true
+}
