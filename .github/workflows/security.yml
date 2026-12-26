@@ -14,11 +14,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          manifest-path: rust/Cargo.toml
-          command: check
-          arguments: advisories licenses bans sources
+      - uses: taiki-e/install-action@cargo-deny
+      - name: Audit dependencies
+        run: cargo deny --manifest-path rust/Cargo.toml check advisories licenses bans sources
 
   coverage-baseline:
     runs-on: ubuntu-latest

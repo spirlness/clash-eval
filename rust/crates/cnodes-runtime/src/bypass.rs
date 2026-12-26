@@ -879,6 +879,7 @@ eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
             data,
             source: None,
             root: root.path().into(),
+            settings: cnodes_domain::schema::Settings::default(),
         };
         let alias = stage_distinct_core_binary(&cfg).unwrap();
         assert!(
