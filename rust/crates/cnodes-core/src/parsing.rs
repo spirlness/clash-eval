@@ -33,9 +33,6 @@ const SS_CIPHERS: &[&str] = &[
 /// Python `parsing.NETWORKS`。
 const NETWORKS: &[&str] = &["tcp", "ws", "grpc", "http", "h2"];
 
-/// Python `parsing.TYPES`。
-const TYPES: &[&str] = &["vless", "vmess", "trojan", "ss", "hysteria2", "tuic"];
-
 // ---------------------------------------------------------------------------
 // 编码工具（复刻 Python 语义）
 // ---------------------------------------------------------------------------
@@ -838,7 +835,7 @@ pub fn is_valid(node: &Node, allow_insecure: bool) -> bool {
     let Some(kind) = node.get("type").and_then(Value::as_str) else {
         return false;
     };
-    if !TYPES.contains(&kind) {
+    if crate::protocols::find(kind).is_none() {
         return false;
     }
     let Some(server) = node.get("server").and_then(Value::as_str) else {

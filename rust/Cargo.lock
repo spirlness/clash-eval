@@ -290,6 +290,7 @@ dependencies = [
  "clap",
  "cnodes-core",
  "libc",
+ "serde_json",
  "tempfile",
  "tiny_http",
  "windows-sys 0.101.0",
