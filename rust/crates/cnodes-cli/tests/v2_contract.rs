@@ -73,3 +73,44 @@ fn config_validate_and_maintain_plan_honor_v2_schema_and_json() {
         .iter()
         .any(|v| v.as_str().unwrap().contains("tun-recovery")));
 }
+
+#[test]
+fn production_status_accepts_versioned_settings_and_retire_check_blocks_pending_state() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("config")).unwrap();
+    let cfg = dir.path().join("config/settings.yaml");
+    fs::write(
+        &cfg,
+        "schema_version: 2\npaths:\n  data: \"data\"\n  output: \"out\"\nclash:\n  controller: http://127.0.0.1:59991\ntemp_core:\n  port: 59992\n  mixed_port: 59993\nphone:\n  port: 59994\n  token: auto\n",
+    )
+    .unwrap();
+    let status = cnodes(
+        dir.path(),
+        &["status", "--json", "--config", cfg.to_str().unwrap()],
+    );
+    assert!(
+        status.status.success(),
+        "versioned settings must work on production status: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    let clean = cnodes(
+        dir.path(),
+        &["retire-check", "--config", cfg.to_str().unwrap()],
+    );
+    assert_eq!(clean.status.code(), Some(0));
+    let report: serde_json::Value = serde_json::from_slice(&clean.stdout).unwrap();
+    assert_eq!(report["safe_to_retire"], true);
+
+    let backup = dir.path().join("data/backups/pending-one");
+    fs::create_dir_all(&backup).unwrap();
+    fs::write(backup.join("apply-journal.json"), r#"{"state":"pending"}"#).unwrap();
+    let blocked = cnodes(
+        dir.path(),
+        &["retire-check", "--config", cfg.to_str().unwrap()],
+    );
+    assert_eq!(blocked.status.code(), Some(10));
+    let report: serde_json::Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert_eq!(report["safe_to_retire"], false);
+    assert!(report["rollback_steps"].as_array().unwrap().len() >= 2);
+}
