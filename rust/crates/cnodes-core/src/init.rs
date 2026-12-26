@@ -140,12 +140,140 @@ pub fn run_with_env(
     args: &InitArgs,
     env: &ProbeEnv,
 ) -> Result<InitReport> {
+    let mut plan = prepare(root, config_target, args, env)?;
+    if !args.dry_run {
+        plan.commit()?;
+    }
+    let r = plan.report();
+    print_summary(
+        &r.config_path,
+        r.wrote,
+        r.clash_exe.as_deref(),
+        r.clash_dir.as_deref(),
+        &r.controller,
+        r.secret_set,
+        r.profile.as_deref(),
+        r.runtime.as_deref(),
+        &r.subscription,
+        r.mmdb.as_deref(),
+        r.phone_token_len,
+        &r.warnings,
+    );
+    Ok(plan.report)
+}
+
+/// Validated, private initialization state. It contains credentials and must never be logged.
+pub struct InitPlan {
+    report: InitReport,
+    original: Option<Vec<u8>>,
+    settings: Value,
+    target_mmdb: PathBuf,
+    dry_run: bool,
+}
+
+fn snapshot(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl InitPlan {
+    pub fn report(&self) -> &InitReport {
+        &self.report
+    }
+    pub fn replacing(&self) -> bool {
+        self.original.is_some()
+    }
+    pub fn mmdb_destination(&self) -> &Path {
+        &self.target_mmdb
+    }
+    pub fn commit(&mut self) -> Result<()> {
+        use std::io::Write;
+        let r = &mut self.report;
+        let target = &r.config_path;
+        if self.dry_run || r.wrote || snapshot(target)? != self.original {
+            bail!("预览不可提交、已提交或配置已变化，请重新初始化");
+        }
+        let dir = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Some(bytes) = &self.original {
+            let mut name = target.as_os_str().to_owned();
+            name.push(".bak");
+            let backup = PathBuf::from(name);
+            if backup.try_exists()? {
+                if std::fs::read(&backup)? != *bytes {
+                    bail!("已有不同的 .bak，请先单独保存原备份");
+                }
+            } else {
+                let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+                tmp.write_all(bytes)?;
+                tmp.persist_noclobber(&backup)?;
+                restrict_private_file(&backup);
+            }
+        }
+        let sub_abs = &r.subscription;
+        if !sub_abs.exists() {
+            let seed = json!({
+                "proxies": [{
+                    "name": "INIT01-socks5-seed",
+                    "type": "socks5",
+                    "server": "127.0.0.1",
+                    "port": 1
+                }],
+                "proxy-groups": [],
+                "rules": ["MATCH,DIRECT"]
+            });
+            dump_yaml(sub_abs, &seed)
+                .with_context(|| format!("写入种子订阅失败：{}", sub_abs.display()))?;
+        }
+
+        if let Some(src) = &r.mmdb {
+            let dest = &self.target_mmdb;
+            if !same_existing_file(src, dest) {
+                let dir = dest.parent().context("无效数据库目录")?;
+                std::fs::create_dir_all(dir)?;
+                let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+                std::io::copy(&mut std::fs::File::open(src)?, &mut tmp)?;
+                CountryDb::open(tmp.path())?;
+                tmp.persist(dest)?;
+                r.mmdb = Some(dest.clone());
+            }
+        }
+        if self.original.is_some() {
+            if snapshot(target)? != self.original {
+                bail!("配置已变化，请重新初始化");
+            }
+            dump_yaml(target, &self.settings)?;
+        } else {
+            std::fs::create_dir_all(dir)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            tmp.write_all(crate::util::yaml_text(&self.settings)?.as_bytes())?;
+            tmp.flush()?;
+            tmp.persist_noclobber(target)?;
+        }
+        restrict_private_file(target);
+        r.wrote = true;
+        Ok(())
+    }
+}
+
+pub fn prepare(
+    root: &Path,
+    config_target: Option<&Path>,
+    args: &InitArgs,
+    env: &ProbeEnv,
+) -> Result<InitPlan> {
     let target_cfg = config_target
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("CNODES_CONFIG").map(PathBuf::from))
         .unwrap_or_else(|| root.join("config").join("settings.yaml"));
 
-    if target_cfg.exists() && !args.force && !args.dry_run {
+    let original = snapshot(&target_cfg)?;
+    if original.is_some() && !args.force && !args.dry_run {
         bail!(
             "配置文件已存在：{}（如需预览请加 --dry-run，覆盖并备份原文件请加 --force）",
             target_cfg.display()
@@ -156,10 +284,9 @@ pub fn run_with_env(
     let mut warnings = Vec::new();
 
     // 若原配置已存在且含合法 phone.token，则保留以防手机已绑定订阅失效；否则生成新令牌。
-    let existing_token = target_cfg
-        .is_file()
-        .then(|| load_yaml(&target_cfg).ok())
-        .flatten()
+    let existing_token = original
+        .as_deref()
+        .and_then(|bytes| serde_yaml_ng::from_slice::<Value>(bytes).ok())
         .and_then(|v| {
             v.get("phone")?
                 .get("token")?
@@ -286,21 +413,6 @@ pub fn run_with_env(
     let sub_rel = PathBuf::from("data").join("pc-subscription.yaml");
     let sub_abs = root.join(&sub_rel);
     data["clash"]["subscription"] = Value::String("data/pc-subscription.yaml".to_string());
-    if !args.dry_run && !sub_abs.exists() {
-        let seed = json!({
-            "proxies": [{
-                "name": "INIT01-socks5-seed",
-                "type": "socks5",
-                "server": "127.0.0.1",
-                "port": 1
-            }],
-            "proxy-groups": [],
-            "rules": ["MATCH,DIRECT"]
-        });
-        dump_yaml(&sub_abs, &seed)
-            .with_context(|| format!("写入种子订阅失败：{}", sub_abs.display()))?;
-    }
-
     // 5. 探测并校验 Country.mmdb
     let target_mmdb = root.join("coretest").join("Country.mmdb");
     let resolved_mmdb = prepare_mmdb(
@@ -309,7 +421,6 @@ pub fn run_with_env(
         clash_dir.as_deref(),
         env,
         &target_mmdb,
-        args.dry_run,
         &mut warnings,
     )?;
 
@@ -320,65 +431,26 @@ pub fn run_with_env(
     let typed = crate::schema::Settings::from_json_merged(data)?;
     let cfg = config::checked(typed.clone(), Some(target_cfg.clone()), root.to_path_buf())
         .context("生成的配置未通过合法性校验")?;
-    // 8. 落盘（非 dry-run）
-    let wrote = if !args.dry_run {
-        if target_cfg.exists() {
-            let backup_name = format!(
-                "{}.bak",
-                target_cfg
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("settings.yaml")
-            );
-            let backup_path = target_cfg.with_file_name(backup_name);
-            std::fs::copy(&target_cfg, &backup_path).with_context(|| {
-                format!(
-                    "备份原配置失败：{} -> {}",
-                    target_cfg.display(),
-                    backup_path.display()
-                )
-            })?;
-            restrict_private_file(&backup_path);
-            log(format!("已备份原配置至 {}", backup_path.display()));
-        }
-        let v2 = serde_json::to_value(typed)?;
-        dump_yaml(&target_cfg, &v2)
-            .with_context(|| format!("写入配置文件失败：{}", target_cfg.display()))?;
-        restrict_private_file(&target_cfg);
-        true
-    } else {
-        false
-    };
-
     let controller = cfg.get_str("clash.controller", "http://127.0.0.1:9097");
-    print_summary(
-        &target_cfg,
-        wrote,
-        clash_exe.as_deref(),
-        clash_dir.as_deref(),
-        &controller,
-        secret_set,
-        extracted_profile.as_deref(),
-        extracted_runtime.as_deref(),
-        &sub_abs,
-        resolved_mmdb.as_deref(),
-        phone_token_len,
-        &warnings,
-    );
-
-    Ok(InitReport {
-        config_path: target_cfg,
-        wrote,
-        clash_exe,
-        clash_dir,
-        controller,
-        secret_set,
-        profile: extracted_profile,
-        runtime: extracted_runtime,
-        subscription: sub_abs,
-        mmdb: resolved_mmdb,
-        phone_token_len,
-        warnings,
+    Ok(InitPlan {
+        original,
+        settings: serde_json::to_value(typed)?,
+        target_mmdb,
+        dry_run: args.dry_run,
+        report: InitReport {
+            config_path: target_cfg,
+            wrote: false,
+            clash_exe,
+            clash_dir,
+            controller,
+            secret_set,
+            profile: extracted_profile,
+            runtime: extracted_runtime,
+            subscription: sub_abs,
+            mmdb: resolved_mmdb,
+            phone_token_len,
+            warnings,
+        },
     })
 }
 
@@ -502,19 +574,11 @@ fn prepare_mmdb(
     clash_dir: Option<&Path>,
     env: &ProbeEnv,
     target_mmdb: &Path,
-    dry_run: bool,
     warnings: &mut Vec<String>,
 ) -> Result<Option<PathBuf>> {
     if let Some(ref explicit) = args.mmdb {
         CountryDb::open(explicit)
             .with_context(|| format!("指定的 Country.mmdb 无效或不存在：{}", explicit.display()))?;
-        if !dry_run && !same_existing_file(explicit, target_mmdb) {
-            if let Some(parent) = target_mmdb.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(explicit, target_mmdb)?;
-            return Ok(Some(target_mmdb.to_path_buf()));
-        }
         return Ok(Some(explicit.clone()));
     }
 
@@ -537,19 +601,6 @@ fn prepare_mmdb(
 
     for cand in candidates {
         if cand.is_file() && CountryDb::open(&cand).is_ok() {
-            if !dry_run {
-                if let Some(parent) = target_mmdb.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::copy(&cand, target_mmdb).with_context(|| {
-                    format!(
-                        "复制 Country.mmdb 失败：{} -> {}",
-                        cand.display(),
-                        target_mmdb.display()
-                    )
-                })?;
-                return Ok(Some(target_mmdb.to_path_buf()));
-            }
             return Ok(Some(cand));
         }
     }

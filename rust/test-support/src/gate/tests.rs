@@ -124,6 +124,41 @@ fn empty_baseline_cannot_pass() {
     let stats = compare(&Default::default(), 0);
     assert_eq!(stats.gates["baseline_nonempty"], false);
     assert!(stats.repeatability["both_rate"].is_null());
+    assert_eq!(stats.repeatability["within_version_flips"], json!([0, 0]));
+}
+
+#[test]
+fn cohort_diagnostics_tracks_duplicate_endpoints_and_flips() -> Result<()> {
+    let inputs = vec![
+        json!({"server":"Shared.Example","port":443,"uuid":"1"}),
+        json!({"server":"shared.example","port":"443","uuid":"2"}),
+        json!({"server":"other.example","port":443,"uuid":"3"}),
+    ];
+    let ids: Vec<_> = inputs.iter().map(identity).collect::<Result<_>>()?;
+    let pick = |idxs: &[usize]| -> Sample {
+        idxs.iter()
+            .map(|&i| (ids[i].clone(), "DE".to_owned()))
+            .collect()
+    };
+    let samples = [
+        pick(&[0, 1, 2]),
+        pick(&[0, 1, 2]),
+        pick(&[2]),
+        pick(&[0, 1]),
+    ];
+    let cmp = compare(&samples, inputs.len());
+    assert_eq!(cmp.gates["no_count_loss"], false);
+    assert_eq!(cmp.repeatability["within_version_flips"], json!([1, 2]));
+    let diag = cohort_diagnostics(&inputs, &samples, &endpoint_map(&inputs)?);
+    assert_eq!(diag["total_nodes"], 3);
+    assert_eq!(diag["unique_endpoints"], 2);
+    assert_eq!(diag["duplicate_endpoint_nodes"], 1);
+    assert_eq!(diag["passed_unique_endpoints"], json!([2, 2, 1, 1]));
+    assert_eq!(diag["count_diff"], -1);
+    assert_eq!(diag["endpoint_sum_diff"], 0);
+    assert_eq!(diag["within_version_node_flips"], json!([1, 2]));
+    assert_eq!(diag["within_version_endpoint_flips"], json!([1, 1]));
+    Ok(())
 }
 
 #[test]

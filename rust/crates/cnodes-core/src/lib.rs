@@ -14,6 +14,7 @@ pub mod build_phone;
 pub mod config;
 pub mod daemon;
 
+pub mod diagnostics;
 pub mod geo;
 pub mod init;
 pub mod ops;

@@ -37,7 +37,9 @@ fn http_get(port: u16, path: &str) -> String {
 fn wait_until_listening(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        // A single blocking Windows connect can exceed the entire startup deadline.
+        let addr = ([127, 0, 0, 1], port).into();
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok() {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));

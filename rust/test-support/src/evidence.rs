@@ -44,6 +44,22 @@ pub fn country(node: &Value) -> Option<&str> {
         .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_uppercase()))
 }
 
+pub fn endpoint(node: &Value) -> Option<(String, i64)> {
+    let server = node
+        .get("server")
+        .map(value_string)
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    if server.is_empty() {
+        return None;
+    }
+    let port = value_f64(&node["port"])
+        .filter(|p| p.is_finite())
+        .unwrap_or_default() as i64;
+    Some((server, port))
+}
+
 // Historical JSON used sorted keys and a space after each separator. The fixture
 // format instead uses two-space indentation and literal UTF-8. Both include
 // nested protocol options, so sorting just the top level changes the sample.

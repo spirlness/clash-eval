@@ -130,6 +130,8 @@ jobs:
           workspaces: "rust -> target"
       - name: Check Rust formatting
         run: cargo fmt --all --manifest-path rust/Cargo.toml -- --check
+      - name: Check bilingual docs and release contracts
+        run: python3 -B .github/check_product.py
       - name: Lint Rust workspace on Linux
         run: cargo clippy --locked --workspace --all-targets --manifest-path rust/Cargo.toml -- -D warnings
       - name: Test Rust workspace on Linux

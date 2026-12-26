@@ -1,5 +1,6 @@
 //! cnodes 命令行入口。
 
+mod wizard;
 use cnodes_runtime::maintenance_lock;
 
 use std::path::PathBuf;
@@ -34,6 +35,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// 只读脱敏诊断（无需有效配置）
+    Diagnose {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// 校验强类型 v2 配置（schema_version: 2）
     Config {
         #[arg(value_parser = ["validate", "schema", "migrate"], default_value = "validate")]
@@ -292,6 +300,9 @@ enum Command {
     },
     /// 自动探测本机 Clash 环境并生成安全初始化配置
     Init {
+        /// 交互确认初始化计划（需要终端）
+        #[arg(long)]
+        interactive: bool,
         /// 覆盖已存在的配置文件（覆盖前自动备份为 .bak）
         #[arg(long)]
         force: bool,
@@ -343,6 +354,15 @@ enum OpsCommand {
 
 fn main() -> std::process::ExitCode {
     let Cli { config, command } = Cli::parse();
+    if let Command::Diagnose { json, output } = command {
+        return match cnodes_core::diagnostics::run(config.as_deref(), json, output.as_deref()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => {
+                eprintln!("diagnostic_output_failed");
+                ExitCode::from(3)
+            }
+        };
+    }
     let json_name = match &command {
         Command::Status { json: true, .. } => Some("status"),
         Command::Recover { json: true } => Some("recover"),
@@ -359,6 +379,7 @@ fn main() -> std::process::ExitCode {
     }
     let plan_mode = matches!(command, Command::Maintain { plan: true, .. });
     if let Command::Init {
+        interactive,
         force,
         dry_run,
         clash_dir,
@@ -376,6 +397,9 @@ fn main() -> std::process::ExitCode {
             mihomo,
             mmdb,
         };
+        if interactive {
+            return wizard::run(&root, config.as_deref(), args);
+        }
         return match cnodes_core::init::run(&root, config.as_deref(), &args) {
             Ok(_) => std::process::ExitCode::SUCCESS,
             Err(err) => {
@@ -998,7 +1022,7 @@ fn dispatch(
                 min_age_secs: min_age_mins.saturating_mul(60),
             },
         )?,
-        Command::Init { .. } => unreachable!("Init 已在加载配置前处理"),
+        Command::Diagnose { .. } | Command::Init { .. } => unreachable!("Init 已在加载配置前处理"),
         Command::Config { .. } => unreachable!("Config 已在加载配置前处理"),
         Command::Recover { .. } => unreachable!("Recover 已提前处理"),
         Command::RetireCheck { .. } => unreachable!("RetireCheck 已提前处理"),
