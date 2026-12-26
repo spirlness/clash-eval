@@ -11,6 +11,16 @@ try {
     $receipt = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
     Assert-CandidateIdentity $receipt $commit $digest
     if ($receipt.archive_sha256 -ne $manifest.archive_sha256 -or $receipt.workflow_run_id -ne $manifest.workflow_run_id -or $receipt.baseline_sha256 -ne $result.baseline_sha256) { throw 'Identity lost' }
+    # check.ps1 reads both files with ConvertFrom-Json (PSCustomObject).
+    $jsonManifest = $manifest | ConvertTo-Json | ConvertFrom-Json
+    $jsonResult = $result | ConvertTo-Json -Depth 5 | ConvertFrom-Json
+    Write-LiveReceipt $jsonManifest $commit $digest $jsonResult $path
+    $receipt = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
+    if ($receipt.archive_sha256 -cne $manifest.archive_sha256) { throw 'JSON archive identity lost' }
+    $legacy = $jsonManifest | Select-Object -Property * -ExcludeProperty archive_sha256
+    Write-LiveReceipt $legacy $commit $digest $jsonResult $path
+    $receipt = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
+    if ($receipt.PSObject.Properties['archive_sha256']) { throw 'Unexpected archive on legacy manifest' }
     $original = (Get-FileHash -LiteralPath $path).Hash
     foreach ($case in 'commit','candidate','run','archive','gate','digest','accepted') {
         $m = $manifest.Clone()
@@ -29,7 +39,7 @@ try {
         try { Write-LiveReceipt $m $commit $digest $r $path } catch { $rejected = $true }
         if (!$rejected -or (Get-FileHash -LiteralPath $path).Hash -ne $original) { throw "Failed receipt case $case" }
     }
-    Write-Output 'Receipt contract passed (1 positive, 7 rejection cases)'
+    Write-Output 'Receipt contract passed (3 positive, 7 rejection cases)'
 } finally {
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
 }

@@ -31,7 +31,7 @@ function Write-LiveReceipt($Identity, $Commit, $Digest, $Result, $Destination) {
         seconds = $Result.seconds
         accepted = $true
     }
-    if ($Identity.PSObject.Properties['archive_sha256'] -or $Identity -is [hashtable] -and $Identity.ContainsKey('archive_sha256')) {
+    if ($Identity.PSObject.Properties['archive_sha256'] -or ($Identity -is [System.Collections.IDictionary] -and $Identity.Contains('archive_sha256'))) {
         if ($Identity.archive_sha256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid archive digest' }
         $receipt['archive_sha256'] = $Identity.archive_sha256
     }
