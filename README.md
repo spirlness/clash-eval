@@ -1,57 +1,180 @@
-# clash-eval
+# clash-eval · cnodes
 
 [![Rust CI](https://github.com/spirlness/clash-eval/actions/workflows/rust.yml/badge.svg)](https://github.com/spirlness/clash-eval/actions/workflows/rust.yml)
-[![Release](https://github.com/spirlness/clash-eval/actions/workflows/release.yml/badge.svg)](https://github.com/spirlness/clash-eval/actions/workflows/release.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/spirlness/clash-eval)](https://github.com/spirlness/clash-eval/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)
 
-[English](README.en.md) · [五分钟安装](docs/QUICKSTART.md) · [升级与回退](docs/UPGRADE.md) · [路线图](ROADMAP.md)
+[English](README.en.md) · [下载](https://github.com/spirlness/clash-eval/releases) · [安装指南](docs/QUICKSTART.md) · [升级与回退](docs/UPGRADE.md) · [命令参考](docs/CLI.md)
 
-**cnodes 是给已有 mihomo 环境的个人用户使用的本地命令行工具。** 它从公开订阅中整理候选节点，通过握手和 HTTPS 请求检查当下可用性，生成 Shadowrocket、Clash Meta 订阅，也可更新 Clash Verge 的本地配置。
+**用本机的 mihomo 验证公开节点，生成 Shadowrocket 和 Clash Meta 订阅。**
 
-公开节点由第三方运营。连通性通过并不证明可信，请勿传输敏感信息。完整维护可能临时切换 TUN，默认会发布手机订阅。初次使用请先查看只读计划。
+`cnodes` 是用 Rust 编写的本地命令行工具，适合已经在使用 mihomo 的个人用户。它合并多个订阅源，在你的网络上测试候选节点，再按地区和质量选出要保留的节点。你也可以让它直接更新 Clash Verge 配置。
+
+> [!WARNING]
+> 公开节点由第三方运营。通过 HTTPS 验证只说明当时能连通，请勿用它们传输敏感信息。首次使用先看离线计划。实际维护可能临时关闭 TUN，默认会更新手机订阅。
+
+## 从候选节点到订阅
+
+```mermaid
+flowchart LR
+    A["合并订阅源与去重"] --> B["TCP、握手与出口探测"]
+    B --> C["HTTPS 验证"]
+    C --> E["按质量选点"]
+    E --> F["Shadowrocket / Clash Meta"]
+    E --> G["Clash Verge（可选）"]
+```
+
+**一次维护的结果** · [2026-12-25 Windows 隔离实测](https://github.com/spirlness/clash-eval/blob/v2.0.1/docs/benchmarks/20261225-p0-p1.md#实网维护)
+
+| 来源 | 候选配置 | 握手通过 | HTTPS 通过 / 已验证 | 手机选中 | 电脑选中 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 57 | 40,643 | 56 | 37 / 39 | 4 | 25 |
+
+这次运行的扫描预算为 6,144 份配置，未测遍整个候选池。两端按各自的规则选点。数字仅展示单次筛选过程，该候选版在另一项测试中未通过固定出口保留检查。
+
+## 核心特性
+
+- **多源合并**　解析 YAML、Base64 和节点 URI。同一端点换了凭据或协议参数，会单独验证。
+- **按预算扫描**　优先复查当前订阅和近期可用的配置，其余候选按端点轮换，控制单次扫描量。
+- **隔离验证**　临时 mihomo 实例使用独立端口和工作目录，按配置向必测站点发起 HTTPS 请求。
+- **多端输出**　为手机生成订阅链接和二维码，为 Clash Meta 生成 YAML，可单独预览电脑端变更。
+- **故障恢复**　记录 TUN 原状态，写入电脑配置前备份，失败时尝试回滚。中断后可检查事务并续跑。
+- **定时维护**　用 `daemon` 定时更新并提供订阅服务，用 `history` 和 `metrics` 查看每轮结果和阶段耗时。
 
 ## 快速开始
 
-从 [正式发布页](https://github.com/spirlness/clash-eval/releases) 选择同版本的安装包和 SHA256SUMS.txt。以下是本分支的交付目标，旧版可能没有 Linux 包、向导或 diagnose。缺少对应资产时请从源码构建。
+已有安装请按[升级指南](docs/UPGRADE.md)操作，跳过初始化。新安装请在可写的空目录中准备文件。实际扫描前需准备可信的 mihomo、客户端配置目录和 `Country.mmdb`，并确保控制器可访问。
 
-| 系统 | 安装包 | 解压后的入口 |
+### 1. 选择安装方式
+
+| 环境 | 获取方式 | 命令入口 |
 | --- | --- | --- |
-| Windows x64 | `cnodes-版本-windows-x86_64.zip` | `.\cnodes.cmd` |
-| Linux x64 GNU | `cnodes-版本-linux-x86_64.tar.gz` | `./cnodes` |
+| Windows x64 | [v2.0.1 正式版](https://github.com/spirlness/clash-eval/releases/tag/v2.0.1) 中的 `cnodes-v2.0.1-windows-x86_64.zip` | `.\cnodes.cmd` |
+| Linux x64 GNU | v2.0.1 没有 Linux 包，使用下方源码构建命令 | `./rust/target/release/cnodes` |
+| 其他版本 | 查看[发布资产](https://github.com/spirlness/clash-eval/releases)，仅在提供对应平台的完整包时使用 | Windows 用 `.\cnodes.cmd`，Linux 解压后用 `./cnodes` |
 
-[按平台校验并安装](docs/QUICKSTART.md)。在全新目录中，Windows 用户可依次运行以下命令。
+**使用安装包**时，将完整包和同版本的 `SHA256SUMS.txt` 放在同一目录。校验通过再解压，进入解压目录后转到第 2 步。其他版本的校验方法见[安装指南](docs/QUICKSTART.md)。
+
+<details>
+<summary>Windows v2.0.1 校验与解压 · 在下载目录中打开 PowerShell</summary>
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$zip = 'cnodes-v2.0.1-windows-x86_64.zip'
+$hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+if ((Get-Content -LiteralPath SHA256SUMS.txt) -notcontains "$hash  $zip") { throw 'Checksum mismatch' }
+if (Test-Path -LiteralPath cnodes-local) { throw 'Use a clean directory' }
+Expand-Archive -LiteralPath $zip -DestinationPath cnodes-local
+Set-Location -LiteralPath cnodes-local
+```
+
+</details>
+
+**从源码构建**需要 Rust 1.89+。在仓库根目录执行，后续命令也在这里运行。
+
+```sh
+cargo build --locked --release --manifest-path rust/Cargo.toml
+```
+
+### 2. 初始化并检查离线计划
+
+逐行执行，遇到错误立即停止。第一行只预览探测结果，核对路径后再运行第二行。`init` 会写入本地配置和缺失的种子文件，可能复制数据库。路径有误时先查看 `init --help` 中的 `--mihomo`、`--clash-dir` 和 `--mmdb`。
+
+**Windows · PowerShell**
 
 ```powershell
 .\cnodes.cmd init --dry-run
-.\cnodes.cmd init --interactive
+.\cnodes.cmd init
 .\cnodes.cmd config validate --config config/settings.yaml
 .\cnodes.cmd maintain --plan --json --publish none
 ```
 
-计划中 `data.writes_pc: false` 和 `data.publishes_phone: false` 表示两个目标均不发布。该命令不扫描、不修改网络。若已安装，请先读[升级指南](docs/UPGRADE.md)，不要重新初始化。
+**Linux · Bash（源码构建）**
 
-源码构建需要 Rust 1.89+。在仓库根运行 `cargo build --locked --release --manifest-path rust/Cargo.toml`。Windows 使用自带脚本，Linux 在仓库根使用 `./rust/target/release/cnodes`。
+```bash
+./rust/target/release/cnodes init --dry-run
+./rust/target/release/cnodes init
+./rust/target/release/cnodes config validate --config config/settings.yaml
+./rust/target/release/cnodes maintain --plan --json --publish none
+```
 
-## 日常入口
+> [!TIP]
+> v2.0.1 使用上面的普通 `init`。当前 `main` 分支还提供 `init --interactive` 和 `diagnose`。若 `init --help` 列出了 `--interactive`，可在终端用向导替换第二行，确认后输入 `y` 写入。
 
-| 目标 | 从这里开始 |
+### 3. 读懂结果
+
+配置校验应成功退出。最后一条命令只读本地文件，不联网、不切换 TUN。以下为正常计划的 JSON 节选。
+
+```json
+{
+  "data": {
+    "publish_target": "none",
+    "writes_pc": false,
+    "publishes_phone": false,
+    "changes_tun_possible": true,
+    "tun_recovery_pending": false,
+    "conflicts": []
+  }
+}
+```
+
+两项发布标记均为 `false`，表示计划不发布到任一端。`changes_tun_possible` 提醒你**实际执行**时可能切换 TUN。若 `conflicts` 非空或存在待恢复事务，先[排查原因](docs/TROUBLESHOOTING.md)，即使命令退出码为 0 也应暂停。
+
+## 第一次维护与日常使用
+
+下表只列子命令，运行时加上前面的命令入口，例如 `.\cnodes.cmd doctor`。先检查环境，再根据目标选择一条维护命令。预览后再发布会重新执行维护。
+
+| 目标 | 子命令 | 实际影响 |
+| --- | --- | --- |
+| 检查依赖和控制器 | `doctor` | 可能访问本机服务 |
+| 联网评估，不发布新订阅 | `maintain --preview` | 真实扫描、写入运行记录，可能切换 TUN 或恢复未完成的事务 |
+| 更新手机订阅 | `maintain` | 默认联网维护，电脑端仅预览 |
+| 同时更新 Clash Verge | `maintain --publish both` | 联网维护，发布手机订阅并写入电脑配置 |
+| 查看最近一次结果 | `history --last 1` | 查看 HTTPS 合格数、发布状态和各阶段耗时 |
+| 检查服务与订阅 | `status --check` | 检查本机服务，异常时返回非零退出码 |
+
+`doctor` 也会检查手机订阅 HTTP 内容。首次发布并启动服务前，这一项可能失败。内核、控制器或恢复记录异常时，请先排查。
+
+**离线查看请保留 `--plan`。** 单用 `--publish none` 仍会联网。`--publish` 不能与 `--apply` 或 `--preview` 混用。
+
+<details>
+<summary>Windows 快捷控制台预览 · 双击 start.cmd</summary>
+
+```text
+                 clash-eval 快捷控制台
+============================================================
+  [1] 一键维护并下发（推荐：高并发更新手机 + 电脑端）
+  [2] 仅更新手机端（高并发，电脑端仅预览）
+  [3] 查看当前状态与计划任务
+  [4] 启动 / 重启手机订阅服务
+```
+
+以上为菜单节选。首次打开可用 `[3]` 查看状态。`[2]` 更新手机订阅，`[4]` 启动或重启订阅服务。`[1]` 和 `[7]` 会写入电脑配置。按 `[0]` 退出。
+
+</details>
+
+### 在手机上使用订阅
+
+发布成功后，默认发布目录为 `output/shadowrocket/`。Shadowrocket 使用 `shadowrocket-sub.txt`，Clash Meta 使用 `clash.yaml`。发布文件和启动 HTTP 服务是两个步骤。
+
+- **仅在本机检查**时，运行 `serve --bind 127.0.0.1`。手机无法通过此地址访问。
+- **在可信局域网内导入**时，确认令牌已启用，再运行 `serve`。默认监听 `0.0.0.0:59192`。在交互终端中找到对应的完整订阅地址或二维码页，用手机导入。服务需保持运行才能刷新订阅。
+
+HTTP 路径令牌控制访问，传输内容仍为明文。请勿将服务暴露到公网，或分享链接、二维码和令牌。详见[订阅服务与运维](docs/RUNBOOK.md)。
+
+## 文档与贡献
+
+| 想做什么 | 参考资料 |
 | --- | --- |
-| 了解命令、指标与目录 | [CLI 参考](docs/CLI.md) · [架构](docs/ARCHITECTURE.md) |
-| 维护、订阅服务、守护与恢复 | [运维手册](docs/RUNBOOK.md) · [来源说明](docs/SOURCES.md) |
-| 出现错误 | [脱敏排障](docs/TROUBLESHOOTING.md) · [安全报告](SECURITY.md) |
+| 安装、迁移或回退 | [安装指南](docs/QUICKSTART.md) · [升级与回退](docs/UPGRADE.md) |
+| 调整选点、定时维护或恢复事务 | [命令参考](docs/CLI.md) · [运维手册](docs/RUNBOOK.md) · [来源说明](docs/SOURCES.md) |
+| 定位问题或私下报告漏洞 | [脱敏排障](docs/TROUBLESHOOTING.md) · [安全策略](SECURITY.md) |
+| 理解代码与验证结果 | [架构设计](docs/ARCHITECTURE.md) · [测试指南](docs/TESTING.md) · [性能验证](rust/README.md#性能验证) |
 | 参与开发 | [贡献指南](CONTRIBUTING.md) · [变更记录](CHANGELOG.md) · [路线图](ROADMAP.md) |
 
-## 注意
+提交反馈前请人工检查并脱敏。`config/settings.yaml`、`data/`、`output/`、`coretest/`、`docs/reports/` 和备份可能含密钥、节点凭据或本机路径，请勿提交或外发。
 
-- `config/settings.yaml`（控制器密钥）、`data/`、`output/`、`docs/reports/` 含节点凭据，
-  不要提交、外发或粘贴到聊天工具。
-- 本项目只处理公开订阅源里的节点，不提供、不托管任何代理服务。
+## 许可与使用范围
 
-## 许可证与免责声明
-
-- 本项目源码基于 [MIT License](LICENSE) 开源。
-- 运行时依赖的第三方组件需由用户按其各自许可证自行准备与使用：
-  - `mihomo` 内核（如 Clash Verge 附带的 `verge-mihomo.exe`）遵循 GPL-3.0 许可证；
-  - `Country.mmdb`（MaxMind GeoLite2 数据库）遵循 CC BY-SA 4.0 及 MaxMind 相关使用条款。
-- **免责声明**：本项目仅用于个人网络连通性评估与技术研究，所有候选源均来自公开网络。请严格遵守所在国家与地区的法律法规，不得将本项目用于任何违法违规用途。
+源码采用 [MIT 许可证](LICENSE)。请自行准备 mihomo 和 `Country.mmdb`，并遵守各自的许可证和数据使用条款。本项目仅供个人网络连通性评估与技术研究，不提供或托管代理服务。请仅使用获授权的资源并遵守当地法律法规。
