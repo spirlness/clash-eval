@@ -1,4 +1,4 @@
-# clash-eval · cnodes
+# <img src="docs/assets/cnodes.svg" width="44" height="44" alt=""> clash-eval · cnodes
 
 [![Rust CI](https://github.com/spirlness/clash-eval/actions/workflows/rust.yml/badge.svg)](https://github.com/spirlness/clash-eval/actions/workflows/rust.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/spirlness/clash-eval)](https://github.com/spirlness/clash-eval/releases)
@@ -13,6 +13,23 @@
 
 > [!WARNING]
 > Third parties operate public proxies. A successful HTTPS check only shows that a site was reachable at the time. Keep sensitive traffic off public nodes. Start with an offline plan. A live run can temporarily disable TUN and updates the phone subscription by default.
+
+## What does cnodes check?
+
+| Question | How cnodes answers it |
+| --- | --- |
+| Do two entries point to the same server? | Merge YAML, Base64 and URI feeds. Test different credentials and protocol settings separately. |
+| Can a node reach the sites I use? | Check TCP, the handshake and exit IP, then send HTTPS requests to required sites through isolated mihomo instances. |
+| How much gets scanned? | Prioritize existing selections and recent successes, then rotate endpoints within the scan budget. |
+| What changes on my devices? | Generate phone subscriptions and QR codes. Preview PC changes and back up files before applying them. |
+| What if a run stops? | Check the saved TUN state and transaction journal. Recover pending writes and resume eligible checkpoints. |
+| Can I leave it running? | Schedule updates with `daemon` and review stage timings with `history` and `metrics`. |
+
+### Offline terminal demo
+
+![cnodes validates settings, plans a run without publishing and reads a sample history](docs/assets/terminal.gif)
+
+Real CLI output with a synthetic history. The replay shows the validation `data` field and omits timestamps. The Chinese output shows zero conflicts, 8 of 12 HTTPS checks passing and no publication to either device.
 
 ## From public sources to a subscription
 
@@ -31,20 +48,17 @@ flowchart TD
 
 **One maintenance run** · [Windows test in an isolated directory, December 25, 2026 (Chinese)](https://github.com/spirlness/clash-eval/blob/v2.0.1/docs/benchmarks/20261225-p0-p1.md#实网维护)
 
-| Feeds | Candidate profiles | Handshakes passed | HTTPS passed / tested | Phone picks | PC picks |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 57 | 40,643 | 56 | 37 / 39 | 4 | 25 |
+| Stage | Result |
+| --- | ---: |
+| Feeds | 57 |
+| Candidate profiles | 40,643 |
+| Scan budget | 6,144 |
+| Handshakes passed | 56 |
+| HTTPS passed / tested | 37 / 39 |
+| Phone picks | 4 |
+| PC picks | 25 |
 
-The scan budget covered up to 6,144 profiles out of the full pool. Phone and PC selection use different criteria. These counts illustrate a single run. The candidate build failed a separate check for retaining previously observed exit IPs.
-
-## How cnodes works
-
-- **Merge feeds.** Parse YAML, Base64 and node URIs. Test profiles separately when credentials or protocol settings differ at the same endpoint.
-- **Limit each scan.** Prioritize current subscriptions and recent successes, then rotate through the remaining endpoints.
-- **Verify candidates in isolation.** Temporary mihomo instances use separate ports and working directories to send HTTPS requests to your required sites.
-- **Build subscriptions.** Generate links and QR codes for phones, YAML for Clash Meta and a preview of local profile changes.
-- **Recover from interruptions.** Record the original TUN state, back up PC files before writing and attempt rollback on failure. Check pending transactions before resuming a run.
-- **Schedule updates.** Use `daemon` to serve subscriptions and run maintenance on a schedule. Inspect results and stage timings with `history` and `metrics`.
+This run sampled the pool. Phone and PC selection use different criteria. The candidate build failed a separate check for retention of previously observed exit IPs.
 
 ## Quick start
 
@@ -52,13 +66,9 @@ Already installed? Follow the [upgrade guide](docs/en/UPGRADE.md) and skip initi
 
 ### 1. Choose an installation method
 
-| Environment | What to get | Command prefix |
-| --- | --- | --- |
-| Windows x64 | `cnodes-v2.0.1-windows-x86_64.zip` from [v2.0.1](https://github.com/spirlness/clash-eval/releases/tag/v2.0.1) | `.\cnodes.cmd` |
-| Linux x64 GNU | Build from source as shown below. v2.0.1 has no Linux archive. | `./rust/target/release/cnodes` |
-| Other versions | Check the [release assets](https://github.com/spirlness/clash-eval/releases) for a full archive for your platform. | `.\cnodes.cmd` on Windows or `./cnodes` on Linux after extraction |
-
-**Using a release archive?** Save the archive and `SHA256SUMS.txt` from the same release in one directory. Verify the checksum before extracting the archive. Enter the extracted directory and continue with step 2. See the [installation guide](docs/en/QUICKSTART.md) for other versions.
+- **Windows x64** · Get `cnodes-v2.0.1-windows-x86_64.zip` and `SHA256SUMS.txt` from [v2.0.1](https://github.com/spirlness/clash-eval/releases/tag/v2.0.1). Save both in one directory. Verify and extract below, then run `.\cnodes.cmd` from the extracted directory.
+- **Linux x64 GNU** · v2.0.1 has no Linux archive. Build from source and run `./rust/target/release/cnodes`.
+- **Other versions** · Check the [release assets](https://github.com/spirlness/clash-eval/releases) and [verify the archive](docs/en/QUICKSTART.md). Linux archives use `./cnodes`.
 
 <details>
 <summary>Verify and extract Windows v2.0.1 · open PowerShell in the download directory</summary>
@@ -66,10 +76,15 @@ Already installed? Follow the [upgrade guide](docs/en/UPGRADE.md) and skip initi
 ```powershell
 $ErrorActionPreference = 'Stop'
 $zip = 'cnodes-v2.0.1-windows-x86_64.zip'
-$hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
-if ((Get-Content -LiteralPath SHA256SUMS.txt) -notcontains "$hash  $zip") { throw 'Checksum mismatch' }
-if (Test-Path -LiteralPath cnodes-local) { throw 'Use a clean directory' }
-Expand-Archive -LiteralPath $zip -DestinationPath cnodes-local
+$hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+$sums = Get-Content SHA256SUMS.txt
+if ($sums -notcontains "$hash  $zip") {
+    throw 'Checksum mismatch'
+}
+if (Test-Path cnodes-local) {
+    throw 'Use a clean directory'
+}
+Expand-Archive $zip cnodes-local
 Set-Location -LiteralPath cnodes-local
 ```
 
@@ -129,14 +144,12 @@ Both publication flags are `false`, so the plan leaves both subscriptions unchan
 
 Add the command prefix from step 1 to each entry, as in `.\cnodes.cmd doctor`. Check your environment first, then choose one maintenance command. Publishing after a preview runs maintenance again.
 
-| Goal | Subcommand | What happens |
-| --- | --- | --- |
-| Check dependencies and the controller | `doctor` | May contact local services |
-| Test without publishing new subscriptions | `maintain --preview` | Scans live, records results and may change TUN or recover unfinished transactions |
-| Update the phone subscription | `maintain` | Runs live and previews PC changes by default |
-| Also update Clash Verge | `maintain --publish both` | Runs live, publishes the phone subscription and writes PC settings |
-| Review the last run | `history --last 1` | Shows HTTPS pass counts, publication status and stage timings |
-| Check services and subscriptions | `status --check` | Checks local services and exits with a nonzero code on failure |
+- `doctor` · Check dependencies and the controller — May contact local services
+- `maintain --preview` · Test without publishing new subscriptions — Scans live, records results and may change TUN or recover unfinished transactions
+- `maintain` · Update the phone subscription — Runs live and previews PC changes by default
+- `maintain --publish both` · Also update Clash Verge — Runs live, publishes the phone subscription and writes PC settings
+- `history --last 1` · Review the last run — Shows HTTPS pass counts, publication status and stage timings
+- `status --check` · Check services and subscriptions — Checks local services and exits with a nonzero code on failure
 
 `doctor` also checks the phone subscription over HTTP. That check can fail before you publish and start the service. Resolve any core, controller or recovery errors before scanning.
 
@@ -165,17 +178,15 @@ By default, cnodes publishes files under `output/shadowrocket/`. Shadowrocket us
 - **For a local check**, run `serve --bind 127.0.0.1`. Your phone cannot connect to this loopback address.
 - **For a trusted LAN**, confirm that token protection is enabled, then run `serve`. It listens on `0.0.0.0:59192` by default. Import the full subscription URL or use the QR page shown in the interactive terminal. Keep the service running for refreshes.
 
-The URL token controls access. HTTP still sends the contents in clear text. Keep the service off the public internet and keep links, QR codes and tokens private. See the [operations guide (Chinese)](docs/RUNBOOK.md).
+The URL token controls access. HTTP still sends the contents in clear text. Keep the service off the public internet and keep links, QR codes and tokens private. See the [operations guide](docs/en/RUNBOOK.md).
 
 ## Documentation and contributing
 
-| Goal | Resources |
-| --- | --- |
-| Install, migrate or roll back | [Installation](docs/en/QUICKSTART.md) · [Upgrade and rollback](docs/en/UPGRADE.md) |
-| Tune selection, schedule updates or recover | [CLI reference](docs/en/CLI.md) · [Operations (Chinese)](docs/RUNBOOK.md) · [Sources (Chinese)](docs/SOURCES.md) |
-| Investigate an issue or report a vulnerability privately | [Troubleshooting](docs/en/TROUBLESHOOTING.md) · [Security policy (Chinese)](SECURITY.md) |
-| Explore the implementation and test results | [Architecture (Chinese)](docs/ARCHITECTURE.md) · [Testing (Chinese)](docs/TESTING.md) · [Benchmarks (Chinese)](rust/README.md#性能验证) |
-| Contribute | [Contribution guide](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Roadmap](docs/en/ROADMAP.md) |
+- **Install, migrate or roll back** · [Installation](docs/en/QUICKSTART.md) · [Upgrade and rollback](docs/en/UPGRADE.md)
+- **Tune selection, schedule updates or recover** · [CLI reference](docs/en/CLI.md) · [Operations](docs/en/RUNBOOK.md) · [Sources (Chinese)](docs/SOURCES.md)
+- **Investigate an issue or report a vulnerability privately** · [Troubleshooting](docs/en/TROUBLESHOOTING.md) · [Security policy](docs/en/SECURITY.md)
+- **Explore the implementation and test results** · [Architecture](docs/en/ARCHITECTURE.md) · [Testing (Chinese)](docs/TESTING.md) · [Benchmarks (Chinese)](rust/README.md#性能验证)
+- **Contribute** · [Contribution guide](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Roadmap](docs/en/ROADMAP.md)
 
 Review and redact reports before sharing. Never post `config/settings.yaml`, `data/`, `output/`, `coretest/`, `docs/reports/` or backups. They may contain secrets, node credentials or local paths.
 

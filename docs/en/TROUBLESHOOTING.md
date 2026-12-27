@@ -18,6 +18,6 @@ Reports stay local. Schema 1 contains version, platform, configuration state, de
 | blocked, unsupported or unavailable | Check links, permissions and the 1 MiB input limit. A fresh install may have no summary. |
 | Missing core or MMDB | Check --mihomo, --clash-dir and --mmdb. Run doctor before maintenance. |
 | Port conflict or unreachable controller | Check the client, listening ports and permissions privately. |
-| Recovery failure | Stop scheduling, preserve transaction data and follow the [operations guide](../RUNBOOK.md). |
+| Recovery failure | Stop scheduling, preserve transaction data and follow the [operations guide](RUNBOOK.md). |
 
-[Report security issues privately](../../SECURITY.md).
+[Report security issues privately](SECURITY.md).

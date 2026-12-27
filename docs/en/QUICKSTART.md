@@ -4,7 +4,9 @@
 
 The five-minute target runs from having the files ready to a validated local plan. Independent timing is pending. As a regular user, place one full archive and SHA256SUMS.txt from the [same release](https://github.com/spirlness/clash-eval/releases) in an empty writable directory. Prepare a trusted mihomo executable, client directory and Country.mmdb. Missing dependencies can be skipped for setup only. Existing installation? [Upgrade instead](UPGRADE.md).
 
-Read first, then run one command at a time. Stop on any error. In the wizard, Enter accepts detection or skips a missing path. Only y confirms writes. Stop if you cancel or do not see completion.
+**v2.0.1** ships a Windows archive. Use plain `init` as shown below. If `init --help` includes `--interactive`, you can replace plain `init` with `init --interactive`. For a Linux source build, follow the [README](../../README.en.md).
+
+Read first, then run one command at a time. Stop on any error. In the optional wizard, Enter accepts detection or skips a missing path. Only y confirms writes. Stop if you cancel or do not see completion.
 
 ## Windows x64 · PowerShell
 
@@ -18,7 +20,7 @@ if ((Get-Content SHA256SUMS.txt) -notcontains $expected) { throw 'Checksum misma
 Expand-Archive -LiteralPath $file.FullName -DestinationPath cnodes-local
 Set-Location cnodes-local
 .\cnodes.cmd init --dry-run
-.\cnodes.cmd init --interactive
+.\cnodes.cmd init
 .\cnodes.cmd config validate --config config/settings.yaml
 .\cnodes.cmd maintain --plan --json --publish none
 ```
@@ -37,12 +39,12 @@ Set-Location cnodes-local
   tar -xzf "$file" -C cnodes-local
   cd cnodes-local
   ./cnodes init --dry-run
-  ./cnodes init --interactive
+  ./cnodes init
   ./cnodes config validate --config config/settings.yaml
   ./cnodes maintain --plan --json --publish none
 )
 ```
 
-After the Bash subshell exits, enter cnodes-local. Without a terminal use init instead of init --interactive, optionally supplying --mihomo, --clash-dir and --mmdb paths. Initialization writes a private configuration, creates a missing seed and may copy the database. Keep backups private.
+After the Bash subshell exits, enter cnodes-local. To set paths explicitly, pass --mihomo, --clash-dir and --mmdb paths. Initialization writes a private configuration, creates a missing seed and may copy the database. Keep backups private.
 
 Validation should exit with 0. Check the mode, scan budget and stages in the offline plan. Both data.writes_pc and data.publishes_phone should be false. Read the [CLI guide](CLI.md) before live use. See [troubleshooting](TROUBLESHOOTING.md) for warnings.

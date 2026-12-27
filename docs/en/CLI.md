@@ -23,4 +23,4 @@ Run from the installation root. Prefix commands with `.\cnodes.cmd` on Windows o
 | recover | Resolve interrupted transactions. Restore a completed publication separately from backup. Check --help and the matching backup first. |
 | prune | Preview cleanup before considering --apply. |
 
-A run records stages and counts under data/runs. Do not share this tree. On interruption stop scheduling, preserve backups, and check recovery before retrying. See [troubleshooting](TROUBLESHOOTING.md), [operations](../RUNBOOK.md) and [architecture](../ARCHITECTURE.md).
+A run records stages and counts under data/runs. Do not share this tree. On interruption stop scheduling, preserve backups, and check recovery before retrying. See [troubleshooting](TROUBLESHOOTING.md), [operations](RUNBOOK.md) and [architecture](ARCHITECTURE.md).

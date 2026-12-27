@@ -132,10 +132,17 @@ jobs:
         run: cargo fmt --all --manifest-path rust/Cargo.toml -- --check
       - name: Check bilingual docs and release contracts
         run: python3 -B .github/check_product.py
+      - name: Render both README diagrams at three widths
+        run: |
+          python3 -m venv "$RUNNER_TEMP/readme-tools"
+          "$RUNNER_TEMP/readme-tools/bin/python" -m pip install playwright==1.55.0
+          "$RUNNER_TEMP/readme-tools/bin/python" -B .github/check_readmes.py --render
       - name: Lint Rust workspace on Linux
         run: cargo clippy --locked --workspace --all-targets --manifest-path rust/Cargo.toml -- -D warnings
       - name: Test Rust workspace on Linux
         run: cargo test --locked --workspace --manifest-path rust/Cargo.toml
+      - name: Check README flags and example against the local CLI
+        run: python3 -B .github/check_readmes.py --binary rust/target/debug/cnodes
 
   msrv:
     strategy:

@@ -1,4 +1,4 @@
-# clash-eval · cnodes
+# <img src="docs/assets/cnodes.svg" width="44" height="44" alt=""> clash-eval · cnodes
 
 [![Rust CI](https://github.com/spirlness/clash-eval/actions/workflows/rust.yml/badge.svg)](https://github.com/spirlness/clash-eval/actions/workflows/rust.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/spirlness/clash-eval)](https://github.com/spirlness/clash-eval/releases)
@@ -13,6 +13,23 @@
 
 > [!WARNING]
 > 公开节点由第三方运营。通过 HTTPS 验证只说明当时能连通，请勿用它们传输敏感信息。首次使用先看离线计划。实际维护可能临时关闭 TUN，默认会更新手机订阅。
+
+## cnodes 如何筛选节点？
+
+| 使用时的疑问 | 处理方式 |
+| --- | --- |
+| 多个来源里有重复节点怎么办？ | 合并 YAML、Base64 和 URI 订阅。同一端点的不同凭据和协议参数分别验证。 |
+| 端口能连，网站也能打开吗？ | 检查 TCP、握手和出口 IP，再通过隔离的 mihomo 实例访问指定 HTTPS 站点。 |
+| 候选太多，先测哪些？ | 优先复查当前订阅和近期可用的配置，剩余名额按端点轮换。 |
+| 会改动电脑配置吗？ | 生成手机订阅和二维码，电脑端默认只预览，选择写入时先备份。 |
+| 中途退出怎么办？ | 根据 TUN 原状态和事务记录恢复，符合条件的任务可从检查点续跑。 |
+| 如何自动维护？ | 用 `daemon` 定时更新，用 `history` 和 `metrics` 查看结果与耗时。 |
+
+### 离线终端演示
+
+![cnodes 校验配置、预览不发布的维护计划，再查看合成历史记录](docs/assets/terminal.gif)
+
+演示回放了真实 CLI 输出，校验结果仅展示 `data` 字段，历史记录使用合成样本并省略时间戳。示例中计划无冲突，12 份配置有 8 份通过 HTTPS 验证，两端均未发布。
 
 ## 从候选节点到订阅
 
@@ -31,20 +48,17 @@ flowchart TD
 
 **一次维护的结果** · [2026-12-25 Windows 隔离实测](https://github.com/spirlness/clash-eval/blob/v2.0.1/docs/benchmarks/20261225-p0-p1.md#实网维护)
 
-| 来源 | 候选配置 | 握手通过 | HTTPS 通过 / 已验证 | 手机选中 | 电脑选中 |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 57 | 40,643 | 56 | 37 / 39 | 4 | 25 |
+| 评估阶段 | 实测结果 |
+| --- | ---: |
+| 订阅来源 | 57 |
+| 候选配置 | 40,643 |
+| 扫描预算 | 6,144 |
+| 握手通过 | 56 |
+| HTTPS 通过 / 已验证 | 37 / 39 |
+| 手机端选中 | 4 |
+| 电脑端选中 | 25 |
 
-这次运行的扫描预算为 6,144 份配置，未测遍整个候选池。两端按各自的规则选点。数字仅展示单次筛选过程，该候选版在另一项测试中未通过固定出口保留检查。
-
-## 核心特性
-
-- **多源合并**　解析 YAML、Base64 和节点 URI。同一端点换了凭据或协议参数，会单独验证。
-- **按预算扫描**　优先复查当前订阅和近期可用的配置，其余候选按端点轮换，控制单次扫描量。
-- **隔离验证**　临时 mihomo 实例使用独立端口和工作目录，按配置向必测站点发起 HTTPS 请求。
-- **多端输出**　为手机生成订阅链接和二维码，为 Clash Meta 生成 YAML，可单独预览电脑端变更。
-- **故障恢复**　记录 TUN 原状态，写入电脑配置前备份，失败时尝试回滚。中断后可检查事务并续跑。
-- **定时维护**　用 `daemon` 定时更新并提供订阅服务，用 `history` 和 `metrics` 查看每轮结果和阶段耗时。
+这次运行只抽测了候选池中的一部分配置。两端按各自的规则选点。该候选版在另一项测试中未通过固定出口保留检查。
 
 ## 快速开始
 
@@ -52,13 +66,9 @@ flowchart TD
 
 ### 1. 选择安装方式
 
-| 环境 | 获取方式 | 命令入口 |
-| --- | --- | --- |
-| Windows x64 | [v2.0.1 正式版](https://github.com/spirlness/clash-eval/releases/tag/v2.0.1) 中的 `cnodes-v2.0.1-windows-x86_64.zip` | `.\cnodes.cmd` |
-| Linux x64 GNU | v2.0.1 没有 Linux 包，使用下方源码构建命令 | `./rust/target/release/cnodes` |
-| 其他版本 | 查看[发布资产](https://github.com/spirlness/clash-eval/releases)，仅在提供对应平台的完整包时使用 | Windows 用 `.\cnodes.cmd`，Linux 解压后用 `./cnodes` |
-
-**使用安装包**时，将完整包和同版本的 `SHA256SUMS.txt` 放在同一目录。校验通过再解压，进入解压目录后转到第 2 步。其他版本的校验方法见[安装指南](docs/QUICKSTART.md)。
+- **Windows x64** · 从 [v2.0.1 正式版](https://github.com/spirlness/clash-eval/releases/tag/v2.0.1) 下载 `cnodes-v2.0.1-windows-x86_64.zip` 和 `SHA256SUMS.txt` 到同一目录。按下方步骤校验并解压后，在解压目录使用 `.\cnodes.cmd`。
+- **Linux x64 GNU** · v2.0.1 没有 Linux 包，请从源码构建，入口为 `./rust/target/release/cnodes`。
+- **其他版本** · 查看[发布资产](https://github.com/spirlness/clash-eval/releases)并按[安装指南](docs/QUICKSTART.md)校验。Linux 完整包解压后使用 `./cnodes`。
 
 <details>
 <summary>Windows v2.0.1 校验与解压 · 在下载目录中打开 PowerShell</summary>
@@ -66,10 +76,15 @@ flowchart TD
 ```powershell
 $ErrorActionPreference = 'Stop'
 $zip = 'cnodes-v2.0.1-windows-x86_64.zip'
-$hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
-if ((Get-Content -LiteralPath SHA256SUMS.txt) -notcontains "$hash  $zip") { throw 'Checksum mismatch' }
-if (Test-Path -LiteralPath cnodes-local) { throw 'Use a clean directory' }
-Expand-Archive -LiteralPath $zip -DestinationPath cnodes-local
+$hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+$sums = Get-Content SHA256SUMS.txt
+if ($sums -notcontains "$hash  $zip") {
+    throw 'Checksum mismatch'
+}
+if (Test-Path cnodes-local) {
+    throw 'Use a clean directory'
+}
+Expand-Archive $zip cnodes-local
 Set-Location -LiteralPath cnodes-local
 ```
 
@@ -127,16 +142,14 @@ cargo build --locked --release --manifest-path rust/Cargo.toml
 
 ## 第一次维护与日常使用
 
-下表只列子命令，运行时加上前面的命令入口，例如 `.\cnodes.cmd doctor`。先检查环境，再根据目标选择一条维护命令。预览后再发布会重新执行维护。
+下方只列子命令，运行时加上前面的命令入口，例如 `.\cnodes.cmd doctor`。先检查环境，再根据目标选择一条维护命令。预览后再发布会重新执行维护。
 
-| 目标 | 子命令 | 实际影响 |
-| --- | --- | --- |
-| 检查依赖和控制器 | `doctor` | 可能访问本机服务 |
-| 联网评估，不发布新订阅 | `maintain --preview` | 真实扫描、写入运行记录，可能切换 TUN 或恢复未完成的事务 |
-| 更新手机订阅 | `maintain` | 默认联网维护，电脑端仅预览 |
-| 同时更新 Clash Verge | `maintain --publish both` | 联网维护，发布手机订阅并写入电脑配置 |
-| 查看最近一次结果 | `history --last 1` | 查看 HTTPS 合格数、发布状态和各阶段耗时 |
-| 检查服务与订阅 | `status --check` | 检查本机服务，异常时返回非零退出码 |
+- `doctor` · 检查依赖和控制器 — 可能访问本机服务
+- `maintain --preview` · 联网评估，不发布新订阅 — 真实扫描、写入运行记录，可能切换 TUN 或恢复未完成的事务
+- `maintain` · 更新手机订阅 — 默认联网维护，电脑端仅预览
+- `maintain --publish both` · 同时更新 Clash Verge — 联网维护，发布手机订阅并写入电脑配置
+- `history --last 1` · 查看最近一次结果 — 查看 HTTPS 合格数、发布状态和各阶段耗时
+- `status --check` · 检查服务与订阅 — 检查本机服务，异常时返回非零退出码
 
 `doctor` 也会检查手机订阅 HTTP 内容。首次发布并启动服务前，这一项可能失败。内核、控制器或恢复记录异常时，请先排查。
 
@@ -169,13 +182,11 @@ HTTP 路径令牌控制访问，传输内容仍为明文。请勿将服务暴露
 
 ## 文档与贡献
 
-| 想做什么 | 参考资料 |
-| --- | --- |
-| 安装、迁移或回退 | [安装指南](docs/QUICKSTART.md) · [升级与回退](docs/UPGRADE.md) |
-| 调整选点、定时维护或恢复事务 | [命令参考](docs/CLI.md) · [运维手册](docs/RUNBOOK.md) · [来源说明](docs/SOURCES.md) |
-| 定位问题或私下报告漏洞 | [脱敏排障](docs/TROUBLESHOOTING.md) · [安全策略](SECURITY.md) |
-| 理解代码与验证结果 | [架构设计](docs/ARCHITECTURE.md) · [测试指南](docs/TESTING.md) · [性能验证](rust/README.md#性能验证) |
-| 参与开发 | [贡献指南](CONTRIBUTING.md) · [变更记录](CHANGELOG.md) · [路线图](ROADMAP.md) |
+- **安装、迁移或回退** · [安装指南](docs/QUICKSTART.md) · [升级与回退](docs/UPGRADE.md)
+- **调整选点、定时维护或恢复事务** · [命令参考](docs/CLI.md) · [运维手册](docs/RUNBOOK.md) · [来源说明](docs/SOURCES.md)
+- **定位问题或私下报告漏洞** · [脱敏排障](docs/TROUBLESHOOTING.md) · [安全策略](SECURITY.md)
+- **理解代码与验证结果** · [架构设计](docs/ARCHITECTURE.md) · [测试指南](docs/TESTING.md) · [性能验证](rust/README.md#性能验证)
+- **参与开发** · [贡献指南](CONTRIBUTING.md) · [变更记录](CHANGELOG.md) · [路线图](ROADMAP.md)
 
 提交反馈前请人工检查并脱敏。`config/settings.yaml`、`data/`、`output/`、`coretest/`、`docs/reports/` 和备份可能含密钥、节点凭据或本机路径，请勿提交或外发。
 

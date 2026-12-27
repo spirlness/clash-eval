@@ -9,7 +9,8 @@ from release_assets import COMMON, DOCS, bundle, require, verify
 
 
 def check_docs():
-    for doc in ["README.md", "README.en.md", "ROADMAP.md", "docs/en/ROADMAP.md",
+    for doc in ["docs/en/ARCHITECTURE.md", "docs/en/RUNBOOK.md", "docs/en/SECURITY.md",
+                "README.md", "README.en.md", "ROADMAP.md", "docs/en/ROADMAP.md",
                 *(f"docs/{lang}{name}.md" for lang in ("", "en/") for name in DOCS)]:
         path = Path(doc)
         text = path.read_text(encoding="utf-8")

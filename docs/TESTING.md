@@ -284,3 +284,19 @@ Fast、Offline、Bench 的可移植测试各通过 181 项，排除三项依赖�
 3. 在 Ubuntu 22.04 和 24.04 的普通账户分别下载并验证 Linux 归档，检查 glibc 符号、执行位、帮助与双语安装命令。两个平台都要独立计时，记录从资源就绪至只读计划的时间。用副本演练 v1 迁移、备份冲突和 v2 降级，核对配置、令牌与服务。检查 daemon 收到终止信号能正常清理。
 4. 经授权后，在隔离 Linux 主机使用真实内核验证声明的功能和退出恢复。审核人用 Linux 清单中的 schema_version、commit、workflow_run_id、platform、candidate_sha256、archive_sha256 生成 linux-<commit>.json。附 gates 对象，四个布尔项 ubuntu_2204、ubuntu_2404、live_core、state_restored 必须各有实测依据，全部通过才将 accepted 置为 true。将两份脱敏收据放入受控 release-receipts 分支，严禁提交原始日志、配置或凭据。
 5. 确认相同提交的必需 CI、候选和安全任务全部成功，再按发布权限审批标签。工作流只推广同一运行中的已测文件。若草稿回读失败，保留草稿供核查，不得手动绕过校验公开。修复后重新生成候选和收据。
+
+## README 与演示回归
+
+从仓库根目录执行。Windows 版本的构建产物以 `.exe` 结尾。
+
+```sh
+python -B .github/check_product.py
+python -B .github/check_readmes.py --binary rust/target/debug/cnodes
+python -B .github/check_readmes.py --render
+```
+
+前两项离线运行。第一项检查本地文档链接和两种归档，第二项对比中英文示例、日常命令与图结构，用临时配置核对 CLI 参数和只读计划。测试只运行脚本内的固定命令，不执行 Markdown 内容。
+
+第三项需要 Chrome 和 Python Playwright（CI 使用 1.55.0）。从 npm 获取固定版本的 Mermaid，校验 SHA-512 后在禁止外部请求的页面渲染。检查 1366、614、390 像素宽度下的节点数量、边界和重叠。GitHub 的嵌入框与缩放工具栏需要在推送后另行目视检查。
+
+在安装 Pillow 的 Windows 上，从仓库根执行 `python .github/render_demo.py rust/target/debug/cnodes.exe` 重新生成演示。脚本使用临时配置和合成的历史摘要。提交前逐帧检查，确保没有本机路径、凭据或真实运行数据。

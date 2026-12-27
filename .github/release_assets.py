@@ -10,6 +10,8 @@ import zipfile
 
 DOCS = ("CLI", "QUICKSTART", "TROUBLESHOOTING", "UPGRADE")
 COMMON = {
+    "docs/assets/cnodes.svg", "docs/assets/terminal.gif",
+    "docs/en/ARCHITECTURE.md", "docs/en/RUNBOOK.md", "docs/en/SECURITY.md",
     "README.md", "README.en.md", "LICENSE", "CHANGELOG.md", "ROADMAP.md",
     "CONTRIBUTING.md", "SECURITY.md", "config/settings.example.yaml",
     "config/sources.txt", "docs/RUNBOOK.md", "docs/SOURCES.md",

@@ -1,5 +1,7 @@
 # 安全策略 (Security Policy)
 
+[English](docs/en/SECURITY.md)
+
 ## 受支持版本
 
 当前以下版本序列持续接收安全修复与可靠性更新：
