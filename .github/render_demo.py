@@ -23,8 +23,8 @@ def capture(exe, root):
                    counts=dict(scanned=24, verified=12, https_ok=8),
                    stages=[dict(name=n, status="success", duration_ms=d) for n, d in stages])
     (run / "summary.json").write_text(json.dumps(summary))
-    env = {**os.environ, "CNODES_ROOT": str(root), "CNODES_CONFIG": str(root / "config/settings.yaml")}
-    for args in ("config validate --config config/settings.yaml", "maintain --plan --publish none",
+    env = {**os.environ, "CNODES_ROOT": str(root), "CNODES_CONFIG": "config/settings.yaml"}
+    for args in ("config validate", "maintain --plan --publish none",
                  "history --last 1"):
         out = subprocess.check_output([exe, *args.split()], cwd=root, env=env, encoding="utf8")
         lines = out.strip().splitlines()
@@ -32,6 +32,8 @@ def capture(exe, root):
             lines = json.dumps(json.loads(out)["data"], indent=2).splitlines()
         if args.startswith("history"):
             lines = [line.partition("] ")[2] for line in lines]
+        if any(str(root).lower() in line.lower() or "\\" in line or "://" in line for line in lines):
+            raise ValueError("Unexpected path or URL in demo")
         yield "cnodes " + args, lines
 
 
@@ -42,19 +44,20 @@ def render(scenes):
     mono = ImageFont.truetype(str(fonts / "consola.ttf"), 26)
     body = ImageFont.truetype(str(fonts / "msyh.ttc"), 23)
     for i, (cmd, lines) in enumerate(scenes):
-        for j in range(len(lines) + 1):
-            im = Image.new("RGB", (960, 416), "#0b192c")
+        # GitHub uses the first frame as a poster and overlays controls at top right.
+        for j in range(len(lines) if i == 0 else 0, len(lines) + 1):
+            im = Image.new("RGB", (960, 440), "#0b192c")
             draw = ImageDraw.Draw(im)
             draw.rectangle((0, 0, 960, 62), fill="#152b45")
             draw.text((28, 14), "cnodes   /   OFFLINE DEMO", "#64d9ff", mono)
-            draw.text((815, 14), f"0{i+1} / 03", "#afc5d9", mono)
+            draw.text((452, 14), f"0{i+1} / 03", "#afc5d9", mono)
             draw.text((28, 83), "> " + cmd, "#62edbd", mono)
             for k, line in enumerate(lines[:j]):
                 if draw.textlength(line, font=body) > 905 or k >= 7:
                     raise ValueError("Unexpected output width or height")
-                draw.text((30, 130 + k * 38), line, "#e9f2ff", body)
+                draw.text((30, 145 + k * 38), line, "#e9f2ff", body)
             frames.append(im)
-            delays.append((4500 if i < 2 else 6000) if j == len(lines) else (850 if j == 0 else 220))
+            delays.append((5200 if i < 2 else 6000) if j == len(lines) else (850 if j == 0 else 220))
     frames[0].save("docs/assets/terminal.gif", save_all=True, append_images=frames[1:],
                    duration=delays, loop=0, optimize=True)
 

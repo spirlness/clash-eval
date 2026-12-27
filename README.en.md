@@ -1,4 +1,4 @@
-# <img src="docs/assets/cnodes.svg" width="44" height="44" alt=""> clash-eval · cnodes
+# <img src="docs/assets/cnodes.svg" width="26" height="26" alt=""> clash-eval · cnodes
 
 [![Rust CI](https://github.com/spirlness/clash-eval/actions/workflows/rust.yml/badge.svg)](https://github.com/spirlness/clash-eval/actions/workflows/rust.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/spirlness/clash-eval)](https://github.com/spirlness/clash-eval/releases)
