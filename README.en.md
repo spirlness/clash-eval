@@ -17,12 +17,14 @@
 ## From public sources to a subscription
 
 ```mermaid
-flowchart LR
-    A["Merge feeds"] --> B["TCP, handshake and exit checks"]
-    B --> C["HTTPS checks"]
-    C --> E["Select nodes"]
-    E --> F["Shadowrocket / Clash Meta"]
-    E --> G["Clash Verge (optional)"]
+flowchart TD
+    A["Collect feeds"] --> B["Parse, clean and deduplicate"]
+    B --> C["TCP, handshake and exit checks"]
+    C --> D["HTTPS checks"]
+    D --> E["Select by quality"]
+    E --> F["Shadowrocket"]
+    E --> G["Clash Meta"]
+    E --> H["Clash Verge (optional)"]
 ```
 
 **One maintenance run** · [Windows test in an isolated directory, December 25, 2026 (Chinese)](https://github.com/spirlness/clash-eval/blob/v2.0.1/docs/benchmarks/20261225-p0-p1.md#实网维护)

@@ -17,12 +17,14 @@
 ## 从候选节点到订阅
 
 ```mermaid
-flowchart LR
-    A["合并订阅源与去重"] --> B["TCP、握手与出口探测"]
-    B --> C["HTTPS 验证"]
-    C --> E["按质量选点"]
-    E --> F["Shadowrocket / Clash Meta"]
-    E --> G["Clash Verge（可选）"]
+flowchart TD
+    A["汇集订阅源"] --> B["解析、清洗与去重"]
+    B --> C["TCP、握手与出口探测"]
+    C --> D["HTTPS 验证"]
+    D --> E["按质量选点"]
+    E --> F["Shadowrocket"]
+    E --> G["Clash Meta"]
+    E --> H["Clash Verge（可选）"]
 ```
 
 **一次维护的结果** · [2026-12-25 Windows 隔离实测](https://github.com/spirlness/clash-eval/blob/v2.0.1/docs/benchmarks/20261225-p0-p1.md#实网维护)
