@@ -25,7 +25,8 @@ flowchart TD
     E --> F["Shadowrocket"]
     E --> G["Preview PC settings"]
     E --> H["Clash Meta"]
-    G -->|Optional update| I["Clash Verge"]
+    G -->|If applying| I["Back up settings"]
+    I --> J["Update Clash Verge"]
 ```
 
 **One maintenance run** · [Windows test in an isolated directory, December 25, 2026 (Chinese)](https://github.com/spirlness/clash-eval/blob/v2.0.1/docs/benchmarks/20261225-p0-p1.md#实网维护)
