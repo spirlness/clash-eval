@@ -18,13 +18,14 @@
 
 ```mermaid
 flowchart TD
-    A["汇集订阅源"] --> B["解析、清洗与去重"]
-    B --> C["TCP、握手与出口探测"]
+    A["汇集订阅源"] --> B["清洗与去重"]
+    B --> C["TCP、握手和出口检查"]
     C --> D["HTTPS 验证"]
     D --> E["按质量选点"]
     E --> F["Shadowrocket"]
-    E --> G["Clash Meta"]
-    E --> H["Clash Verge（可选）"]
+    E --> G["电脑配置预览"]
+    E --> H["Clash Meta"]
+    G -->|可选写入| I["Clash Verge"]
 ```
 
 **一次维护的结果** · [2026-12-25 Windows 隔离实测](https://github.com/spirlness/clash-eval/blob/v2.0.1/docs/benchmarks/20261225-p0-p1.md#实网维护)

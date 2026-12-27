@@ -18,13 +18,14 @@
 
 ```mermaid
 flowchart TD
-    A["Collect feeds"] --> B["Parse, clean and deduplicate"]
+    A["Collect feeds"] --> B["Clean and deduplicate"]
     B --> C["TCP, handshake and exit checks"]
     C --> D["HTTPS checks"]
-    D --> E["Select by quality"]
+    D --> E["Select nodes"]
     E --> F["Shadowrocket"]
-    E --> G["Clash Meta"]
-    E --> H["Clash Verge (optional)"]
+    E --> G["Preview PC settings"]
+    E --> H["Clash Meta"]
+    G -->|Optional update| I["Clash Verge"]
 ```
 
 **One maintenance run** · [Windows test in an isolated directory, December 25, 2026 (Chinese)](https://github.com/spirlness/clash-eval/blob/v2.0.1/docs/benchmarks/20261225-p0-p1.md#实网维护)
