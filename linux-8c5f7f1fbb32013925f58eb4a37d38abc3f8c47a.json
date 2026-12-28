@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "version": "2.1.0",
+  "commit": "8c5f7f1fbb32013925f58eb4a37d38abc3f8c47a",
+  "tag": "candidate-52271464109",
+  "workflow_run_id": "52271464109",
+  "platform": "linux",
+  "candidate_sha256": "62907f7e1511bb6bca600cfc119808224f486f664780c366fad66df6b235c775",
+  "archive_sha256": "6b3a1fc88be49ca7395540ec58bd4337b8806f05f597a6c86fcbb054041fee55",
+  "accepted": true,
+  "gates": {
+    "ubuntu_2204": true,
+    "ubuntu_2404": true,
+    "live_core": true,
+    "state_restored": true
+  }
+}
