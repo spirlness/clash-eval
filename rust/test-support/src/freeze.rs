@@ -85,6 +85,57 @@ pub fn freeze(root: &Path, anchor: &str, cutoff: &str, write: bool) -> Result<St
         selected.len() == 21,
         "fewer than 21 distinct historical failures"
     );
+    store(
+        &compare,
+        anchor,
+        source.strip_prefix(root)?,
+        cutoff,
+        inputs,
+        selected,
+        write,
+    )
+}
+
+#[cfg(any(windows, test))]
+pub fn verified(root: &Path, previous: &str, anchor: &str, write: bool) -> Result<String> {
+    let valid = Regex::new(r"^[0-9]{8}-[0-9]{4}$")?;
+    ensure!(
+        valid.is_match(previous) && valid.is_match(anchor) && previous < anchor,
+        "invalid production pair"
+    );
+    let mut inputs = json!({});
+    let mut load = |run: &str| -> Result<Vec<Value>> {
+        let path = Path::new("data/runs").join(run).join("verified.json");
+        let bytes = fs::read(root.join(&path))?;
+        inputs[path.to_string_lossy().as_ref()] = json!(sha(&bytes));
+        Ok(serde_json::from_slice(&bytes)?)
+    };
+    let selected = crate::sample::recent_sample(&load(previous)?, &load(anchor)?)?;
+    ensure!(
+        selected.len() == 21,
+        "fewer than 21 shared verified identities"
+    );
+    let source = Path::new("data/runs").join(anchor).join("verified.json");
+    store(
+        &root.join("data/compare"),
+        anchor,
+        &source,
+        "",
+        inputs,
+        selected,
+        write,
+    )
+}
+
+fn store(
+    compare: &Path,
+    anchor: &str,
+    source: &Path,
+    cutoff: &str,
+    inputs: Value,
+    selected: Vec<Value>,
+    write: bool,
+) -> Result<String> {
     let bytes = frozen_bytes(Value::Array(selected));
     let digest = sha(&bytes);
     let parent = compare.join("exit-fixtures");
@@ -95,7 +146,7 @@ pub fn freeze(root: &Path, anchor: &str, cutoff: &str, write: bool) -> Result<St
         fs::create_dir(&folder)
             .map_err(|_| anyhow::anyhow!("cannot create a new fixture directory"))?;
         let manifest = json!({
-            "anchor": source.strip_prefix(root)?, "before_utc": cutoff,
+            "anchor": source, "before_utc": cutoff,
             "sha256": digest, "inputs": inputs,
         });
         fs::write(pool, bytes)?;
@@ -113,6 +164,33 @@ pub fn freeze(root: &Path, anchor: &str, cutoff: &str, write: bool) -> Result<St
 mod tests {
     use super::*;
     use crate::evidence::read;
+
+    #[test]
+    fn verified_rotation_requires_two_complete_runs() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let a = "20261228-1104";
+        let b = "20261228-1500";
+        let mut rows: Vec<_> = (1..=21)
+            .map(|port| json!({"server":"example.org","port":port,"_https_ok":true,"_exit":"US"}))
+            .collect();
+        for run in [a, b] {
+            let dir = root.join("data/runs").join(run);
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join("verified.json"), serde_json::to_vec(&rows)?)?;
+        }
+        assert!(verified(root, b, a, false).is_err());
+        let digest = verified(root, a, b, true)?;
+        assert_eq!(verified(root, a, b, false)?, digest);
+        assert!(verified(root, a, b, true).is_err());
+        rows[0]["_https_ok"] = json!(false);
+        fs::write(
+            root.join("data/runs").join(a).join("verified.json"),
+            serde_json::to_vec(&rows)?,
+        )?;
+        assert!(verified(root, a, b, false).is_err());
+        Ok(())
+    }
 
     #[test]
     fn rotation_uses_distinct_failures_before_cutoff_and_cannot_overwrite() -> Result<()> {

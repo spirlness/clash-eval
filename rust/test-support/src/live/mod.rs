@@ -36,7 +36,7 @@ pub struct Args {
     baseline: PathBuf,
     #[arg(long)]
     baseline_hash: Option<String>,
-    #[arg(long, default_value = "data/compare/exit-fixtures/20261219/pool.json")]
+    #[arg(long, default_value = "data/compare/exit-fixtures/20261228/pool.json")]
     exit_fixture: PathBuf,
     #[arg(long)]
     candidate_hash: String,

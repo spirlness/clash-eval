@@ -10,10 +10,12 @@ pub const LEGACY_EXIT_DIGEST: &str =
 pub const EXIT_DIGEST: &str = "649632d92a91a75715688b98cc6f7f135f1e441d4422cb0ce2f44b200310668e";
 pub const EXIT_DIGEST_20261226: &str =
     "5d984acb45df1bb91a9ee81cb785aef742d583f275ede3c22eef70c5a1c490d3";
+pub const EXIT_DIGEST_20261228: &str =
+    "207080f9c272f699f010cc4e6158475a3deb6e7bfedcd444eb22edf27b6d12c4";
 pub fn is_registered_exit_digest(value: &str) -> bool {
     matches!(
         value,
-        LEGACY_EXIT_DIGEST | EXIT_DIGEST | EXIT_DIGEST_20261226
+        LEGACY_EXIT_DIGEST | EXIT_DIGEST | EXIT_DIGEST_20261226 | EXIT_DIGEST_20261228
     )
 }
 pub const SITES: [(&str, u16); 3] = [("gstatic", 204), ("google", 204), ("cf", 200)];

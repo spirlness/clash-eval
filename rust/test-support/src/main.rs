@@ -33,6 +33,16 @@ enum Command {
         #[arg(long)]
         write: bool,
     },
+    /// Freeze a fixed exit cohort from two completed production runs only.
+    #[cfg(windows)]
+    FreezeVerified {
+        #[arg(long)]
+        previous: String,
+        #[arg(long)]
+        anchor: String,
+        #[arg(long)]
+        write: bool,
+    },
     /// Run isolated Windows acceptance. Temporarily switches workstation TUN.
     #[cfg(windows)]
     Live(Box<live::Args>),
@@ -53,6 +63,18 @@ fn run(command: Command) -> Result<bool> {
             println!(
                 "{}",
                 freeze::freeze(&std::env::current_dir()?, &anchor, &before_utc, write)?
+            );
+            Ok(true)
+        }
+        #[cfg(windows)]
+        Command::FreezeVerified {
+            previous,
+            anchor,
+            write,
+        } => {
+            println!(
+                "{}",
+                freeze::verified(&std::env::current_dir()?, &previous, &anchor, write)?
             );
             Ok(true)
         }
