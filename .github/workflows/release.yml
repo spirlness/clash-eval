@@ -163,7 +163,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Linux download failed' }
           gh run download $receipt.workflow_run_id --repo $env:GITHUB_REPOSITORY --name cnodes-windows-release --dir dist
           if ($LASTEXITCODE -ne 0) { throw 'Artifact download failed' }
-          python "$env:GITHUB_WORKSPACE/.github/release_assets.py" verify $id $commit
+          python "$env:GITHUB_WORKSPACE/.github/release_assets.py" verify $id $commit $tag
           if ($LASTEXITCODE) { throw 'Candidate verification failed' }
           $srcZip = Get-Item "dist/cnodes-candidate-$id-windows-x86_64.zip"
           $linuxName = "cnodes-$tag-linux-x86_64.tar.gz"

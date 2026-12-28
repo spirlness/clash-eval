@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from release_assets import COMMON, DOCS, bundle, require, verify
+from release_assets import COMMON, DOCS, bundle, require, verify, check_version, package_doc, workspace_version
 
 
 def check_docs():
@@ -30,23 +30,20 @@ def check_docs():
 
 
 def check_verifier(platform):
+    version = workspace_version()
     root = Path.cwd()
     with tempfile.TemporaryDirectory() as tmp:
         try:
             os.chdir(tmp)
-            for name in COMMON | {"start.cmd", "cnodes.cmd", "rust/start.ps1"}:
-                path = Path(name)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes((root / path).read_bytes())
             Path("fixture").write_bytes(b"synthetic binary")
-            bundle(platform, Path("fixture"), "42", "a"*40)
+            bundle(platform, Path("fixture"), "42", "a"*40, version, root)
             folder = Path("dist")
             receipt = json.loads((folder / "build-manifest.json").read_text())
             receipt.update(accepted=True, gates=dict(ubuntu_2204=True, ubuntu_2404=True,
                                                      live_core=True, state_restored=True))
 
             def check(record):
-                verify(folder, platform, "42", "a"*40, record)
+                verify(folder, platform, "42", "a"*40, record, version)
 
             def reject(record):
                 try:
@@ -72,6 +69,15 @@ def check_verifier(platform):
 
 if __name__ == "__main__":
     check_docs()
+    check_version("2.1.0", tag="v2.1.0", output="cnodes 2.1.0")
+    for invalid in (lambda: check_version("2.1.0", tag="v2.0.1"),
+                    lambda: check_version("2.1.0", output="cnodes 2.0.1"),
+                    lambda: package_doc("README.md", b"[bad](missing.md)", COMMON, "a"*40)):
+        try:
+            invalid()
+        except ValueError:
+            continue
+        raise AssertionError("accepted invalid package")
     for target in ("windows", "linux"):
         check_verifier(target)
     print("Product checks passed")

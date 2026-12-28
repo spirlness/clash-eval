@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - Candidate
+
+- 发布前核对程序、Cargo 与标签版本，检查双平台归档内的文档链接。
+
 - 新增可选的 `init --interactive` 与本地脱敏 `diagnose`。初始化先校验再写入，已有不同内容的 .bak 时停止覆盖。
 - 增加 Linux x86_64 GNU 候选打包与双平台发布核验、双语安装和回退指南、反馈模板及路线图。正式支持以通过验收的发布资产为准。
 
