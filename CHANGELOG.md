@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 升级依赖：`maxminddb 0.35.0`、`flate2 1.2.0`、`libc 0.2.192`、`indexmap 2.15.0`、`zip 9.10.1`；在 `.github/dependabot.yml` 中忽略 `dtolnay/rust-toolchain` 以保持 MSRV `1.89.0` 固定检查。
 - 使用 `jiff 1.2.0` 替换 `chrono`，并清空 `rust/deny.toml` 中的 `RUSTSEC-2026-0543` 忽略项，实现零 ignore `cargo-deny` 审计。
 
+### Fixed
+
+- 统一 `config::load_strict_v2`、CLI 与诊断默认配置路径拼接为 `root.join("config").join("settings.yaml")`，避免 Windows 下混入正斜杠 `/`；在 Windows 计划任务脚本生成与校验中规范化盘符大小写与路径分隔符，并为 `serve` / `maintain` 均提供受控 `script_pattern` 匹配，修复 `ops restart-serve` / `ops install` / `ops uninstall` 误报脚本已修改的问题。
+
 ## [2.1.0] - 2026-12-28
 
 - 发布前核对程序、Cargo 与标签版本，检查双平台归档内的文档链接。
