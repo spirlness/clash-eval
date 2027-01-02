@@ -165,6 +165,74 @@ fn documented_setup_options_and_outputs_match_the_binary() {
     assert!(!p.join("data").exists());
 }
 
+#[test]
+fn diagnose_resolves_path_mihomo_and_custom_coretest_mmdb() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let exe_name = if cfg!(windows) {
+        "custom-mihomo-diag.exe"
+    } else {
+        "custom-mihomo-diag"
+    };
+    let fake_bin = bin_dir.path().join(exe_name);
+    fs::write(&fake_bin, b"#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let custom_coretest = p.join("alt-coretest");
+    fs::create_dir_all(&custom_coretest).unwrap();
+    fs::create_dir_all(p.join("config")).unwrap();
+    fs::write(
+        custom_coretest.join("Country.mmdb"),
+        cnodes_core::mmdb::testing::minimal_database(),
+    )
+    .unwrap();
+    fs::write(
+        p.join("config/settings.yaml"),
+        format!("schema_version: 2\npaths:\n  coretest: alt-coretest\nclash:\n  exe: {exe_name}\n"),
+    )
+    .unwrap();
+
+    let path_var = match std::env::var_os("PATH") {
+        Some(existing) => {
+            let mut paths = vec![bin_dir.path().to_path_buf()];
+            paths.extend(std::env::split_paths(&existing));
+            std::env::join_paths(paths).unwrap()
+        }
+        None => bin_dir.path().as_os_str().to_os_string(),
+    };
+
+    let out = cli(p)
+        .env("PATH", &path_var)
+        .args(["diagnose", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report.as_object().unwrap().len(), 9);
+    assert_eq!(report["config_state"], "valid");
+    assert_eq!(report["mihomo_present"], true);
+    assert_eq!(report["mmdb_present"], true);
+    let raw = report.to_string();
+    assert!(!raw.contains("alt-coretest") && !raw.contains(exe_name));
+
+    // 将 Country.mmdb 替换为损坏内容后应报告 mmdb_present = false。
+    fs::write(custom_coretest.join("Country.mmdb"), b"<html>404</html>").unwrap();
+    let bad = cli(p)
+        .env("PATH", &path_var)
+        .args(["diagnose", "--json"])
+        .output()
+        .unwrap();
+    assert!(bad.status.success());
+    let bad_report: Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(bad_report["mmdb_present"], false);
+}
+
 #[cfg(unix)]
 #[test]
 fn diagnostic_input_and_output_do_not_follow_links() {

@@ -85,11 +85,10 @@ fn interact(
         plan = init::prepare(root, target, &args, env)?;
     }
     let r = plan.report();
-    if plan.replacing()
-        && !args.dry_run
-        && cnodes_core::config::load_strict_v2(Some(&r.config_path)).is_err()
-    {
-        anyhow::bail!("请先执行 config validate，旧配置请使用 config migrate")
+    if plan.replacing() && !args.dry_run {
+        if let Err(err) = cnodes_core::config::load_strict_v2(Some(&r.config_path)) {
+            anyhow::bail!("已有配置未通过校验（{err}）；请先执行 config validate，旧版 1.x 配置请使用 config migrate");
+        }
     }
     writeln!(
         out,
@@ -113,6 +112,9 @@ fn interact(
     }
     if r.clash_exe.is_none() || r.clash_dir.is_none() || r.mmdb.is_none() {
         writeln!(out, "依赖未齐，请在维护前补齐路径并运行 doctor")?;
+    }
+    for w in &r.warnings {
+        writeln!(out, "警告：{w}")?;
     }
     if !r.subscription.exists() {
         writeln!(out, "创建种子 {}", r.subscription.display())?;

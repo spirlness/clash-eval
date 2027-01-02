@@ -16,15 +16,28 @@ impl HealthReport {
 pub fn health(cfg: &Config, phone_listening: bool) -> Result<HealthReport> {
     let runs = list_runs(cfg);
     let mut report = HealthReport::default();
-    if crate::build_pc::pending(cfg)? {
-        report.alerts.push("存在待恢复电脑下发事务".to_owned());
+    match crate::build_pc::pending_state(cfg)? {
+        crate::build_pc::PendingApplyState::Clean => {}
+        crate::build_pc::PendingApplyState::Pending(n) => {
+            report.alerts.push(format!(
+                "存在 {n} 笔待恢复电脑下发事务（请先停止调度/守护并执行 cnodes recover）"
+            ));
+        }
+        crate::build_pc::PendingApplyState::Corrupted(_) => {
+            report.alerts.push(
+                "存在损坏的待恢复电脑下发事务清单（请勿删除备份目录，停止调度并按 docs/RUNBOOK.md 人工核查）"
+                    .to_owned(),
+            );
+        }
     }
     if cfg
         .path("paths.data", None)?
         .join("tun-recovery.json")
         .try_exists()?
     {
-        report.alerts.push("存在待恢复 TUN 状态".to_owned());
+        report
+            .alerts
+            .push("存在待恢复 TUN 状态（请确认 Clash 客户端运行后执行 cnodes recover）".to_owned());
     }
     let mut newer_without_summary = Vec::new();
     for run in &runs {

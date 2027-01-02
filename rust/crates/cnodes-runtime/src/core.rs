@@ -275,6 +275,11 @@ pub fn run_config_test(
     }
 }
 
+/// 判断路径是否为普通可执行文件（Unix 检查执行位，非 Unix 仅检查 `is_file()`）。
+pub fn is_executable_file(path: &Path) -> bool {
+    is_executable_in_path(path)
+}
+
 fn is_executable_in_path(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -288,6 +293,99 @@ fn is_executable_in_path(path: &Path) -> bool {
     {
         meta.is_file()
     }
+}
+
+/// 内核可执行文件的只读探测状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExeStatus {
+    /// `clash.exe` 未配置或为空
+    MissingConfig,
+    /// 可执行文件就绪
+    Found(PathBuf),
+    /// 指向目录而非文件
+    IsDirectory(PathBuf),
+    /// 文件存在但缺少可执行权限（Unix）
+    NotExecutable(PathBuf),
+    /// 指定路径或 PATH 中未找到
+    NotFound(PathBuf),
+}
+
+fn find_non_exec_in_path_env(name: &Path, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let path_env = path_env?;
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let p = dir.join(name);
+        if p.is_file() && !is_executable_in_path(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// 只读检查配置中 `clash.exe` 的可用状态与具体问题分类。
+pub fn inspect_exe(cfg: &Config) -> ExeStatus {
+    inspect_exe_with_env(
+        cfg,
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("PATHEXT").as_deref(),
+        cfg!(windows),
+    )
+}
+
+fn inspect_exe_with_env(
+    cfg: &Config,
+    path_env: Option<&std::ffi::OsStr>,
+    pathext_env: Option<&std::ffi::OsStr>,
+    use_pathext: bool,
+) -> ExeStatus {
+    let raw = cfg.get_str("clash.exe", "");
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ExeStatus::MissingConfig;
+    }
+    let expanded = crate::runtime_cfg::expand_vars(trimmed);
+    let candidate = PathBuf::from(&expanded);
+    if candidate.is_absolute() || expanded.contains(['/', '\\']) {
+        let p = if candidate.is_absolute() {
+            candidate
+        } else {
+            cfg.root.join(candidate)
+        };
+        if p.is_dir() {
+            return ExeStatus::IsDirectory(p);
+        }
+        if p.is_file() {
+            return if !use_pathext && !is_executable_in_path(&p) {
+                ExeStatus::NotExecutable(p)
+            } else {
+                ExeStatus::Found(p)
+            };
+        }
+        return ExeStatus::NotFound(p);
+    }
+
+    let mut non_exec_fallback = None;
+    let in_root = cfg.root.join(&candidate);
+    if in_root.is_file() {
+        if !use_pathext && !is_executable_in_path(&in_root) {
+            non_exec_fallback = Some(in_root);
+        } else {
+            return ExeStatus::Found(in_root);
+        }
+    }
+    if let Some(found) = find_in_path_env(&candidate, path_env, pathext_env, use_pathext) {
+        return ExeStatus::Found(found);
+    }
+    if !use_pathext {
+        if let Some(non_exec) =
+            non_exec_fallback.or_else(|| find_non_exec_in_path_env(&candidate, path_env))
+        {
+            return ExeStatus::NotExecutable(non_exec);
+        }
+    }
+    ExeStatus::NotFound(candidate)
 }
 
 fn find_in_path_env(
@@ -2121,5 +2219,66 @@ mod tests {
 
         cfg.data["clash"]["exe"] = json!("cnodes-nonexistent-core-xyz");
         assert!(resolve_exe_file(&cfg).is_none());
+    }
+
+    #[test]
+    fn inspect_exe_distinguishes_missing_dir_path_and_unix_permissions() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(crate::runtime_cfg::defaults(), None, root.path().into());
+
+        // 空配置 -> MissingConfig
+        cfg.data["clash"]["exe"] = json!("   ");
+        assert_eq!(inspect_exe(&cfg), ExeStatus::MissingConfig);
+
+        // 指向目录 -> IsDirectory
+        let dir = root.path().join("mihomo-dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        cfg.data["clash"]["exe"] = json!(dir.to_string_lossy().to_string());
+        assert_eq!(inspect_exe(&cfg), ExeStatus::IsDirectory(dir));
+
+        // 显式不存在的路径 -> NotFound
+        let missing = root.path().join("missing-mihomo.exe");
+        cfg.data["clash"]["exe"] = json!(missing.to_string_lossy().to_string());
+        assert_eq!(inspect_exe(&cfg), ExeStatus::NotFound(missing));
+
+        // PATH 裸命令 -> Found
+        let bare = if cfg!(windows) { "cmd" } else { "sh" };
+        cfg.data["clash"]["exe"] = json!(bare);
+        assert!(matches!(inspect_exe(&cfg), ExeStatus::Found(_)));
+
+        // PATH 中不存在的裸命令 -> NotFound
+        cfg.data["clash"]["exe"] = json!("cnodes-nonexistent-core-xyz");
+        assert_eq!(
+            inspect_exe(&cfg),
+            ExeStatus::NotFound(PathBuf::from("cnodes-nonexistent-core-xyz"))
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = root.path().join("mihomo-bin");
+            std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+            cfg.data["clash"]["exe"] = json!(bin.to_string_lossy().to_string());
+            assert_eq!(inspect_exe(&cfg), ExeStatus::NotExecutable(bin.clone()));
+
+            // 裸命令在 PATH 中缺少 +x 权限时也返回 NotExecutable
+            let path_dir = tempfile::tempdir().unwrap();
+            let path_bin = path_dir.path().join("my-mihomo");
+            std::fs::write(&path_bin, b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path_bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+            cfg.data["clash"]["exe"] = json!("my-mihomo");
+            assert_eq!(
+                inspect_exe_with_env(&cfg, Some(path_dir.path().as_os_str()), None, false),
+                ExeStatus::NotExecutable(path_bin.clone())
+            );
+
+            // 赋权 0o755 后应返回 Found
+            std::fs::set_permissions(&path_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                inspect_exe_with_env(&cfg, Some(path_dir.path().as_os_str()), None, false),
+                ExeStatus::Found(path_bin)
+            );
+        }
     }
 }
