@@ -56,6 +56,6 @@ A 为官方 v1.2.0，SHA-256 为 `38c83c333abe2ac9ba606b6b23da25fc98b705a5afd81e
 
 两轮均临时切换工作站 TUN，电脑热加载、订阅及事务写入限定于隔离副本。26 条执行记录均为 rc=0、unchanged=true，两轮 controller_restored=true，结束时未发现待恢复的 TUN 事务。两次只读 gate 复核与各自报告一致。
 
-本机私有证据位于 data/compare 下的 live-20261226-140115-kb8ybg 和 live-20261226-141137-0TY3q6。分别对其中的 trial 目录执行 [gate](../TESTING.md#实网验收) 即可复核。check-Live.json 记录首轮失败，live-result.json 对应第二轮，逐轮以各自 result.json 为准。Linux 本地包及检查记录在 rust/target/phase3-linux26。不得上传这些目录。
+本机私有证据位于 data/compare 下的 live-20261226-140115-kb8ybg 和 live-20261226-141137-0TY3q6。分别对其中的 trial 目录执行 [gate](../TESTING.md#实网验收) 即可复核。check-Live.json 记录首轮失败，live-result.json 对应第二轮，逐轮以各自 result.json 为准。Linux 本地包及检查记录原在 rust/target/phase3-linux26（2026-12-31 清理构建缓存时已移除，归档 SHA-256 为 `ee1ab591040c93a6a3f26379b0af1604f62bc4e53edc3887569ece8e01090822`）。不得上传这些目录。
 
 本记录不签发正式收据。仍需在冻结提交上校验同次 CI 的实际候选、执行独立用户计时及完整服务升级回退等剩余检查。未修改生产程序、创建标签或发布资产。

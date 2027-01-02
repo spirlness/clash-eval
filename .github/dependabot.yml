@@ -12,3 +12,5 @@ updates:
       interval: "weekly"
       day: "monday"
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: "dtolnay/rust-toolchain"
