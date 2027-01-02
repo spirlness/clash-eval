@@ -217,6 +217,8 @@ fn normalize_task_config_path(root: &Path, config: Option<&Path>) -> Option<Path
     config.map(|path| {
         let abs = if path.is_absolute() {
             std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+        } else if path.to_str().is_some_and(is_windows_drive_prefix) {
+            path.to_path_buf()
         } else {
             std::path::absolute(path).unwrap_or_else(|_| root.join(path))
         };
@@ -236,11 +238,13 @@ fn task_plan(
     let dir = normalize_windows_drive_path(&cfg.path("paths.data", Some("data"))?.join("ops"));
     let abs_config = normalize_task_config_path(&root, config);
     let escaped_root = cmd_escape(&root)?;
-    let escaped_cmd = cmd_escape(&root.join("cnodes.cmd"))?;
+    let cmd_path = normalize_windows_drive_path(&root.join("cnodes.cmd"));
+    let escaped_cmd = cmd_escape(&cmd_path)?;
     let escaped_cfg = abs_config.as_deref().map(cmd_escape).transpose()?;
     let mut items = Vec::new();
     for kind in ["serve", "maintain"] {
-        let log = dir.join(format!("{kind}-task.log"));
+        let log = normalize_windows_drive_path(&dir.join(format!("{kind}-task.log")));
+        let script_path = normalize_windows_drive_path(&dir.join(format!("{kind}-task.cmd")));
         let escaped_log = cmd_escape(&log)?;
         let script = |item_flags: MaintainFlags<'_>| {
             let effective = if kind == "maintain" {
@@ -318,7 +322,7 @@ fn task_plan(
         let item = serde_json::json!({
             "name": format!("{prefix}-{kind}"),
             "kind": kind,
-            "path": dir.join(format!("{kind}-task.cmd")),
+            "path": script_path,
             "text": script(flags),
             "alternate": script(alternate),
             "legacy_texts": legacy_texts,
@@ -329,13 +333,14 @@ fn task_plan(
             break;
         }
     }
+    let vbs_path = normalize_windows_drive_path(&dir.join("cnodes-silent.vbs"));
     Ok(serde_json::json!({
         "mode": mode,
         "root": root,
         "time": times.first().map(String::as_str).unwrap_or(""),
         "times": times,
         "all_task_names": [format!("{prefix}-serve"), format!("{prefix}-maintain")],
-        "vbs_path": dir.join("cnodes-silent.vbs"),
+        "vbs_path": vbs_path,
         "vbs_text": SILENT_VBS,
         "legacy_vbs_texts": [LEGACY_SILENT_VBS],
         "items": items,
