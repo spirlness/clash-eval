@@ -332,9 +332,21 @@ impl Settings {
         let version = json
             .get("schema_version")
             .and_then(Value::as_u64)
-            .context("缺少整数 schema_version")?;
+            .context(
+                "缺少整数 schema_version（旧版 1.x 配置请先执行 cnodes config migrate 预览，再加 --apply 迁移）",
+            )?;
         if version != u64::from(CURRENT_SCHEMA_VERSION) {
-            bail!("不支持的 schema_version {version}（当前支持 {CURRENT_SCHEMA_VERSION}）");
+            if version == 1 {
+                bail!(
+                    "不支持的 schema_version 1（当前支持 {CURRENT_SCHEMA_VERSION}；请执行 cnodes config migrate --apply 迁移并保留 .v1.bak 备份）"
+                );
+            } else if version > u64::from(CURRENT_SCHEMA_VERSION) {
+                bail!(
+                    "不支持的 schema_version {version}（当前支持 {CURRENT_SCHEMA_VERSION}；当前 cnodes 版本较旧，请升级程序或按 docs/UPGRADE.md 回退）"
+                );
+            } else {
+                bail!("不支持的 schema_version {version}（当前支持 {CURRENT_SCHEMA_VERSION}）");
+            }
         }
         Self::from_json_merged(json)
     }
@@ -499,5 +511,30 @@ mod tests {
         s.phone.port = 59192;
         s.phone.token = "bad token".into();
         assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn schema_version_errors_guide_migration_or_upgrade() {
+        let mut base = serde_json::to_value(Settings::default()).unwrap();
+        base.as_object_mut().unwrap().remove("schema_version");
+        let missing = Settings::from_json(base.clone()).unwrap_err().to_string();
+        assert!(
+            missing.contains("schema_version") && missing.contains("config migrate"),
+            "{missing}"
+        );
+
+        base["schema_version"] = serde_json::json!(1);
+        let v1 = Settings::from_json(base.clone()).unwrap_err().to_string();
+        assert!(
+            v1.contains("schema_version 1") && v1.contains("config migrate"),
+            "{v1}"
+        );
+
+        base["schema_version"] = serde_json::json!(3);
+        let v3 = Settings::from_json(base).unwrap_err().to_string();
+        assert!(
+            v3.contains("schema_version 3") && v3.contains("UPGRADE.md"),
+            "{v3}"
+        );
     }
 }

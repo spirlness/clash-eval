@@ -16,8 +16,8 @@
 | missing 或 invalid_schema | 检查当前目录和 --config，旧版见[迁移](UPGRADE.md) |
 | invalid_yaml 或 invalid_config | 本地执行 config validate，勿粘贴原始错误 |
 | blocked、unsupported 或 unavailable | 检查链接、权限和文件大小，输入上限 1 MiB，首次运行可能没有摘要 |
-| 内核或 MMDB 缺失 | 检查 --mihomo、--clash-dir、--mmdb，实际维护前执行 doctor |
-| 端口冲突或控制器不可达 | 核对客户端状态、监听端口和权限，勿公开密钥 |
-| 恢复失败 | 停止调度，保留事务目录，按[手册](RUNBOOK.md)恢复 |
+| 内核或 MMDB 缺失/损坏 | 检查 `--mihomo`、`--clash-dir`、`--mmdb` 及自定义 `paths.coretest`；Unix 缺执行权限请执行 `chmod +x`；文件为空或损坏请替换为合法资源，维护前执行 `doctor` |
+| 端口冲突或控制器 HTTP 401/不可达 | `401`/`403` 先核对 `clash.secret` 与客户端是否一致；连接失败核对客户端是否启动、`clash.controller` 是否指向外部控制端口及监听端口占用，勿公开密钥 |
+| 待恢复事务或恢复失败 | 先停止调度/守护，保留 `tun-recovery.json` 与备份目录勿手动删除，优先执行 `cnodes recover`；跨控制器请用 `--config <原配置> recover`；清单损坏按[下发与回滚](RUNBOOK.md#下发与回滚)人工核查 |
 
 安全问题走[私密渠道](../SECURITY.md)。

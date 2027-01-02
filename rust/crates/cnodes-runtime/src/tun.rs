@@ -60,16 +60,26 @@ fn recover_inner(cfg: &Config) -> Result<()> {
             return Err(err).with_context(|| format!("读取 TUN 恢复记录 {}", path.display()))
         }
     };
-    let recovery: Recovery = serde_json::from_slice(&bytes)
-        .with_context(|| format!("解析 TUN 恢复记录 {}", path.display()))?;
+    let recovery: Recovery = serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "解析 TUN 恢复记录 {} 失败（文件可能损坏；请先在 Clash 客户端确认当前 TUN 状态，再按 docs/RUNBOOK.md 处理）",
+            path.display()
+        )
+    })?;
     if recovery.controller != net::controller_endpoint(cfg) {
         bail!(
-            "TUN 恢复记录属于其他 Clash 控制器，请用原配置重试：{}",
+            "TUN 恢复记录属于其他 Clash 控制器（记录为 {}，当前配置为 {}），请用原配置执行 `cnodes --config <原配置> recover`：{}",
+            recovery.controller,
+            net::controller_endpoint(cfg),
             path.display()
         );
     }
-    restore(cfg, &path, recovery.enabled)
-        .with_context(|| format!("恢复上次 TUN 状态失败，保留记录 {}", path.display()))
+    restore(cfg, &path, recovery.enabled).with_context(|| {
+        format!(
+            "恢复上次 TUN 状态失败，保留记录 {}（请确认 Clash 客户端已启动且 clash.controller/secret 正确后重试 `cnodes recover`）",
+            path.display()
+        )
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

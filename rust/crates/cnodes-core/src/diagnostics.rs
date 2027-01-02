@@ -146,10 +146,20 @@ fn collect(root: &Path, path: &Path) -> Value {
         config::checked(settings, None, root.to_owned()).map_err(|_| "invalid_config")
     });
     let cfg = result.as_ref().ok();
-    let exe = cfg
-        .and_then(|c| c.path("clash.exe", None).ok())
-        .map(|p| local(&p) && p.is_file());
-    let mmdb = root.join("coretest/Country.mmdb");
+    let exe = cfg.map(|c| match crate::core::inspect_exe(c) {
+        crate::core::ExeStatus::Found(p) => local(&p) && crate::core::is_executable_file(&p),
+        _ => false,
+    });
+    const MAX_MMDB_BYTES: u64 = 64 * 1024 * 1024;
+    let mmdb = cfg
+        .and_then(|c| c.path("paths.coretest", None).ok())
+        .unwrap_or_else(|| root.join("coretest"))
+        .join("Country.mmdb");
+    let mmdb_present = local(&mmdb)
+        && mmdb
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= MAX_MMDB_BYTES)
+        && crate::mmdb::CountryDb::open(&mmdb).is_ok();
     let runs = cfg
         .map(crate::state::runs_root)
         .unwrap_or_else(|| root.join("data/runs"));
@@ -161,7 +171,7 @@ fn collect(root: &Path, path: &Path) -> Value {
         "config_schema": schema,
         "config_state": result.as_ref().err().copied().unwrap_or("valid"),
         "mihomo_present": exe,
-        "mmdb_present": local(&mmdb) && mmdb.is_file(),
+        "mmdb_present": mmdb_present,
         "latest": latest(&runs)
     })
 }
