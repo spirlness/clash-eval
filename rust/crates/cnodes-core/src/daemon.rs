@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Result};
-use chrono::{DateTime, Local, LocalResult, NaiveTime, TimeZone};
+use jiff::{SignedDuration, ZonedDateTime};
 use serde::Serialize;
 
 use crate::config::validate_bypass_mode;
@@ -109,12 +109,12 @@ impl Schedule {
         }
     }
 
-    fn next_wait(&self, now: DateTime<Local>) -> Result<(DateTime<Local>, Duration)> {
+    fn next_wait(&self, now: ZonedDateTime) -> Result<(ZonedDateTime, Duration)> {
         match self {
             Self::Interval(dur, _) => {
-                let delta = chrono::Duration::from_std(*dur)
-                    .unwrap_or_else(|_| chrono::Duration::seconds(1));
-                Ok((now + delta, *dur))
+                let delta =
+                    SignedDuration::try_from(*dur).unwrap_or_else(|_| SignedDuration::from_secs(1));
+                Ok((now.checked_add(delta)?, *dur))
             }
             Self::DailyAt(hhmm) => duration_until_next_daily(now, hhmm),
         }
@@ -123,43 +123,29 @@ impl Schedule {
 
 /// 计算距离下一次每日定时点（本地时间 `HH:MM`）的目标时刻与等待时长。
 pub fn duration_until_next_daily(
-    now: DateTime<Local>,
+    now: ZonedDateTime,
     hhmm: &str,
-) -> Result<(DateTime<Local>, Duration)> {
+) -> Result<(ZonedDateTime, Duration)> {
     let normalized = normalize_time(hhmm)?;
     let mut parts = normalized.split(':');
-    let hour: u32 = parts.next().unwrap_or("0").parse()?;
-    let minute: u32 = parts.next().unwrap_or("0").parse()?;
-    let target_time = NaiveTime::from_hms_opt(hour, minute, 0)
-        .ok_or_else(|| anyhow::anyhow!("无效时间：{normalized}"))?;
+    let hour: i8 = parts.next().unwrap_or("0").parse()?;
+    let minute: i8 = parts.next().unwrap_or("0").parse()?;
+    let target_time = jiff::civil::Time::new(hour, minute, 0, 0)?;
 
-    let resolve_on_date = |date: chrono::NaiveDate| -> Result<DateTime<Local>> {
-        let naive = date.and_time(target_time);
-        match Local.from_local_datetime(&naive) {
-            LocalResult::Single(dt) => Ok(dt),
-            LocalResult::Ambiguous(early, _) => Ok(early),
-            LocalResult::None => {
-                // 极少数 DST 跳变空档，向后推移 1 小时。
-                let shifted = naive + chrono::Duration::hours(1);
-                Local
-                    .from_local_datetime(&shifted)
-                    .earliest()
-                    .ok_or_else(|| anyhow::anyhow!("无法解析本地时间：{shifted}"))
-            }
-        }
+    let resolve_on_date = |date: jiff::civil::Date| -> Result<ZonedDateTime> {
+        Ok(now
+            .time_zone()
+            .to_ambiguous_zoned_datetime(date.to_datetime(target_time))
+            .compatible()?)
     };
 
-    let mut target = resolve_on_date(now.date_naive())?;
+    let mut target = resolve_on_date(now.date())?;
     if target <= now {
-        let tomorrow = now
-            .date_naive()
-            .succ_opt()
-            .ok_or_else(|| anyhow::anyhow!("日期超出范围"))?;
+        let tomorrow = now.date().tomorrow()?;
         target = resolve_on_date(tomorrow)?;
     }
 
-    let wait = (target - now)
-        .to_std()
+    let wait = Duration::try_from(target.timestamp().duration_since(now.timestamp()))
         .unwrap_or_else(|_| Duration::from_secs(1));
     Ok((target, wait))
 }
@@ -263,7 +249,7 @@ where
 
     let mut status = DaemonStatus {
         pid: std::process::id(),
-        started_at: Local::now().to_rfc3339(),
+        started_at: util::now_rfc3339(),
         listen_addr: server.listen_addr.clone(),
         sub_url: crate::phone_output::redacted_url(&server.sub_url),
         clash_url: crate::phone_output::redacted_url(&server.clash_url),
@@ -318,13 +304,13 @@ where
         }
 
         if !run_immediately {
-            let (next_dt, wait_dur) = schedule.next_wait(Local::now())?;
+            let (next_dt, wait_dur) = schedule.next_wait(ZonedDateTime::now())?;
             status.state = "sleeping".to_string();
-            status.next_run_at = Some(next_dt.to_rfc3339());
+            status.next_run_at = Some(util::rfc3339_local(&next_dt));
             write_status(&status_path, &status);
             log(format!(
                 "下次定时维护：{}（等待 {} 秒）",
-                next_dt.format("%Y-%m-%d %H:%M:%S"),
+                next_dt.strftime("%Y-%m-%d %H:%M:%S"),
                 wait_dur.as_secs()
             ));
             if shutdown.wait_timeout(wait_dur) {
@@ -362,7 +348,7 @@ where
             })
         };
 
-        status.last_run_at = Some(Local::now().to_rfc3339());
+        status.last_run_at = Some(util::now_rfc3339());
         match outcome {
             Ok(()) => {
                 status.runs_completed += 1;
@@ -408,8 +394,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
-
     use super::*;
 
     #[test]
@@ -478,28 +462,25 @@ mod tests {
 
     #[test]
     fn daily_schedule_picks_today_when_target_is_later() {
-        let now = Local
-            .with_ymd_and_hms(2026, 12, 17, 10, 0, 0)
-            .single()
+        let now = jiff::civil::date(2026, 12, 17)
+            .at(10, 0, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
             .expect("固定本地时间");
-        let (target, wait) = duration_until_next_daily(now, "15:30").expect("当天计算");
-        assert_eq!(target.date_naive(), now.date_naive());
-        assert_eq!(target.format("%H:%M").to_string(), "15:30");
+        let (target, wait) = duration_until_next_daily(now.clone(), "15:30").expect("当天计算");
+        assert_eq!(target.date(), now.date());
+        assert_eq!(target.strftime("%H:%M").to_string(), "15:30");
         assert_eq!(wait.as_secs(), 5 * 3600 + 30 * 60);
     }
 
     #[test]
     fn daily_schedule_rolls_over_to_tomorrow_when_target_passed() {
-        let now = Local
-            .with_ymd_and_hms(2026, 12, 17, 10, 0, 0)
-            .single()
+        let now = jiff::civil::date(2026, 12, 17)
+            .at(10, 0, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
             .expect("固定本地时间");
-        let (target, wait) = duration_until_next_daily(now, "03:17").expect("跨天计算");
-        assert_eq!(
-            target.date_naive(),
-            now.date_naive().succ_opt().expect("次日")
-        );
-        assert_eq!(target.format("%H:%M").to_string(), "03:17");
+        let (target, wait) = duration_until_next_daily(now.clone(), "03:17").expect("跨天计算");
+        assert_eq!(target.date(), now.date().tomorrow().expect("次日"));
+        assert_eq!(target.strftime("%H:%M").to_string(), "03:17");
         assert_eq!(wait.as_secs(), (17 * 3600 + 17 * 60));
     }
 

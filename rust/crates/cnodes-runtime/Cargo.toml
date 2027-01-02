@@ -21,7 +21,6 @@ socket2 = { version = "0.6", features = ["all"] }
 tempfile.workspace = true
 anyhow.workspace = true
 base64.workspace = true
-chrono.workspace = true
 flate2.workspace = true
 indexmap.workspace = true
 ipnet.workspace = true

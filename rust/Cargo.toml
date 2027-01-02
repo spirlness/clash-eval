@@ -16,13 +16,13 @@ categories = ["command-line-utilities", "network-programming"]
 [workspace.dependencies]
 anyhow = "1"
 base64 = "0.23"
-chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 indexmap = "2"
 ipnet = "2"
+jiff = "1"
 maxminddb = { version = "0.35", default-features = false }
 percent-encoding = "2"
 qrcode = "0.15"

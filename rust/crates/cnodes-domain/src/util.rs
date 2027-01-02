@@ -78,7 +78,7 @@ impl LogTarget {
     pub fn log(&self, msg: impl AsRef<str>) {
         let line = format!(
             "[{}] {}\n",
-            chrono::Local::now().format("%H:%M:%S"),
+            jiff::ZonedDateTime::now().strftime("%H:%M:%S"),
             msg.as_ref()
         );
         if LOG_TO_STDERR.load(std::sync::atomic::Ordering::Relaxed) {
@@ -118,16 +118,31 @@ fn log_rotates_during_writes() {
     assert_eq!(std::fs::read(path).unwrap(), b"5");
 }
 
+/// 以纯 RFC 3339 本地偏移格式序列化 `ZonedDateTime`（不含 `[Asia/Shanghai]` 等时区注释），
+/// 确保与历史 `summary.json` / `daemon-status.json` 格式兼容。
+pub fn rfc3339_local(zdt: &jiff::ZonedDateTime) -> String {
+    jiff::fmt::temporal::DateTimePrinter::new()
+        .timestamp_with_offset_to_string(&zdt.timestamp(), zdt.offset())
+}
+
+pub fn now_rfc3339() -> String {
+    rfc3339_local(&jiff::ZonedDateTime::now())
+}
+
 pub fn now_tag() -> String {
-    chrono::Local::now().format("%Y%m%d-%H%M").to_string()
+    jiff::ZonedDateTime::now()
+        .strftime("%Y%m%d-%H%M")
+        .to_string()
 }
 
 pub fn stamp() -> String {
-    chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
+    jiff::ZonedDateTime::now()
+        .strftime("%Y%m%d-%H%M%S")
+        .to_string()
 }
 
 pub fn today() -> String {
-    chrono::Local::now().format("%Y%m%d").to_string()
+    jiff::ZonedDateTime::now().strftime("%Y%m%d").to_string()
 }
 
 /// 生成密码学安全的小写十六进制随机令牌（`num_bytes` 字节 → `2 * num_bytes` 字符）。
@@ -719,6 +734,26 @@ mod tests {
         assert_eq!(b.len(), 32);
         assert_ne!(a, b);
         assert!(a.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+    }
+
+    #[test]
+    fn rfc3339_local_omits_tz_annotation_and_roundtrips_with_legacy_formats() {
+        let now = jiff::ZonedDateTime::now();
+        let formatted = rfc3339_local(&now);
+        assert!(
+            !formatted.contains('[') && !formatted.contains(']'),
+            "{formatted}"
+        );
+        let parsed: jiff::Timestamp = formatted.parse().expect("可被 jiff::Timestamp 无损解析");
+        assert_eq!(parsed, now.timestamp());
+
+        let legacy_offset: jiff::Timestamp = "2027-01-02T12:00:02.096433700+08:00"
+            .parse()
+            .expect("兼容历史 +08:00 格式");
+        let legacy_utc: jiff::Timestamp = "2027-01-02T04:00:02.096433700Z"
+            .parse()
+            .expect("兼容历史 Z 格式");
+        assert_eq!(legacy_offset, legacy_utc);
     }
 }
 

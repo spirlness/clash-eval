@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -104,7 +103,7 @@ impl RunSummary {
             preview: false,
             mode: None,
             current_stage: None,
-            started_at: Local::now().to_rfc3339(),
+            started_at: crate::util::now_rfc3339(),
             finished_at: None,
             duration_ms: 0,
             failed_stage: None,
@@ -182,7 +181,7 @@ impl RunSummary {
         self.status = status.to_string();
         self.error = error;
         self.pc_applied |= pc_applied;
-        self.finished_at = Some(Local::now().to_rfc3339());
+        self.finished_at = Some(crate::util::now_rfc3339());
         self.duration_ms = elapsed_since(&self.started_at);
         if let Some(clock) = self.clock {
             self.attempt_ms = clock.elapsed().as_millis() as u64;
@@ -202,11 +201,12 @@ impl RunSummary {
 
     pub fn age(&self) -> Option<Duration> {
         let finished = self.finished_at.as_deref()?;
-        let finished = DateTime::parse_from_rfc3339(finished).ok()?;
-        Local::now()
-            .signed_duration_since(finished.with_timezone(&Local))
-            .to_std()
-            .ok()
+        let ts: jiff::Timestamp = finished.parse().ok()?;
+        let delta = jiff::Timestamp::now().duration_since(ts);
+        if delta.is_negative() {
+            return None;
+        }
+        Duration::try_from(delta).ok()
     }
 }
 
@@ -232,14 +232,14 @@ mod prune;
 pub use prune::{prune, PruneArgs, PruneCategory, PruneReport};
 
 fn elapsed_since(started_at: &str) -> u64 {
-    DateTime::parse_from_rfc3339(started_at)
-        .ok()
-        .and_then(|started| {
-            Local::now()
-                .signed_duration_since(started.with_timezone(&Local))
-                .to_std()
-                .ok()
-        })
+    let Ok(ts) = started_at.parse::<jiff::Timestamp>() else {
+        return 0;
+    };
+    let delta = jiff::Timestamp::now().duration_since(ts);
+    if delta.is_negative() {
+        return 0;
+    }
+    Duration::try_from(delta)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
 }
@@ -315,8 +315,11 @@ mod tests {
         let mut summary = RunSummary::new(run, pc_applied);
         summary.status = status.to_string();
         summary.pc_applied = pc_applied;
-        summary.finished_at =
-            Some((Local::now() - chrono::Duration::hours(age_hours)).to_rfc3339());
+        summary.finished_at = Some(crate::util::rfc3339_local(
+            &jiff::ZonedDateTime::now()
+                .checked_sub(jiff::SignedDuration::from_hours(age_hours))
+                .unwrap(),
+        ));
         if status == "failed" {
             summary.failed_stage = Some("verify".to_string());
             summary.error = Some("test failure".to_string());

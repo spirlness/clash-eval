@@ -142,7 +142,7 @@ pub(crate) fn maintain_until(
         preview,
         apply: args.apply,
         source,
-        created: chrono::Utc::now().timestamp(),
+        created: jiff::Timestamp::now().as_second(),
         scanned: false,
         version: checkpoint::VERSION,
         fingerprint: String::new(),
@@ -355,7 +355,7 @@ fn execute(
                     run.file("tcp-cache.json"),
                     run.file(&format!(
                         "tcp-cache-interrupted-{}.json",
-                        chrono::Utc::now().timestamp_millis()
+                        jiff::Timestamp::now().as_millisecond()
                     )),
                 )?;
             }
@@ -579,7 +579,7 @@ mod tests {
             scanned: true,
             version: checkpoint::VERSION,
             fingerprint: String::new(),
-            created: chrono::Utc::now().timestamp(),
+            created: jiff::Timestamp::now().as_second(),
             bypass: None,
         };
         cp.save(&cfg, &run)?;
@@ -636,7 +636,7 @@ mod tests {
             scanned: false,
             version: checkpoint::VERSION,
             fingerprint: String::new(),
-            created: chrono::Utc::now().timestamp(),
+            created: jiff::Timestamp::now().as_second(),
             bypass: None,
         };
         cp.save(&cfg, &run)?;

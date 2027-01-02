@@ -274,7 +274,7 @@ fn checkpoint_active(run: &Run) -> bool {
     let Some(created) = value.get("created").and_then(Value::as_i64) else {
         return true;
     };
-    let age = chrono::Utc::now().timestamp().saturating_sub(created);
+    let age = jiff::Timestamp::now().as_second().saturating_sub(created);
     // 含时钟轻微回拨（age < 0）在内均按未过期保护，避免误删刚创建的检查点。
     age <= 3600
 }
@@ -604,7 +604,7 @@ mod tests {
         let active_cp = make_run(&cfg, "r4-active-cp", "failed", &[4u8; 16]);
         write_json(
             &active_cp.file("checkpoint.json"),
-            &serde_json::json!({"created": chrono::Utc::now().timestamp()}),
+            &serde_json::json!({"created": jiff::Timestamp::now().as_second()}),
         )
         .unwrap();
         std::thread::sleep(Duration::from_millis(20));
@@ -773,7 +773,7 @@ mod tests {
         let skew_cp = make_run(&cfg, "r6-future-cp", "failed", b"x");
         write_json(
             &skew_cp.file("checkpoint.json"),
-            &serde_json::json!({"created": chrono::Utc::now().timestamp() + 120}),
+            &serde_json::json!({"created": jiff::Timestamp::now().as_second() + 120}),
         )
         .unwrap();
         let min_cp = make_run(&cfg, "r7-min-cp", "failed", b"x");
