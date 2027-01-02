@@ -361,3 +361,149 @@ fn plans_reflect_mode_and_publication() {
     );
     assert!(!root.join("data").exists());
 }
+
+#[test]
+fn doctor_reports_actionable_hints_for_auth_mmdb_exe_and_corrupted_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::create_dir_all(root.join("coretest")).unwrap();
+    fs::create_dir_all(root.join("data/backups/bad")).unwrap();
+    fs::create_dir_all(root.join("exe-dir")).unwrap();
+    fs::write(root.join("coretest/Country.mmdb"), b"<html>404</html>").unwrap();
+    fs::write(root.join("data/tun-recovery.json"), "{}").unwrap();
+    fs::write(root.join("data/backups/bad/apply-journal.json"), "not-json").unwrap();
+
+    // 启动返回 HTTP 401 的回环 mock 控制器。
+    let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+    let addr = server.server_addr().to_ip().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let server_bg = server.clone();
+    let handle = std::thread::spawn(move || {
+        while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Ok(Some(req)) = server_bg.recv_timeout(std::time::Duration::from_millis(50)) {
+                let _ = req.respond(tiny_http::Response::from_string("").with_status_code(401));
+            }
+        }
+    });
+
+    let cfg = root.join("config/settings.yaml");
+    fs::write(
+        &cfg,
+        format!(
+            "schema_version: 2\nclash:\n  exe: exe-dir\n  controller: http://{addr}\n  secret: super-secret-do-not-print\ntemp_core:\n  port: 59751\n  mixed_port: 59752\nphone:\n  port: 59753\n"
+        ),
+    )
+    .unwrap();
+
+    let out = cnodes(root, &["doctor"]);
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "doctor 应失败：{combined}");
+    assert!(
+        combined.contains("401") && combined.contains("clash.secret"),
+        "{combined}"
+    );
+    assert!(
+        !combined.contains("super-secret-do-not-print"),
+        "绝不能泄露明文 secret：{combined}"
+    );
+    assert!(combined.contains("目录"), "{combined}");
+    assert!(combined.contains("格式无效或已损坏"), "{combined}");
+    assert!(combined.contains("cnodes recover"), "{combined}");
+    assert!(
+        combined.contains("apply-journal.json") && combined.contains("勿删除备份目录"),
+        "{combined}"
+    );
+
+    let status = cnodes(root, &["status", "--json"]);
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&status.stdout).expect("status --json 应输出单份合法 JSON");
+    assert_eq!(status_json["healthy"], false);
+
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = handle.join();
+}
+
+#[test]
+fn maintain_plan_reports_pending_and_corrupted_apply_journal_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::write(root.join("config/sources.txt"), "# offline\n").unwrap();
+    fs::write(root.join("config/settings.yaml"), "schema_version: 2\n").unwrap();
+    let tx_dir = root.join("data/backups/tx1");
+    fs::create_dir_all(&tx_dir).unwrap();
+    let journal = tx_dir.join("apply-journal.json");
+
+    fs::write(&journal, r#"{"state":"pending"}"#).unwrap();
+    let pending = cnodes(root, &["maintain", "--plan", "--json", "--publish", "none"]);
+    assert!(pending.status.success());
+    let pending_json: serde_json::Value = serde_json::from_slice(&pending.stdout).unwrap();
+    let conflicts = pending_json["data"]["conflicts"].as_array().unwrap();
+    assert!(
+        conflicts.iter().any(|v| {
+            let s = v.as_str().unwrap();
+            s.contains("apply-journal.json") && s.contains("cnodes recover")
+        }),
+        "{pending_json}"
+    );
+    assert!(!root.join("data/runs").exists(), "--plan 不得创建运行目录");
+
+    fs::write(&journal, "{broken").unwrap();
+    let corrupt = cnodes(root, &["maintain", "--plan", "--json", "--publish", "none"]);
+    assert!(corrupt.status.success());
+    let corrupt_json: serde_json::Value = serde_json::from_slice(&corrupt.stdout).unwrap();
+    let conflicts = corrupt_json["data"]["conflicts"].as_array().unwrap();
+    assert!(
+        conflicts.iter().any(|v| {
+            let s = v.as_str().unwrap();
+            s.contains("损坏") && s.contains("人工核查")
+        }),
+        "{corrupt_json}"
+    );
+}
+
+#[test]
+fn recover_reports_controller_mismatch_and_coexisting_apply_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::create_dir_all(root.join("data/backups/tx1")).unwrap();
+    fs::write(
+        root.join("config/settings.yaml"),
+        "schema_version: 2\nclash:\n  controller: http://127.0.0.1:59811\ntemp_core:\n  port: 59812\n  mixed_port: 59813\nphone:\n  port: 59814\n",
+    )
+    .unwrap();
+    let tun_journal = root.join("data/tun-recovery.json");
+    fs::write(
+        &tun_journal,
+        r#"{"controller":"http://127.0.0.1:59999","enabled":true}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("data/backups/tx1/apply-journal.json"),
+        r#"{"state":"pending"}"#,
+    )
+    .unwrap();
+
+    let human = cnodes(root, &["recover"]);
+    assert_eq!(human.status.code(), Some(10));
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(stderr.contains("其他 Clash 控制器"), "{stderr}");
+    assert!(stderr.contains("127.0.0.1:59999"), "{stderr}");
+    assert!(stderr.contains("未完结的电脑下发事务"), "{stderr}");
+    assert!(stderr.contains("建议："), "{stderr}");
+    assert!(tun_journal.exists());
+
+    let json_out = cnodes(root, &["recover", "--json"]);
+    assert_eq!(json_out.status.code(), Some(10));
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("recover --json 应仅输出单份合法 JSON");
+    assert_eq!(parsed["error"]["code"], "recovery_failed");
+    assert!(tun_journal.exists());
+}

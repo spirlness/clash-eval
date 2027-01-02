@@ -35,10 +35,15 @@ impl ProbeEnv {
             for var in ["ProgramFiles", "ProgramFiles(x86)"] {
                 if let Some(base) = std::env::var_os(var).map(PathBuf::from) {
                     exe_candidates.push(base.join("Clash Verge").join("verge-mihomo.exe"));
+                    exe_candidates.push(base.join("Clash Verge").join("verge-mihomo-alpha.exe"));
                     exe_candidates.push(base.join("Clash Verge").join("mihomo.exe"));
                     exe_candidates.push(
                         base.join("Mihomo Party")
                             .join("resources/sidecar/mihomo.exe"),
+                    );
+                    exe_candidates.push(
+                        base.join("Mihomo Party")
+                            .join("resources/sidecar/mihomo-alpha.exe"),
                     );
                 }
             }
@@ -52,14 +57,32 @@ impl ProbeEnv {
                 exe_candidates.push(
                     local
                         .join("Programs")
+                        .join("Clash Verge")
+                        .join("verge-mihomo-alpha.exe"),
+                );
+                exe_candidates.push(
+                    local
+                        .join("Programs")
                         .join("clash-verge")
                         .join("verge-mihomo.exe"),
                 );
                 exe_candidates.push(
                     local
                         .join("Programs")
+                        .join("clash-verge")
+                        .join("verge-mihomo-alpha.exe"),
+                );
+                exe_candidates.push(
+                    local
+                        .join("Programs")
                         .join("Mihomo Party")
                         .join("resources/sidecar/mihomo.exe"),
+                );
+                exe_candidates.push(
+                    local
+                        .join("Programs")
+                        .join("Mihomo Party")
+                        .join("resources/sidecar/mihomo-alpha.exe"),
                 );
                 clash_dir_candidates.push(local.join("io.github.clash-verge-rev.clash-verge-rev"));
                 clash_dir_candidates.push(local.join("clash-verge"));
@@ -73,6 +96,9 @@ impl ProbeEnv {
             if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
                 exe_candidates
                     .push(home.join("scoop/apps/clash-verge-rev/current/verge-mihomo.exe"));
+                exe_candidates
+                    .push(home.join("scoop/apps/clash-verge-rev/current/verge-mihomo-alpha.exe"));
+                exe_candidates.push(home.join("scoop/shims/mihomo.exe"));
                 clash_dir_candidates.push(home.join(".config/clash-verge"));
                 clash_dir_candidates.push(home.join(".config/mihomo"));
                 mmdb_candidates.push(home.join(".config/mihomo/Country.mmdb"));
@@ -83,14 +109,40 @@ impl ProbeEnv {
         {
             exe_candidates.push(PathBuf::from("/usr/local/bin/mihomo"));
             exe_candidates.push(PathBuf::from("/usr/bin/mihomo"));
+            exe_candidates.push(PathBuf::from("/opt/clash-verge/verge-mihomo"));
+            if let Some(xdg_config) = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                clash_dir_candidates
+                    .push(xdg_config.join("io.github.clash-verge-rev.clash-verge-rev"));
+                clash_dir_candidates.push(xdg_config.join("clash-verge-rev"));
+                clash_dir_candidates.push(xdg_config.join("clash-verge"));
+                clash_dir_candidates.push(xdg_config.join("mihomo-party"));
+                clash_dir_candidates.push(xdg_config.join("mihomo"));
+                mmdb_candidates.push(xdg_config.join("mihomo/Country.mmdb"));
+                mmdb_candidates.push(xdg_config.join("mihomo-party/Country.mmdb"));
+            }
+            if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                clash_dir_candidates
+                    .push(xdg_data.join("io.github.clash-verge-rev.clash-verge-rev"));
+            }
             if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                exe_candidates.push(home.join(".local/bin/verge-mihomo"));
+                exe_candidates.push(home.join(".local/bin/mihomo"));
                 clash_dir_candidates
                     .push(home.join(".local/share/io.github.clash-verge-rev.clash-verge-rev"));
                 clash_dir_candidates
                     .push(home.join(".config/io.github.clash-verge-rev.clash-verge-rev"));
+                clash_dir_candidates.push(home.join(".config/clash-verge-rev"));
                 clash_dir_candidates.push(home.join(".config/clash-verge"));
+                clash_dir_candidates.push(home.join(".config/mihomo-party"));
                 clash_dir_candidates.push(home.join(".config/mihomo"));
                 mmdb_candidates.push(home.join(".config/mihomo/Country.mmdb"));
+                mmdb_candidates.push(home.join(".config/mihomo-party/Country.mmdb"));
             }
         }
 
@@ -306,7 +358,7 @@ pub fn prepare(
     data["temp_core"]["secret"] = Value::String(String::new());
 
     // 1. 探测 clash.exe
-    let clash_exe = detect_clash_exe(args, env)?;
+    let clash_exe = detect_clash_exe(root, args, env, &mut warnings)?;
     if let Some(ref exe) = clash_exe {
         data["clash"]["exe"] = Value::String(exe.to_string_lossy().to_string());
     } else {
@@ -407,6 +459,59 @@ pub fn prepare(
                 }
             }
         }
+
+        // 若未发现 clash-verge.yaml，则尝试只读提取独立 mihomo / Mihomo Party 的 config.yaml 参数。
+        let standalone_path = dir.join("config.yaml");
+        if extracted_runtime.is_none() && standalone_path.is_file() {
+            match load_yaml(&standalone_path) {
+                Ok(standalone_yaml) if standalone_yaml.is_object() => {
+                    if let Some(raw_ctrl) = standalone_yaml
+                        .get("external-controller")
+                        .and_then(Value::as_str)
+                    {
+                        if let Some(normalized) = normalize_controller(raw_ctrl) {
+                            data["clash"]["controller"] = Value::String(normalized);
+                        }
+                    }
+                    if let Some(sec) = standalone_yaml.get("secret").and_then(Value::as_str) {
+                        let trimmed = sec.trim();
+                        if !trimmed.is_empty() {
+                            data["clash"]["secret"] = Value::String(trimmed.to_string());
+                            secret_set = true;
+                        }
+                    }
+                    if !found_mixed_port {
+                        if let Some(port) = standalone_yaml
+                            .get("mixed-port")
+                            .and_then(Value::as_i64)
+                            .filter(|p| (1..=65535).contains(p))
+                        {
+                            data["network"]["proxy"] =
+                                Value::String(format!("http://127.0.0.1:{port}"));
+                        }
+                    }
+                    if let Some(tun) = standalone_yaml
+                        .get("tun")
+                        .and_then(Value::as_object)
+                        .and_then(|t| t.get("enable"))
+                        .and_then(Value::as_bool)
+                    {
+                        data["clash"]["tun"] = Value::Bool(tun);
+                    }
+                    warnings.push(format!(
+                        "已从独立 mihomo 配置 {} 只读提取控制器参数；未绑定 clash.runtime / clash.profile（如需电脑端自动下发请手动配置）",
+                        standalone_path.display()
+                    ));
+                }
+                Ok(_) => warnings.push(format!(
+                    "忽略格式异常的独立 mihomo 配置：{}",
+                    standalone_path.display()
+                )),
+                Err(err) => {
+                    warnings.push(format!("读取 {} 失败：{err}", standalone_path.display()))
+                }
+            }
+        }
     }
 
     // 4. 设置电脑端种子订阅（不覆盖已有文件）
@@ -454,14 +559,57 @@ pub fn prepare(
     })
 }
 
-fn detect_clash_exe(args: &InitArgs, env: &ProbeEnv) -> Result<Option<PathBuf>> {
+fn detect_clash_exe(
+    root: &Path,
+    args: &InitArgs,
+    env: &ProbeEnv,
+    warnings: &mut Vec<String>,
+) -> Result<Option<PathBuf>> {
     if let Some(ref explicit) = args.mihomo {
+        if explicit.is_dir() {
+            bail!(
+                "指定的内核路径是目录而非可执行文件：{}（请指向 mihomo / verge-mihomo 文件）",
+                explicit.display()
+            );
+        }
         if !explicit.is_file() {
             bail!("指定的内核文件不存在：{}", explicit.display());
         }
+        #[cfg(unix)]
+        if !crate::core::is_executable_file(explicit) {
+            warnings.push(format!(
+                "指定的内核文件缺少可执行权限，维护前请执行：chmod +x \"{}\"",
+                explicit.display()
+            ));
+        }
         return Ok(Some(explicit.clone()));
     }
-    Ok(env.exe_candidates.iter().find(|p| p.is_file()).cloned())
+
+    let mut candidates = env.exe_candidates.clone();
+    for base in [root.join("coretest"), root.to_path_buf()] {
+        for bin in ["verge-mihomo.exe", "mihomo.exe", "verge-mihomo", "mihomo"] {
+            candidates.push(base.join(bin));
+        }
+    }
+
+    let mut non_exec_fallback: Option<PathBuf> = None;
+    for path in candidates {
+        if crate::core::is_executable_file(&path) {
+            return Ok(Some(path));
+        }
+        if non_exec_fallback.is_none() && path.is_file() {
+            non_exec_fallback = Some(path);
+        }
+    }
+    if let Some(path) = non_exec_fallback {
+        warnings.push(format!(
+            "探测到内核文件 {} 但缺少可执行权限，维护前请执行：chmod +x \"{}\"",
+            path.display(),
+            path.display()
+        ));
+        return Ok(Some(path));
+    }
+    Ok(None)
 }
 
 fn detect_clash_dir(
@@ -471,7 +619,10 @@ fn detect_clash_dir(
 ) -> Result<Option<PathBuf>> {
     if let Some(ref explicit) = args.clash_dir {
         if !explicit.is_dir() {
-            bail!("指定的 Clash 数据目录不存在：{}", explicit.display());
+            bail!(
+                "指定的 Clash 数据目录不存在或不是目录：{}",
+                explicit.display()
+            );
         }
         return Ok(Some(explicit.clone()));
     }
@@ -482,12 +633,17 @@ fn detect_clash_dir(
     }
     candidates.extend(env.clash_dir_candidates.iter().cloned());
 
-    Ok(candidates.into_iter().find(|dir| {
+    if let Some(found) = candidates.iter().find(|dir| {
         dir.is_dir()
             && ["clash-verge.yaml", "verge.yaml", "profiles.yaml"]
                 .iter()
                 .any(|f| dir.join(f).is_file())
-    }))
+    }) {
+        return Ok(Some(found.clone()));
+    }
+    Ok(candidates
+        .into_iter()
+        .find(|dir| dir.is_dir() && dir.join("config.yaml").is_file()))
 }
 
 enum ProfileMatch {
@@ -577,13 +733,30 @@ fn prepare_mmdb(
     warnings: &mut Vec<String>,
 ) -> Result<Option<PathBuf>> {
     if let Some(ref explicit) = args.mmdb {
-        CountryDb::open(explicit)
-            .with_context(|| format!("指定的 Country.mmdb 无效或不存在：{}", explicit.display()))?;
+        if explicit.is_dir() {
+            bail!(
+                "指定的 Country.mmdb 路径是目录而非文件：{}",
+                explicit.display()
+            );
+        }
+        if !explicit.exists() {
+            bail!("指定的 Country.mmdb 文件不存在：{}", explicit.display());
+        }
+        CountryDb::open(explicit).with_context(|| {
+            format!(
+                "指定的 Country.mmdb 格式无效或已损坏（可能为空文件或下载失败的网页）：{}",
+                explicit.display()
+            )
+        })?;
         return Ok(Some(explicit.clone()));
     }
 
-    if target_mmdb.is_file() && CountryDb::open(target_mmdb).is_ok() {
-        return Ok(Some(target_mmdb.to_path_buf()));
+    let mut target_corrupted = false;
+    if target_mmdb.is_file() {
+        if CountryDb::open(target_mmdb).is_ok() {
+            return Ok(Some(target_mmdb.to_path_buf()));
+        }
+        target_corrupted = true;
     }
 
     let mut candidates = Vec::new();
@@ -601,14 +774,28 @@ fn prepare_mmdb(
 
     for cand in candidates {
         if cand.is_file() && CountryDb::open(&cand).is_ok() {
+            if target_corrupted {
+                warnings.push(format!(
+                    "已有 {} 格式无效或已损坏，写入时将使用 {} 替换",
+                    target_mmdb.display(),
+                    cand.display()
+                ));
+            }
             return Ok(Some(cand));
         }
     }
 
-    warnings.push(format!(
-        "未探测到合法的 Country.mmdb，请手动放置到 {}（或之后运行 `cnodes init --mmdb <路径>`）",
-        target_mmdb.display()
-    ));
+    if target_corrupted {
+        warnings.push(format!(
+            "已有 {} 格式无效或已损坏（可能为空文件或下载损坏），请替换为合法 MaxMind Country.mmdb 后重新运行 `cnodes init --mmdb <路径>`",
+            target_mmdb.display()
+        ));
+    } else {
+        warnings.push(format!(
+            "未探测到合法的 Country.mmdb，请手动放置到 {}（或之后运行 `cnodes init --mmdb <路径>`）",
+            target_mmdb.display()
+        ));
+    }
     Ok(None)
 }
 
@@ -864,5 +1051,170 @@ mod tests {
         let equiv = nested.join("..").join("Country.mmdb");
         assert!(same_existing_file(&file, &equiv));
         assert_eq!(std::fs::read(&file).unwrap(), b"mmdb-bytes");
+    }
+
+    #[test]
+    fn init_detects_standalone_mihomo_config_yaml_without_binding_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mihomo_dir = tmp.path().join("mihomo");
+        std::fs::create_dir_all(&mihomo_dir).unwrap();
+        std::fs::write(
+            mihomo_dir.join("config.yaml"),
+            "external-controller: '127.0.0.1:9090'\nsecret: standalone-secret-123\nmixed-port: 7890\ntun:\n  enable: false\n",
+        )
+        .unwrap();
+
+        let env = ProbeEnv {
+            exe_candidates: vec![],
+            clash_dir_candidates: vec![mihomo_dir.clone()],
+            mmdb_candidates: vec![],
+        };
+
+        let report = run_with_env(
+            &root,
+            None,
+            &InitArgs {
+                dry_run: true,
+                ..Default::default()
+            },
+            &env,
+        )
+        .unwrap();
+        assert_eq!(report.clash_dir.as_deref(), Some(mihomo_dir.as_path()));
+        assert_eq!(report.controller, "http://127.0.0.1:9090");
+        assert!(report.secret_set);
+        assert!(report.runtime.is_none());
+        assert!(report.profile.is_none());
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("独立 mihomo 配置") && !w.contains("standalone-secret-123")));
+
+        let plan = prepare(&root, None, &InitArgs::default(), &env).unwrap();
+        assert_eq!(plan.settings["network"]["proxy"], "http://127.0.0.1:7890");
+        assert_eq!(plan.settings["clash"]["tun"], false);
+        assert_eq!(plan.settings["clash"]["runtime"], "");
+        assert_eq!(plan.settings["clash"]["profile"], "");
+    }
+
+    #[test]
+    fn init_reports_corrupted_existing_mmdb_and_rejects_dir_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        std::fs::create_dir_all(root.join("coretest")).unwrap();
+        let target_mmdb = root.join("coretest/Country.mmdb");
+        std::fs::write(&target_mmdb, b"<html>404 not found</html>").unwrap();
+
+        // 1) 无合法候选时，明确告警已有文件损坏
+        let no_cand = prepare(&root, None, &InitArgs::default(), &ProbeEnv::default()).unwrap();
+        assert!(no_cand.report().mmdb.is_none());
+        assert!(no_cand
+            .report()
+            .warnings
+            .iter()
+            .any(|w| w.contains("格式无效或已损坏")));
+
+        // 2) 存在合法候选时，计划替换并提示
+        let good_mmdb = tmp.path().join("good.mmdb");
+        write_synthetic_mmdb(&good_mmdb);
+        let env = ProbeEnv {
+            mmdb_candidates: vec![good_mmdb.clone()],
+            ..Default::default()
+        };
+        let with_cand = prepare(&root, None, &InitArgs::default(), &env).unwrap();
+        assert_eq!(
+            with_cand.report().mmdb.as_deref(),
+            Some(good_mmdb.as_path())
+        );
+        assert!(with_cand
+            .report()
+            .warnings
+            .iter()
+            .any(|w| w.contains("格式无效或已损坏") && w.contains("替换")));
+
+        // 3) 显式 --mihomo <dir> 与 --mmdb <dir> 均报错指出是目录
+        let some_dir = tmp.path().join("a-dir");
+        std::fs::create_dir_all(&some_dir).unwrap();
+        let exe_err = prepare(
+            &root,
+            None,
+            &InitArgs {
+                mihomo: Some(some_dir.clone()),
+                ..Default::default()
+            },
+            &ProbeEnv::default(),
+        )
+        .err()
+        .expect("目录应被拒绝");
+        assert!(exe_err.to_string().contains("是目录"), "{exe_err}");
+
+        let mmdb_err = prepare(
+            &root,
+            None,
+            &InitArgs {
+                mmdb: Some(some_dir),
+                ..Default::default()
+            },
+            &ProbeEnv::default(),
+        )
+        .err()
+        .expect("目录应被拒绝");
+        assert!(mmdb_err.to_string().contains("是目录"), "{mmdb_err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_prefers_executable_candidate_and_warns_non_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let non_exec = tmp.path().join("mihomo-nonexec");
+        let exec = tmp.path().join("mihomo-exec");
+        std::fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&exec, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prefer = prepare(
+            &root,
+            None,
+            &InitArgs::default(),
+            &ProbeEnv {
+                exe_candidates: vec![non_exec.clone(), exec.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(prefer.report().clash_exe.as_deref(), Some(exec.as_path()));
+        assert!(!prefer
+            .report()
+            .warnings
+            .iter()
+            .any(|w| w.contains("chmod +x")));
+
+        let only_non_exec = prepare(
+            &root,
+            None,
+            &InitArgs::default(),
+            &ProbeEnv {
+                exe_candidates: vec![non_exec.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            only_non_exec.report().clash_exe.as_deref(),
+            Some(non_exec.as_path())
+        );
+        assert!(only_non_exec
+            .report()
+            .warnings
+            .iter()
+            .any(|w| w.contains("chmod +x")));
     }
 }

@@ -637,46 +637,239 @@ pub fn history(cfg: &Config, last: usize) -> Result<()> {
     }
     Ok(())
 }
+fn probe_controller_hint(cfg: &Config) -> Option<String> {
+    match net::controller_request(cfg, "/configs", "GET", None, Some(CONTROLLER_TIMEOUT)) {
+        Ok(resp) => {
+            let status = resp.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                return Some(format!(
+                    "控制器返回 HTTP {}，请核对 config/settings.yaml 中的 clash.secret 是否与客户端一致",
+                    status.as_u16()
+                ));
+            }
+            if !status.is_success() {
+                return Some(format!(
+                    "控制器返回 HTTP {}，请确认 clash.controller 指向外部控制端口（而非代理端口）",
+                    status.as_u16()
+                ));
+            }
+            match resp.text().and_then(|t| {
+                serde_json::from_str::<Value>(&t)
+                    .map(|v| v.is_object())
+                    .map_err(|_| unreachable!())
+            }) {
+                Ok(true) => None,
+                _ => Some(
+                    "控制器响应不是合法 JSON 对象，请确认 clash.controller 指向外部控制端口"
+                        .to_string(),
+                ),
+            }
+        }
+        Err(err)
+            if err
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout) =>
+        {
+            Some("连接控制器超时，请检查 Clash 客户端是否卡顿及本机回环网络".to_string())
+        }
+        Err(err)
+            if err
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_connect) =>
+        {
+            Some(format!(
+                "无法连接控制器 {}，请确认 Clash 客户端已启动且地址/端口正确",
+                net::controller_endpoint(cfg)
+            ))
+        }
+        Err(_) => Some("访问控制器失败，请核对 clash.controller 与 clash.secret 配置".to_string()),
+    }
+}
+
+fn phone_http_hint(cfg: &Config) -> String {
+    let Ok(out) = cfg.path("paths.output", Some("output/shadowrocket")) else {
+        return "paths.output 配置无效，请检查 config/settings.yaml".to_string();
+    };
+    let active = crate::phone_output::active_dir(&out).unwrap_or(out);
+    if !active.join("shadowrocket-sub.txt").is_file() {
+        return "尚未生成手机订阅文件，请先运行 `cnodes maintain` 或 `cnodes build-phone` 后再检查"
+            .to_string();
+    }
+    let port = cfg
+        .get_i64("phone.port", DEFAULT_PHONE_PORT)
+        .clamp(0, i64::from(u16::MAX)) as u16;
+    if !port_open(port) {
+        return format!(
+            "端口 {port} 未监听，请启动 `cnodes serve` / `cnodes daemon`（Windows 计划任务可用 `cnodes ops restart-serve`）"
+        );
+    }
+    "端口已监听但内容或令牌不匹配，请重启订阅服务或检查是否有旧进程占用该端口".to_string()
+}
+
 pub fn doctor(cfg: &Config) -> Result<()> {
     let mut failures = 0;
-    let mut check = |label: &str, ok: bool| {
+    let mut check = |label: &str, ok: bool, hint: Option<String>| {
         log(format!("[{}] {label}", if ok { "OK" } else { "FAIL" }));
         if !ok {
-            failures += 1
+            if let Some(text) = hint {
+                log(format!("  -> 提示：{text}"));
+            }
+            failures += 1;
         }
     };
-    check("配置文件", cfg.source.is_some());
-    check("clash.exe", crate::core::resolve_exe_file(cfg).is_some());
-    for key in ["clash.subscription", "clash.profile", "clash.runtime"] {
-        check(key, cfg.path(key, None)?.is_file());
-    }
     check(
-        "Country.mmdb",
-        cfg.path("paths.coretest", None)?
-            .join("Country.mmdb")
-            .is_file(),
+        "配置文件",
+        cfg.source.is_some(),
+        Some("未加载到配置文件，请先运行 `cnodes init` 或通过 `--config <路径>` 指定".to_string()),
     );
-    check("控制器", clash_summary(cfg).is_ok());
-    for key in ["temp_core.port", "temp_core.mixed_port"] {
+    let exe_status = crate::core::inspect_exe(cfg);
+    let (exe_ok, exe_hint) = match exe_status {
+        crate::core::ExeStatus::Found(_) => (true, None),
+        crate::core::ExeStatus::MissingConfig => (
+            false,
+            Some(
+                "clash.exe 为空，请在 settings.yaml 中配置或重跑 `cnodes init --mihomo <路径>`"
+                    .to_string(),
+            ),
+        ),
+        crate::core::ExeStatus::IsDirectory(p) => (
+            false,
+            Some(format!(
+                "clash.exe 指向目录而非可执行文件（{}），请改为 mihomo / verge-mihomo 文件路径",
+                p.display()
+            )),
+        ),
+        crate::core::ExeStatus::NotExecutable(p) => (
+            false,
+            Some(format!(
+                "内核文件缺少可执行权限，请执行：chmod +x \"{}\"",
+                p.display()
+            )),
+        ),
+        crate::core::ExeStatus::NotFound(p) => (
+            false,
+            Some(format!(
+                "未找到内核文件（{}），请检查 clash.exe 路径或加入 PATH",
+                p.display()
+            )),
+        ),
+    };
+    check("clash.exe", exe_ok, exe_hint);
+
+    for key in ["clash.subscription", "clash.profile", "clash.runtime"] {
+        let raw = cfg.get_str(key, "");
+        if raw.trim().is_empty() {
+            let extra = if key == "clash.profile" {
+                "（仅影响电脑端 --apply 下发；若使用远程订阅，请在 Clash Verge 新建 Local Profile 后填入）"
+            } else {
+                "（请运行 `cnodes init` 或在 config/settings.yaml 中手动填写）"
+            };
+            check(key, false, Some(format!("{key} 未配置{extra}")));
+            continue;
+        }
+        let path = cfg.path(key, None)?;
         check(
             key,
-            std::net::TcpListener::bind(("127.0.0.1", cfg.get_i64(key, 0) as u16)).is_ok(),
-        )
+            path.is_file(),
+            Some(format!(
+                "文件不存在：{}，请核对路径或客户端配置",
+                path.display()
+            )),
+        );
     }
-    check("手机订阅 HTTP 内容", phone_http(cfg).unwrap_or(false));
+
+    let mmdb_path = cfg.path("paths.coretest", None)?.join("Country.mmdb");
+    let (mmdb_ok, mmdb_hint) = if !mmdb_path.exists() {
+        (
+            false,
+            Some(format!(
+                "未找到 {}，请放置合法 MaxMind Country.mmdb 或运行 `cnodes init --mmdb <路径>`",
+                mmdb_path.display()
+            )),
+        )
+    } else if !mmdb_path.is_file() {
+        (
+            false,
+            Some(format!(
+                "{} 不是普通文件，请替换为 Country.mmdb 文件",
+                mmdb_path.display()
+            )),
+        )
+    } else if crate::mmdb::CountryDb::open(&mmdb_path).is_err() {
+        (
+            false,
+            Some(format!(
+                "{} 格式无效或已损坏（可能为空文件或下载失败的网页），请替换后重试",
+                mmdb_path.display()
+            )),
+        )
+    } else {
+        (true, None)
+    };
+    check("Country.mmdb", mmdb_ok, mmdb_hint);
+
+    let ctrl_hint = probe_controller_hint(cfg);
+    check("控制器", ctrl_hint.is_none(), ctrl_hint);
+
+    for key in ["temp_core.port", "temp_core.mixed_port"] {
+        let port = cfg.get_i64(key, 0) as u16;
+        check(
+            key,
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            Some(format!(
+                "本机端口 {port} 已被占用或无权限绑定，请关闭占用进程或修改 {key}"
+            )),
+        );
+    }
+
+    let phone_ok = phone_http(cfg).unwrap_or(false);
+    check(
+        "手机订阅 HTTP 内容",
+        phone_ok,
+        (!phone_ok).then(|| phone_http_hint(cfg)),
+    );
+
+    let tun_pending = cfg
+        .path("paths.data", None)?
+        .join("tun-recovery.json")
+        .exists();
     check(
         "无待恢复 TUN",
-        !cfg.path("paths.data", None)?
-            .join("tun-recovery.json")
-            .exists(),
+        !tun_pending,
+        Some("存在 tun-recovery.json，请先停止调度/守护并确认 Clash 客户端运行后执行 `cnodes recover`".to_string()),
     );
+
+    let sources_path = cfg.root.join("config/sources.txt");
     check(
         "订阅源清单",
-        !crate::sources::load_sources(&cfg.root.join("config/sources.txt")).is_empty(),
+        !crate::sources::load_sources(&sources_path).is_empty(),
+        Some(format!(
+            "{} 不存在或无有效订阅源行，请检查源清单格式",
+            sources_path.display()
+        )),
     );
-    check("无待恢复电脑事务", !crate::build_pc::pending(cfg)?);
+
+    let (tx_ok, tx_hint) = match crate::build_pc::pending_state(cfg)? {
+        crate::build_pc::PendingApplyState::Clean => (true, None),
+        crate::build_pc::PendingApplyState::Pending(n) => (
+            false,
+            Some(format!(
+                "存在 {n} 笔待恢复电脑下发事务（apply-journal.json），请先停止调度/守护并执行 `cnodes recover`（勿手动删除备份）"
+            )),
+        ),
+        crate::build_pc::PendingApplyState::Corrupted(detail) => (
+            false,
+            Some(format!(
+                "发现损坏的 apply-journal.json：{detail}（请勿删除备份目录，停止调度并按 docs/RUNBOOK.md#下发与回滚 手工核对）"
+            )),
+        ),
+    };
+    check("无待恢复电脑事务", tx_ok, tx_hint);
+
     if failures > 0 {
-        bail!("有 {failures} 项未通过，请核对配置、服务和恢复记录")
+        bail!("有 {failures} 项未通过，请按上方提示修复后重跑 cnodes doctor（脱敏排查可运行 cnodes diagnose）")
     }
     Ok(())
 }

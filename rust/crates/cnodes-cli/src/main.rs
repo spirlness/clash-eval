@@ -581,7 +581,24 @@ fn cmd_recover(json: bool, config: Option<&std::path::Path>) -> ExitCode {
         }
     };
     let outcome = (|| -> anyhow::Result<()> {
-        cnodes_core::tun::recover_pending(&cfg)?;
+        if let Err(tun_err) = cnodes_core::tun::recover_pending(&cfg) {
+            if let Ok(state) = cnodes_core::build_pc::pending_state(&cfg) {
+                match state {
+                    cnodes_core::build_pc::PendingApplyState::Clean => {}
+                    cnodes_core::build_pc::PendingApplyState::Pending(n) => {
+                        return Err(tun_err.context(format!(
+                            "另检测到 {n} 笔未完结的电脑下发事务，解决 TUN 恢复后请再次运行 cnodes recover"
+                        )));
+                    }
+                    cnodes_core::build_pc::PendingApplyState::Corrupted(_) => {
+                        return Err(tun_err.context(
+                            "另检测到损坏的电脑下发事务清单（apply-journal.json），请勿删除备份目录并按 docs/RUNBOOK.md 人工核查",
+                        ));
+                    }
+                }
+            }
+            return Err(tun_err);
+        }
         cnodes_core::build_pc::recover_pending(&cfg)?;
         Ok(())
     })();
@@ -616,6 +633,9 @@ fn cmd_recover(json: bool, config: Option<&std::path::Path>) -> ExitCode {
                 );
             } else {
                 eprintln!("ERROR: 恢复未完成: {err:#}");
+                eprintln!(
+                    "建议：先停止计划任务/守护进程，保留备份与恢复记录不要手动删除；按上述原因核对 Clash 控制器或原配置后重试 cnodes recover，详见 docs/RUNBOOK.md#下发与回滚"
+                );
             }
             ExitCode::from(10)
         }
@@ -718,12 +738,12 @@ fn cmd_maintain_plan(
         .or_else(|| std::env::var_os("CNODES_CONFIG").map(PathBuf::from))
         .unwrap_or_else(|| root.join("config/settings.yaml"));
     let (publish_target, throughput) = options;
-    let settings = match config_mod::load_strict_v2(Some(&cfg_path)).and_then(|c| {
-        maintenance_mode(mode)
-            .configure(&c, throughput, bypass)?
-            .settings()
+    let (cfg, settings) = match config_mod::load_strict_v2(Some(&cfg_path)).and_then(|c| {
+        let configured = maintenance_mode(mode).configure(&c, throughput, bypass)?;
+        let s = configured.settings()?;
+        Ok((configured, s))
     }) {
-        Ok(s) => s,
+        Ok(pair) => pair,
         Err(err) => {
             let result =
                 CommandResult::failure("maintain", "config_error", "plan", false, &err.to_string());
@@ -735,22 +755,43 @@ fn cmd_maintain_plan(
             return ExitCode::from(result.exit_code());
         }
     };
-    let mut conflicts = Vec::new();
+    let mut conflicts: Vec<String> = Vec::new();
     if settings.phone.port == settings.temp_core.port {
-        conflicts.push("phone.port 与 temp_core.port 冲突");
+        conflicts.push("phone.port 与 temp_core.port 冲突".to_string());
     }
     let data_dir = settings.resolve_path(
         &root,
         &cnodes_core::types::expand_vars(&settings.paths.data),
     );
-    if data_dir.join("tun-recovery.json").exists() {
-        conflicts.push("存在未完成的 tun-recovery.json，需先恢复");
+    let tun_pending = data_dir.join("tun-recovery.json").exists();
+    if tun_pending {
+        conflicts.push("存在未完成的 tun-recovery.json，请先执行 cnodes recover".to_string());
+    }
+    match cnodes_core::build_pc::pending_state(&cfg) {
+        Ok(cnodes_core::build_pc::PendingApplyState::Clean) => {}
+        Ok(cnodes_core::build_pc::PendingApplyState::Pending(n)) => {
+            conflicts.push(format!(
+                "存在 {n} 笔未完结的电脑下发事务（apply-journal.json），请先执行 cnodes recover"
+            ));
+        }
+        Ok(cnodes_core::build_pc::PendingApplyState::Corrupted(_)) => {
+            conflicts.push(
+                "存在损坏的 apply-journal.json，请勿删除备份目录，先停止调度并按 docs/RUNBOOK.md 人工核查恢复"
+                    .to_string(),
+            );
+        }
+        Err(_) => {
+            conflicts.push(
+                "无法读取备份目录核实 apply-journal.json 状态，请检查权限后按 docs/RUNBOOK.md 核查"
+                    .to_string(),
+            );
+        }
     }
     let source_file = sources
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("config/sources.txt"));
     if !source_file.is_file() {
-        conflicts.push("源清单不存在");
+        conflicts.push("源清单不存在".to_string());
     }
     let budget = maintenance_mode(mode).scan_budget(settings.scan.max_profiles);
     let payload = serde_json::json!({
@@ -769,7 +810,7 @@ fn cmd_maintain_plan(
         "stages": ["recover","prepare", "fetch", "pool","candidates", "scan", "verify", "phone","pc"],
         "writes_pc": publish_target=="both","publishes_phone":publish_target!="none",
         "changes_tun_possible": true,
-        "tun_recovery_pending": data_dir.join("tun-recovery.json").exists(),
+        "tun_recovery_pending": tun_pending,
         "conflicts": conflicts,
     });
     let result = CommandResult::ok("maintain", payload);
@@ -779,8 +820,11 @@ fn cmd_maintain_plan(
         println!(
             "模式: {mode}，发布目标: {publish_target}，扫描预算: {}，冲突: {}",
             budget,
-            result.data["conflicts"].as_array().map_or(0, Vec::len)
+            conflicts.len()
         );
+        for conflict in &conflicts {
+            println!("- {conflict}");
+        }
     }
     ExitCode::SUCCESS
 }

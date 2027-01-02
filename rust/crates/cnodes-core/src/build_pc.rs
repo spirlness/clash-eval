@@ -64,21 +64,63 @@ fn recover_inner(cfg: &Config) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) fn pending(cfg: &Config) -> Result<bool> {
+/// 电脑端下发事务的只读检查结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingApplyState {
+    Clean,
+    Pending(usize),
+    Corrupted(String),
+}
+
+pub fn pending_state(cfg: &Config) -> Result<PendingApplyState> {
+    let mut pending_count = 0usize;
+    let mut first_corrupted: Option<String> = None;
     for parent in backup_parents(cfg)? {
         if !parent.try_exists()? {
             continue;
         }
-        for entry in std::fs::read_dir(parent)? {
-            let journal = entry?.path().join(transaction::JOURNAL_NAME);
-            if journal.try_exists()?
-                && crate::util::read_json(&journal, Value::Null)?["state"] == "pending"
-            {
-                return Ok(true);
+        for entry in std::fs::read_dir(&parent)? {
+            let entry = entry?;
+            let path = entry.path();
+            let journal = path.join(transaction::JOURNAL_NAME);
+            if !journal.try_exists()? {
+                continue;
+            }
+            let dir_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown");
+            match crate::util::read_json(&journal, Value::Null) {
+                Ok(doc) => match doc["state"].as_str() {
+                    Some("committed" | "restored") => {}
+                    Some("pending") => pending_count += 1,
+                    _ => {
+                        if first_corrupted.is_none() {
+                            first_corrupted = Some(format!("{dir_name}（状态字段缺失或无效）"));
+                        }
+                    }
+                },
+                Err(_) => {
+                    if first_corrupted.is_none() {
+                        first_corrupted = Some(format!("{dir_name}（JSON 读取或解析失败）"));
+                    }
+                }
             }
         }
     }
-    Ok(false)
+    if let Some(detail) = first_corrupted {
+        Ok(PendingApplyState::Corrupted(detail))
+    } else if pending_count > 0 {
+        Ok(PendingApplyState::Pending(pending_count))
+    } else {
+        Ok(PendingApplyState::Clean)
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn pending(cfg: &Config) -> Result<bool> {
+    Ok(!matches!(pending_state(cfg)?, PendingApplyState::Clean))
 }
 fn normalize_path_key(path: &Path) -> PathBuf {
     let mut key = path.to_owned();
@@ -106,7 +148,11 @@ fn validate_recovery(
     prior: Option<&ControllerState>,
 ) -> Result<()> {
     if prior.is_some_and(|p| p.endpoint != net::controller_endpoint(cfg)) {
-        bail!("事务属于其他 Clash 控制器，请用原配置恢复");
+        bail!(
+            "事务属于其他 Clash 控制器（记录为 {}，当前配置为 {}），请用原配置执行 `cnodes --config <原配置> recover`",
+            prior.map(|p| p.endpoint.as_str()).unwrap_or("unknown"),
+            net::controller_endpoint(cfg)
+        );
     }
     let mut expected = std::collections::BTreeSet::new();
     for key in ["clash.subscription", "clash.profile", "clash.runtime"] {
@@ -124,7 +170,7 @@ fn validate_recovery(
             .iter()
             .any(|f| !expected.remove(&normalize_path_key(&f.target)))
     {
-        bail!("事务目标与当前配置不一致，请用原配置恢复");
+        bail!("事务目标与当前配置不一致，请勿修改 clash.subscription/profile/runtime，改用原配置执行 `cnodes --config <原配置> recover`");
     }
     if !cfg.get_str("clash.runtime", "").trim().is_empty() {
         let f = runtime_backup(cfg, files)?;
@@ -183,7 +229,11 @@ fn reload_recovered_runtime(
 ) -> Result<()> {
     if let Some(prior) = prior {
         if prior.endpoint != net::controller_endpoint(cfg) {
-            bail!("事务属于其他 Clash 控制器，请用原配置恢复");
+            bail!(
+                "事务属于其他 Clash 控制器（记录为 {}，当前配置为 {}），请用原配置执行 `cnodes --config <原配置> recover`",
+                prior.endpoint,
+                net::controller_endpoint(cfg)
+            );
         }
     } else if cfg.get_str("clash.runtime", "").trim().is_empty() {
         // Legacy file-only transactions may not include a runtime.

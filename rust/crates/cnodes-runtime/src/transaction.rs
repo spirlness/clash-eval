@@ -288,7 +288,10 @@ fn restore_journal(
                 .get("sha256")
                 .is_some_and(|saved| saved.as_str() != Some(&digest))
             {
-                bail!("备份内容校验失败：{}", backup.display());
+                bail!(
+                    "备份内容校验失败：{}（请保留备份目录勿删除，按 docs/RUNBOOK.md#下发与回滚 手工核对原配置）",
+                    backup.display()
+                );
             }
         } else if entry.get("sha256").is_some() || backup.try_exists()? {
             bail!("备份存在状态与清单不一致");
@@ -313,8 +316,12 @@ fn restore_and_retire(
     on_restored: &mut RestoreController<'_>,
 ) -> Result<()> {
     restore_files(files).with_context(|| format!("恢复未完成下发失败：{}", path.display()))?;
-    on_restored(files, controller)
-        .with_context(|| format!("文件已恢复，但控制器重载失败：{}", path.display()))?;
+    on_restored(files, controller).with_context(|| {
+        format!(
+            "文件已恢复，但控制器重载失败：{}（请启动或检查 Clash 控制器后重新运行 `cnodes recover` 完成清理）",
+            path.display()
+        )
+    })?;
     write_journal(path, "restored", files, controller)
 }
 
