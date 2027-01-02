@@ -141,6 +141,54 @@ impl DelayDispatcher<'_> {
     }
 }
 
+/// 为单个分片构建派发顺序（各组内部保持逆序：慢节点先发、快节点收尾）：
+/// 1. `recent_verified` 节点最先派发，避免可能触发 2 轮 `retry_recent` 的重型任务落入队尾；
+/// 2. 非 `recent` 的 UDP 节点均匀穿插在 TCP 前 75% 区间，防止黑洞 UDP 扎堆队头或拖慢队尾；
+/// 3. 全 TCP 或全 UDP 且无 `recent` 时退化为严格逆序，保持确定性与既有夹具兼容。
+fn build_shard_dispatch_order(
+    core_nodes: &[Node],
+    shard_indices: &[usize],
+    recent: &RecentVerified,
+) -> Vec<usize> {
+    let mut recent_group = Vec::new();
+    let mut tcp_group = Vec::new();
+    let mut udp_group = Vec::new();
+    for &idx in shard_indices.iter().rev() {
+        let node = &core_nodes[idx];
+        if !recent.identities.is_empty() && recent.matches(&cache_key(node), node) {
+            recent_group.push(idx);
+        } else if is_udp(node) {
+            udp_group.push(idx);
+        } else {
+            tcp_group.push(idx);
+        }
+    }
+    let mut order = Vec::with_capacity(shard_indices.len());
+    order.extend(recent_group);
+    if tcp_group.is_empty() {
+        order.extend(udp_group);
+    } else if udp_group.is_empty() {
+        order.extend(tcp_group);
+    } else {
+        let front_len = (tcp_group.len() * 3).div_ceil(4).max(1);
+        let tail = tcp_group.split_off(front_len.min(tcp_group.len()));
+        let stride = (tcp_group.len() / udp_group.len()).max(1);
+        let mut udp_iter = udp_group.into_iter();
+        for (pos, tcp_idx) in tcp_group.into_iter().enumerate() {
+            order.push(tcp_idx);
+            if (pos + 1) % stride == 0 {
+                if let Some(udp_idx) = udp_iter.next() {
+                    order.push(udp_idx);
+                }
+            }
+        }
+        order.extend(udp_iter);
+        order.extend(tail);
+    }
+    debug_assert_eq!(order.len(), shard_indices.len());
+    order
+}
+
 pub(super) fn measure(
     cfg: &Config,
     run: &Run,
@@ -160,7 +208,7 @@ pub(super) fn measure(
 
     let active = AtomicUsize::new(0);
     let peak = AtomicUsize::new(0);
-    let (left, right) = interleave_split(&core_nodes);
+    let (_left, right) = interleave_split(&core_nodes);
     let lease = if handshake_workers >= 2
         && split_for_dual_core(core_nodes.len(), concurrency.scan.exit_workers).is_some()
     {
@@ -183,6 +231,20 @@ pub(super) fn measure(
         .as_ref()
         .map(|_| core_guard.get(1).map(|s| s.as_ref().unwrap().control()))
         .transpose()?;
+    let dispatch: [Vec<usize>; 2] = if secondary.is_none() {
+        let all: Vec<usize> = (0..core_nodes.len()).collect();
+        [
+            build_shard_dispatch_order(&core_nodes, &all, recent),
+            Vec::new(),
+        ]
+    } else {
+        let even: Vec<usize> = (0..core_nodes.len()).step_by(2).collect();
+        let odd: Vec<usize> = (1..core_nodes.len()).step_by(2).collect();
+        [
+            build_shard_dispatch_order(&core_nodes, &even, recent),
+            build_shard_dispatch_order(&core_nodes, &odd, recent),
+        ]
+    };
     let dispatcher = DelayDispatcher {
         primary: &primary,
         secondary: secondary.as_ref(),
@@ -190,8 +252,8 @@ pub(super) fn measure(
         tun,
         delay_timeout,
     };
-    // Reverse dispatch per shard. An idle worker may take a completed node for
-    // refinement, never creating a second pool on top of the handshake budget.
+    // Reverse dispatch per shard with recent_verified prioritized and UDP interleaved.
+    // An idle worker may take a completed node for refinement, never creating a second pool.
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(effective_workers)
         .build()?;
@@ -211,25 +273,13 @@ pub(super) fn measure(
     let overlap = AtomicUsize::new(0);
     let work = |worker: usize| -> Result<()> {
         let shard = usize::from(secondary.is_some() && worker % 2 == 1);
-        let len = if secondary.is_none() {
-            core_nodes.len()
-        } else if shard == 0 {
-            left.len()
-        } else {
-            right.len()
-        };
         loop {
             if refine_state.lock().unwrap_or_else(|e| e.into_inner()).stop {
                 return Ok(());
             }
             let offset = next[shard].fetch_add(1, Ordering::Relaxed);
-            if offset >= len {
+            let Some(&index) = dispatch[shard].get(offset) else {
                 break;
-            }
-            let index = if secondary.is_none() {
-                len - 1 - offset
-            } else {
-                2 * (len - 1 - offset) + shard
             };
             let node = &core_nodes[index];
             let name = node_name(node);
@@ -475,6 +525,58 @@ mod tests {
         assert_eq!(
             order,
             vec![(900, 1, 1), (900, 5, 1), (450, 0, 0), (120, 2, 0)]
+        );
+    }
+
+    #[test]
+    fn dispatch_order_prioritizes_recent_interleaves_udp_and_preserves_all_indices() {
+        let tcp = |i: usize| -> Node {
+            json!({"name": format!("t{i}"), "type": "vless", "server": format!("t{i}.example"), "port": 443})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        let udp = |i: usize| -> Node {
+            json!({"name": format!("u{i}"), "type": "hysteria2", "server": format!("u{i}.example"), "port": 443})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        let mut nodes: Vec<Node> = (0..16).map(tcp).collect();
+        nodes.extend((0..4).map(udp));
+        let recent = RecentVerified::from_nodes([&nodes[1], &nodes[18]]);
+        let all: Vec<usize> = (0..nodes.len()).collect();
+
+        let order = build_shard_dispatch_order(&nodes, &all, &recent);
+        assert_eq!(order.len(), nodes.len());
+        // 1) recent_verified 节点必须排在最前面（且逆序）。
+        assert_eq!(&order[..2], &[18, 1]);
+        // 2) 非 recent 的 UDP（19, 17, 16）不应堆在队头，也不落在最后 25% 尾部。
+        let non_recent = &order[2..];
+        assert!(
+            !is_udp(&nodes[non_recent[0]]),
+            "非 recent 首个节点应为慢 TCP"
+        );
+        let tail_start = non_recent.len() - 3;
+        assert!(
+            non_recent[tail_start..].iter().all(|&i| !is_udp(&nodes[i])),
+            "末尾 25% 应留给快速 TCP 收尾：{non_recent:?}"
+        );
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, all);
+
+        // 3) 全 TCP 与全 UDP（无 recent）均退化为严格逆序。
+        let empty_recent = RecentVerified::default();
+        let tcp_only: Vec<usize> = (0..5).collect();
+        assert_eq!(
+            build_shard_dispatch_order(&nodes, &tcp_only, &empty_recent),
+            vec![4, 3, 2, 1, 0]
+        );
+        let udp_only: Vec<usize> = (16..20).collect();
+        assert_eq!(
+            build_shard_dispatch_order(&nodes, &udp_only, &empty_recent),
+            vec![19, 18, 17, 16]
         );
     }
 }

@@ -3,6 +3,9 @@ use super::*;
 const CF_TRACE_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 const IPAPI_EXIT_URL: &str = "http://ip-api.com/json/?fields=countryCode,city,query,isp";
 const MAX_EXIT_RESPONSE_BYTES: u64 = 16 * 1024;
+const CF_TRACE_TIMEOUT: Duration = Duration::from_secs(6);
+const IPAPI_TIMEOUT: Duration = Duration::from_secs(5);
+const IPAPI_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 struct ExitInfo {
     exit: Value,
@@ -49,7 +52,7 @@ fn probe_exit(
         client,
         CF_TRACE_URL,
         IPAPI_EXIT_URL,
-        Duration::from_millis(800),
+        IPAPI_RETRY_DELAY,
         cancelled,
     )
 }
@@ -63,7 +66,7 @@ fn probe_exit_with_urls(
 ) -> Result<ExitInfo> {
     // 保留 send() 立即失败：代理 CONNECT 报错（含回放夹具 502）不回退 ip-api，
     // 避免破坏 replay.cjs 的请求数契约并防止死节点额外等待。
-    let resp = client.get(cf_url).timeout(Duration::from_secs(10)).send()?;
+    let resp = client.get(cf_url).timeout(CF_TRACE_TIMEOUT).send()?;
     if resp.status().is_success() {
         if let Ok(text) = read_limited_text(resp) {
             let mut loc: Option<String> = None;
@@ -113,7 +116,7 @@ fn ipapi_exit_with_url(
         // 本 workspace 的 reqwest 未启用 json feature，手动限长读取并解析响应文本。
         let parsed = client
             .get(url)
-            .timeout(Duration::from_secs(8))
+            .timeout(IPAPI_TIMEOUT)
             .send()
             .and_then(|resp| resp.error_for_status())
             .map_err(anyhow::Error::from)
