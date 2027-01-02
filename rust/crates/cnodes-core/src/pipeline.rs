@@ -31,13 +31,13 @@ impl Mode {
         let mut settings = cfg.settings()?;
         if throughput {
             settings.fetch.workers = 24;
-            settings.scan.tcp_workers = 256;
-            settings.scan.handshake_workers = 96;
-            settings.scan.refine_workers = 32;
+            settings.scan.tcp_workers = 384;
+            settings.scan.handshake_workers = 128;
+            settings.scan.refine_workers = 48;
             settings.scan.exit_workers = 10;
             settings.scan.exit_concurrency = 32;
             settings.verify.workers = 10;
-            settings.verify.concurrency = 24;
+            settings.verify.concurrency = 32;
             settings.pc.recheck_workers = 16;
         }
         if let Some(value) = bypass {
@@ -266,7 +266,20 @@ fn execute(
     util::log(format!("=== 维护运行 {} ===", run.name()));
 
     if cp.throughput {
-        util::log("高并发调度：下载 24，TCP 256，握手 96，复测 32，出口 10（直连 32），验证 10（直连 24），电脑复核 10");
+        if let Ok(c) = cfg.concurrency() {
+            util::log(format!(
+                "高并发调度：下载 {}，TCP {}，握手 {}，复测 {}，出口 {}（直连 {}），验证 {}（直连 {}），电脑复核 {}",
+                c.fetch.workers,
+                c.scan.tcp_workers,
+                c.scan.handshake_workers,
+                c.scan.refine_workers,
+                c.scan.exit_workers,
+                c.scan.exit_concurrency,
+                c.verify.workers,
+                c.verify.concurrency,
+                c.pc.recheck_workers,
+            ));
+        }
     }
     let mut summary = ops::RunSummary::new(&run, cp.apply);
     summary.preview = cp.preview;
@@ -536,13 +549,13 @@ mod tests {
         crate::config::validate(&tuned).unwrap();
         for (section, key, value) in [
             ("fetch", "workers", 24),
-            ("scan", "tcp_workers", 256),
-            ("scan", "handshake_workers", 96),
-            ("scan", "refine_workers", 32),
+            ("scan", "tcp_workers", 384),
+            ("scan", "handshake_workers", 128),
+            ("scan", "refine_workers", 48),
             ("scan", "exit_workers", 10),
             ("scan", "exit_concurrency", 32),
             ("verify", "workers", 10),
-            ("verify", "concurrency", 24),
+            ("verify", "concurrency", 32),
             ("pc", "recheck_workers", 16),
         ] {
             assert_eq!(tuned.data[section][key], value);

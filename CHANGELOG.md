@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 握手分片派发优先调度 `recent_verified` 节点并均匀穿插 UDP 节点，避免队尾重试悬崖与队头黑洞 UDP 扎堆。
 - 收紧出口探测单次请求超时（Cloudflare `10s → 6s`、`ip-api` `8s → 5s`、重试间隔 `800ms → 500ms`），保持客户端兜底超时不变。
 - `build_pc` 线上复核首轮测得正延迟即短路跳过第 2 轮，单节点复核超时收紧至 `5s`，高并发档 `pc.recheck_workers` 提至 `16`，热加载后改用最短窗口 + 控制器就绪轮询。
+- Windows `effective_tcp_workers` 上限由 `256` 提升至 `384`，`tcp_retries` 并发提至 `64`；`--throughput` 高并发档提升 `scan.tcp_workers`（`384`）、`scan.handshake_workers`（`128`）、`scan.refine_workers`（`48`）与 `verify.concurrency`（`32`，完整复用扫描阶段缓存的 32 个直连客户端），并将高并发启动日志改为动态读取配置。
 
 ## [2.1.0] - 2026-12-28
 

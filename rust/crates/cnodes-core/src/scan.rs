@@ -559,7 +559,7 @@ fn scan_with_tun(
             &retry,
             tcp_timeout,
             dns,
-            tcp_workers.min(32),
+            tcp_workers.min(64),
             &|| {},
             &|| tun.cancelled(),
         ) {

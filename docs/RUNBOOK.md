@@ -480,17 +480,17 @@ doctor 只读检查配置路径、端口、控制器、恢复事务及手机订�
 | 配置 | 高并发模式 |
 | --- | ---: |
 | fetch.workers | 24 |
-| scan.tcp_workers | 256 |
-| scan.handshake_workers | 96 |
-| scan.refine_workers | 32 |
+| scan.tcp_workers | 384 |
+| scan.handshake_workers | 128 |
+| scan.refine_workers | 48 |
 | scan.exit_workers | 10 |
 | scan.exit_concurrency | 32 |
 | verify.workers | 10 |
-| verify.concurrency | 24 |
-| pc.recheck_workers | 10 |
+| verify.concurrency | 32 |
+| pc.recheck_workers | 16 |
 
 使用 `maintain --throughput --preview` 可预览。正常维护会发布手机订阅，另加 `--apply` 才会正式下发电脑。
-Windows 的 TCP 在途上限取配置和 256 中的较小值，低并发配置同样生效。握手并发按两个实例的合计值控制。样本不少于 400 且并发允许时，双实例平分预算，单实例最多分到 96 个名额。辅助实例启动失败时回到单实例配置。扫描指标的 `*_workers_configured` 表示配置值，`tcp_workers` 和 `handshake_workers` 表示有效额度，`handshake_peak` 是实测最忙时同时进行的首轮握手任务数。
+Windows 的 TCP 在途上限取配置和 384 中的较小值，低并发配置同样生效。握手并发按两个实例的合计值控制。样本不少于 400 且并发允许时，双实例平分预算，单实例最多分到 96 个名额。辅助实例启动失败时回到单实例配置。扫描指标的 `*_workers_configured` 表示配置值，`tcp_workers` 和 `handshake_workers` 表示有效额度，`handshake_peak` 是实测最忙时同时进行的首轮握手任务数。
 
 以上并发数覆盖对应本机值，不改变扫描预算、站点规则、探测超时或复核轮数。已有自定义并发限制的机器应先评估内存与带宽。
 多个辅助内核会并行冷启动。单个槽位失败只退役该实例，其余槽位按各自的原始编号接单。下个阶段按存活状态和连接配置检查复用条件，再补齐缺口。
@@ -498,11 +498,11 @@ Windows 的 TCP 在途上限取配置和 256 中的较小值，低并发配置�
 
 ## 完整维护验收
 
-常规日常模式保留 6144 份扫描预算。默认 `temp_core.routing_mode: auto` 下，`scan/exit` 与 `verify` 走单核 `IN-USER` 直连路由（并发数分别由 `scan.exit_concurrency` 默认 24 / `--throughput` 32 与 `verify.concurrency` 默认 16 / `--throughput` 24 控制），`maintain` 中 `verify` 直接复用 `scan` 的主核。需要回退传统多核切 `GLOBAL` 模式时设置 `temp_core.routing_mode: global`，由 `scan.exit_workers` 和 `verify.workers` 分别限制并行内核数，范围为 1 到 12（默认 6，`--throughput` 使用 10）。
+常规日常模式保留 6144 份扫描预算。默认 `temp_core.routing_mode: auto` 下，`scan/exit` 与 `verify` 走单核 `IN-USER` 直连路由（并发数分别由 `scan.exit_concurrency` 默认 24 / `--throughput` 32 与 `verify.concurrency` 默认 16 / `--throughput` 32 控制），`maintain` 中 `verify` 直接复用 `scan` 的主核及缓存客户端。需要回退传统多核切 `GLOBAL` 模式时设置 `temp_core.routing_mode: global`，由 `scan.exit_workers` 和 `verify.workers` 分别限制并行内核数，范围为 1 到 12（默认 6，`--throughput` 使用 10）。
 在 `global` 模式下，单节点只启动一个内核。其余按每五份配置一个内核向上取整，至少两个，再受配置上限约束。
-每个内核独立切换 GLOBAL，同一轮的全部站点请求完成后才能切换。重试有 600 ms 退避。多核（`lanes > 1`）且队列中仍有一批新任务时，重试可延后调度，届时重新切换 GLOBAL 并新建代理连接；单核与尾部任务在原实例上等待。
+每个内核独立切换 GLOBAL，同一轮的全部站点请求完成后才能切换。重试有 600 ms 退避。直连路由下只要队列中仍有未测节点（`min_fresh = 1`），重试即异步延后调度；多核（`lanes > 1`）仍要求队列中至少有一批新任务才延后，届时重新切换 GLOBAL 并新建代理连接；单核与尾部任务在原实例上等待。
 只有必需站点的失败全部属于传输错误时才整组重试。单核路由下，若重试后恰好一个必需站点仍有传输错误，且另有至少两个必需站点状态码正确，等待 600 ms 后再做最后一次整组检查。每次都以最后一轮的完整结果为准。非预期 HTTP 状态码不会触发重试。设置 `verify.retry_transport: false` 会关闭两种重试。
-最近 48 小时验证通过的优先配置在首轮握手失败时有一次重试。出口探测首轮结束后，仅对尚未确认出口的连接复核一次，最多四个内核并发。若首次至少 3 个出口缺失且占该批次三分之一或更多，等待 2 秒并降低到最多两个内核，仍失败的连接再等待 2 秒复查一次，随后停止。每项都必须实测，历史结果不会代替验证。
+最近 48 小时验证通过的优先配置在首轮握手失败时有一次重试。出口探测首轮结束后，仅对尚未确认出口的连接复核一次：直连路由最多 16 路并发（集中失败时 8 路），多核 `global` 模式最多 4 个内核并发（集中失败时 2 个）。若首次至少 3 个出口缺失且占该批次三分之一或更多，等待 2 秒并降到集中失败并发，仍失败的连接再等待 2 秒复查一次，随后停止。每项都必须实测，历史结果不会代替验证。
 新增内核会增加内存消耗，内存受限时可把两个上限调回 2。
 
 发布候选版本之前运行[实网验收](TESTING.md#实网验收)。日常实际维护不足七分钟和固定输入质量一致性必须同时通过。

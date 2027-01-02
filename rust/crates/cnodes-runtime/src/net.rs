@@ -200,7 +200,7 @@ pub fn tcp_probe_timed(node: &Node, timeout: Duration, dns: &DnsCache) -> TcpPro
 }
 
 pub fn effective_tcp_workers(workers: usize, count: usize) -> usize {
-    let cap = if cfg!(windows) { 256 } else { 1024 };
+    let cap = if cfg!(windows) { 384 } else { 1024 };
     workers.clamp(1, cap).min(count)
 }
 #[test]
@@ -209,7 +209,7 @@ fn tcp_budget_honors_user_limit() {
     assert_eq!(effective_tcp_workers(64, 30), 30);
     assert_eq!(
         effective_tcp_workers(1024, 1024),
-        if cfg!(windows) { 256 } else { 1024 }
+        if cfg!(windows) { 384 } else { 1024 }
     );
 }
 
