@@ -41,9 +41,9 @@ const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 /// 内核 `-t` 校验的最大剔除轮数（下发校验 60 次）。
 const FIX_ROUNDS: usize = 60;
 
-/// 单节点复核：每轮 7 秒超时、2 轮取最小正值。
+/// 单节点复核：每轮 5 秒超时、最多 2 轮，首轮正延迟即短路。
 const PRUNE_ROUNDS: usize = 2;
-const PRUNE_TIMEOUT_MS: u64 = 7000;
+const PRUNE_TIMEOUT_MS: u64 = 5000;
 
 /// 开始下发或维护前恢复上次未完成事务，防止部分新配置继续留在线上。
 pub fn recover_pending(cfg: &Config) -> Result<()> {
@@ -387,7 +387,14 @@ fn recheck_node(
         let observation = net::controller_request(cfg, &url, "GET", None, Some(timeout))
             .and_then(|resp| crate::delay::decode(resp).map_err(anyhow::Error::from));
         match observation {
-            Ok(sample) => results.push(sample.ms()),
+            Ok(sample) => {
+                let ms = sample.ms();
+                results.push(ms);
+                if ms > 0 {
+                    // 首轮测得明确正延迟即已证在线存活，不再白跑后续轮次。
+                    break;
+                }
+            }
             Err(err) => {
                 // A healthy config endpoint alone cannot validate a failed probe.
                 net::api(cfg, "/configs", "GET", None, Some(Duration::from_secs(2)))
@@ -673,6 +680,32 @@ fn recheck<T: Send>(
     Ok(results)
 }
 
+/// 热加载后的就绪等待：先睡最短生效窗口，再轮询控制器 `/configs` 直到响应或到达上限。
+fn wait_after_reload(cfg: &Config, min_wait: Duration, max_wait: Duration) {
+    let deadline = std::time::Instant::now() + max_wait;
+    if !min_wait.is_zero() {
+        std::thread::sleep(min_wait.min(max_wait));
+    }
+    loop {
+        if net::api(
+            cfg,
+            "/configs",
+            "GET",
+            None,
+            Some(Duration::from_millis(500)),
+        )
+        .is_ok()
+        {
+            return;
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100).min(left));
+    }
+}
+
 /// 下发主体：首轮写文件并热加载 → 可选的全量复核与二次下发。
 fn apply_online(
     cfg: &Config,
@@ -683,7 +716,7 @@ fn apply_online(
     push: &mut PushHook<'_>,
 ) -> Result<TargetState> {
     let expected = write_and_push(cfg, data, files, true, transaction, push)?;
-    std::thread::sleep(Duration::from_secs(2));
+    wait_after_reload(cfg, Duration::from_millis(400), Duration::from_secs(2));
 
     if !prune {
         return Ok(expected);
@@ -727,7 +760,7 @@ fn apply_online(
     }
 
     let expected = write_and_push(cfg, data, files, false, transaction, push)?;
-    std::thread::sleep(Duration::from_secs(1));
+    wait_after_reload(cfg, Duration::from_millis(250), Duration::from_secs(1));
     Ok(expected)
 }
 
@@ -1357,34 +1390,75 @@ mod tests {
     }
 
     #[test]
-    fn recheck_node_keeps_node_when_first_round_passed_and_second_is_503() {
+    fn recheck_node_short_circuits_after_first_positive_sample() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let cfg = mock_controller_config(server.server_addr().to_ip().unwrap());
+        let delay_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let delay_calls_bg = std::sync::Arc::clone(&delay_calls);
+        let handle = std::thread::spawn(move || {
+            let req = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            delay_calls_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            req.respond(tiny_http::Response::from_string(r#"{"delay":120}"#).with_status_code(200))
+                .unwrap();
+        });
+        let (rounds, best) = recheck_node(&cfg, "P1", 2, 1000).unwrap();
+        assert_eq!(rounds, vec![120]);
+        assert_eq!(best, 120);
+        handle.join().unwrap();
+        assert_eq!(delay_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn recheck_node_retries_second_round_after_negative_first_sample() {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let cfg = mock_controller_config(server.server_addr().to_ip().unwrap());
         let handle = std::thread::spawn(move || {
-            let mut delay_calls = 0usize;
-            for _ in 0..3 {
+            for round in 0..2 {
                 let req = server
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap()
                     .unwrap();
-                let (code, body) = if req.url().starts_with("/configs") {
-                    (200, r#"{"mode":"global","tun":{"enable":true}}"#)
+                let (code, body) = if round == 0 {
+                    (503, r#"{"message":"An error occurred in the delay test"}"#)
                 } else {
-                    delay_calls += 1;
-                    if delay_calls == 1 {
-                        (200, r#"{"delay":120}"#)
-                    } else {
-                        (503, "")
-                    }
+                    (200, r#"{"delay":180}"#)
                 };
                 req.respond(tiny_http::Response::from_string(body).with_status_code(code))
                     .unwrap();
             }
         });
         let (rounds, best) = recheck_node(&cfg, "P1", 2, 1000).unwrap();
-        assert_eq!(rounds, vec![120]);
-        assert_eq!(best, 120);
+        assert_eq!(rounds, vec![-1, 180]);
+        assert_eq!(best, 180);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn wait_after_reload_returns_promptly_once_controller_responds() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let cfg = mock_controller_config(server.server_addr().to_ip().unwrap());
+        let handle = std::thread::spawn(move || {
+            let req = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            req.respond(
+                tiny_http::Response::from_string(r#"{"mode":"global","tun":{"enable":true}}"#)
+                    .with_status_code(200),
+            )
+            .unwrap();
+        });
+        let started = std::time::Instant::now();
+        wait_after_reload(&cfg, Duration::from_millis(50), Duration::from_secs(2));
+        let elapsed = started.elapsed();
+        handle.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "等待耗时过长：{elapsed:?}"
+        );
     }
 
     #[test]

@@ -38,7 +38,7 @@ impl Mode {
             settings.scan.exit_concurrency = 32;
             settings.verify.workers = 10;
             settings.verify.concurrency = 24;
-            settings.pc.recheck_workers = 10;
+            settings.pc.recheck_workers = 16;
         }
         if let Some(value) = bypass {
             settings.network.bypass_mode =
@@ -543,7 +543,7 @@ mod tests {
             ("scan", "exit_concurrency", 32),
             ("verify", "workers", 10),
             ("verify", "concurrency", 24),
-            ("pc", "recheck_workers", 10),
+            ("pc", "recheck_workers", 16),
         ] {
             assert_eq!(tuned.data[section][key], value);
             tuned.data[section][key] = cfg.data[section][key].clone();

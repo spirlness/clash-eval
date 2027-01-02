@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `check_interface_dns` 改为最多 16 个唯一域名的轻量化预检并在 TCP 流水线解析过程中实时拦截 Fake-IP，恢复纯 IP 先发与 DNS/TCP 并行重叠。
 - 直连路由模式下将 `exit` 复核并发从 4/2 提升至 16/8，并修复 `verify` 阶段 `ProbeScheduler::defer` 在节点数低于 2 倍并发时几乎恒拒绝延后的问题。
 - `fetch` 的 `outage_guard` 改为流式门控，任意首波健康源完成即刻放行剩余队列，消除首波慢源同步屏障。
+- 握手分片派发优先调度 `recent_verified` 节点并均匀穿插 UDP 节点，避免队尾重试悬崖与队头黑洞 UDP 扎堆。
+- 收紧出口探测单次请求超时（Cloudflare `10s → 6s`、`ip-api` `8s → 5s`、重试间隔 `800ms → 500ms`），保持客户端兜底超时不变。
+- `build_pc` 线上复核首轮测得正延迟即短路跳过第 2 轮，单节点复核超时收紧至 `5s`，高并发档 `pc.recheck_workers` 提至 `16`，热加载后改用最短窗口 + 控制器就绪轮询。
 
 ## [2.1.0] - 2026-12-28
 
