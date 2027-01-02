@@ -140,6 +140,32 @@ if ($tasks.Count -or (Test-Path $maintain.path)) {throw 'pattern-uninstall'}
 $maintain.text = $savedMaintainText
 $maintain.alternate = $savedMaintainAlt
 Invoke-Management install
+# Mixed forward slashes and lowercase Windows drive letter in serve/maintain scripts must be accepted
+# via script_pattern, rewritten cleanly by install, and tampered serve scripts must still be rejected.
+$savedServeText = [IO.File]::ReadAllText($serve.path)
+$savedMaintainInstalled = [IO.File]::ReadAllText($maintain.path)
+$mixedServe = $savedServeText -replace '\\cnodes\.cmd', '/cnodes.cmd'
+$mixedMaintain = $savedMaintainInstalled -replace '\\cnodes\.cmd', '/cnodes.cmd'
+[IO.File]::WriteAllText($serve.path, $mixedServe)
+[IO.File]::WriteAllText($maintain.path, $mixedMaintain)
+if ((Invoke-Management restart) -ne 'started') {throw 'mixed-slash-restart'}
+Invoke-Management install
+if ([IO.File]::ReadAllText($serve.path) -cne $savedServeText) {throw 'serve-mixed-slash-not-normalized'}
+if ([IO.File]::ReadAllText($maintain.path) -cne $savedMaintainInstalled) {throw 'maintain-mixed-slash-not-normalized'}
+if ($spec.root -match '^[A-Za-z]:\\') {
+    $lowerDriveServe = [regex]::Replace($savedServeText, '(?<=["=])([A-Z]):\\', { param($m) $m.Groups[1].Value.ToLowerInvariant() + ':\' })
+    $lowerDriveMaintain = [regex]::Replace($savedMaintainInstalled, '(?<=["=])([A-Z]):\\', { param($m) $m.Groups[1].Value.ToLowerInvariant() + ':\' })
+    [IO.File]::WriteAllText($serve.path, $lowerDriveServe)
+    [IO.File]::WriteAllText($maintain.path, $lowerDriveMaintain)
+    if ((Invoke-Management restart) -ne 'started') {throw 'lowercase-drive-restart'}
+    Invoke-Management uninstall
+    if ($tasks.Count -or (Test-Path $serve.path) -or (Test-Path $maintain.path)) {throw 'lowercase-drive-uninstall'}
+    Invoke-Management install
+}
+$tamperedServe = $savedServeText -replace ' serve ', ' serve & calc '
+[IO.File]::WriteAllText($serve.path, $tamperedServe)
+Assert-Failure restart '*serve-task.cmd*'
+[IO.File]::WriteAllText($serve.path, $savedServeText)
 $events.Clear()
 foreach ($ev in $savedEvents) { $events.Add($ev) }
 if (!(Test-Path $spec.vbs_path)) {throw 'missing-vbs'}

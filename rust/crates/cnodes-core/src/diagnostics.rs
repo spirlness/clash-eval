@@ -183,7 +183,7 @@ pub fn run(config: Option<&Path>, json: bool, output: Option<&Path>) -> Result<(
     let path = config
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("CNODES_CONFIG").map(PathBuf::from))
-        .unwrap_or_else(|| root.join("config/settings.yaml"));
+        .unwrap_or_else(|| root.join("config").join("settings.yaml"));
     let r = collect(&root, &path);
     let body = if json {
         serde_json::to_string_pretty(&r)?

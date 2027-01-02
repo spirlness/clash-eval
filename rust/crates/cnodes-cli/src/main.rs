@@ -440,7 +440,7 @@ fn main() -> std::process::ExitCode {
     if let Command::RetireCheck { root: Some(root) } = &command {
         let path = config
             .clone()
-            .unwrap_or_else(|| root.join("config/settings.yaml"));
+            .unwrap_or_else(|| root.join("config").join("settings.yaml"));
         let loaded = if config.is_some() || path.try_exists().unwrap_or(true) {
             config_mod::load(Some(&path))
         } else {
@@ -532,7 +532,7 @@ fn resolve_config_path(config: Option<&std::path::Path>) -> PathBuf {
             let root = std::env::var_os("CNODES_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            root.join("config/settings.yaml")
+            root.join("config").join("settings.yaml")
         })
 }
 
@@ -680,7 +680,7 @@ fn cmd_config(action: &str, apply: bool, config: Option<&std::path::Path>) -> Ex
             let root = std::env::var_os("CNODES_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            root.join("config/settings.yaml")
+            root.join("config").join("settings.yaml")
         });
     match config_mod::load_strict_v2(Some(&path)).and_then(|c| c.settings()) {
         Ok(settings) => {
@@ -736,7 +736,7 @@ fn cmd_maintain_plan(
     let cfg_path = config
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("CNODES_CONFIG").map(PathBuf::from))
-        .unwrap_or_else(|| root.join("config/settings.yaml"));
+        .unwrap_or_else(|| root.join("config").join("settings.yaml"));
     let (publish_target, throughput) = options;
     let (cfg, settings) = match config_mod::load_strict_v2(Some(&cfg_path)).and_then(|c| {
         let configured = maintenance_mode(mode).configure(&c, throughput, bypass)?;

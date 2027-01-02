@@ -57,7 +57,7 @@ pub fn load_strict_v2(path: Option<&Path>) -> Result<Config> {
         .or_else(|| std::env::var_os("CNODES_CONFIG").map(PathBuf::from));
     let chosen = explicit
         .clone()
-        .unwrap_or_else(|| root.join("config/settings.yaml"));
+        .unwrap_or_else(|| root.join("config").join("settings.yaml"));
     if explicit.is_none() && !chosen.try_exists()? {
         return checked(Settings::default(), None, root);
     }

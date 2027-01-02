@@ -183,13 +183,44 @@ fn cmd_escape(path: &Path) -> Result<String> {
     Ok(raw.replace('%', "%%"))
 }
 
+fn is_windows_drive_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+/// 规范化 Windows 盘符路径：盘符字母统一大写，分隔符统一为 `\`；
+/// Linux 绝对路径与相对路径保持原样。
+fn normalize_windows_drive_path(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if !is_windows_drive_prefix(raw) {
+        return path.to_path_buf();
+    }
+    let mut out = String::with_capacity(raw.len());
+    out.push(raw.as_bytes()[0].to_ascii_uppercase() as char);
+    out.push(':');
+    for ch in raw[2..].chars() {
+        if ch == '/' {
+            out.push('\\');
+        } else {
+            out.push(ch);
+        }
+    }
+    PathBuf::from(out)
+}
+
 fn normalize_task_config_path(root: &Path, config: Option<&Path>) -> Option<PathBuf> {
     config.map(|path| {
-        if path.is_absolute() {
-            path.to_path_buf()
+        let abs = if path.is_absolute() {
+            std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
         } else {
             std::path::absolute(path).unwrap_or_else(|_| root.join(path))
-        }
+        };
+        normalize_windows_drive_path(&abs)
     })
 }
 
@@ -201,10 +232,11 @@ fn task_plan(
     config: Option<&Path>,
 ) -> Result<String> {
     let prefix = task_prefix(cfg)?;
-    let dir = cfg.path("paths.data", Some("data"))?.join("ops");
-    let abs_config = normalize_task_config_path(&cfg.root, config);
-    let escaped_root = cmd_escape(&cfg.root)?;
-    let escaped_cmd = cmd_escape(&cfg.root.join("cnodes.cmd"))?;
+    let root = normalize_windows_drive_path(&cfg.root);
+    let dir = normalize_windows_drive_path(&cfg.path("paths.data", Some("data"))?.join("ops"));
+    let abs_config = normalize_task_config_path(&root, config);
+    let escaped_root = cmd_escape(&root)?;
+    let escaped_cmd = cmd_escape(&root.join("cnodes.cmd"))?;
     let escaped_cfg = abs_config.as_deref().map(cmd_escape).transpose()?;
     let mut items = Vec::new();
     for kind in ["serve", "maintain"] {
@@ -231,43 +263,67 @@ fn task_plan(
             ..flags
         };
         let mut legacy_texts = Vec::new();
+        let mut legacy_configs: Vec<Option<&Path>> = Vec::new();
+        if let Some(cfg_abs) = abs_config.as_deref() {
+            legacy_configs.push(Some(cfg_abs));
+            if config != Some(cfg_abs) {
+                legacy_configs.push(config);
+            }
+        } else {
+            legacy_configs.push(None);
+        }
         for flag in [flags.apply, !flags.apply] {
-            let legacy_guard =
-                silent_guard_task_script(&cfg.root, kind, kind == "maintain" && flag, config, &log)
-                    .replace('\n', "\r\n");
-            legacy_texts.push(legacy_guard);
-            // 若旧脚本使用未转义路径或相对 --config，保留在 legacy_texts 中兼容卸载/升级。
-            let legacy_sync = task_script(
-                &cfg.root,
-                kind,
-                MaintainFlags {
-                    apply: kind == "maintain" && flag,
-                    ..MaintainFlags::default()
-                },
-                config,
-                &log,
-            )
-            .replace('\n', "\r\n");
-            if legacy_sync != script(flags) && !legacy_texts.contains(&legacy_sync) {
-                legacy_texts.push(legacy_sync);
+            for legacy_cfg in &legacy_configs {
+                let legacy_guard = silent_guard_task_script(
+                    &root,
+                    kind,
+                    kind == "maintain" && flag,
+                    *legacy_cfg,
+                    &log,
+                )
+                .replace('\n', "\r\n");
+                legacy_texts.push(legacy_guard);
+                // 若旧脚本使用未转义路径或相对 --config，保留在 legacy_texts 中兼容卸载/升级。
+                let legacy_sync = task_script(
+                    &root,
+                    kind,
+                    MaintainFlags {
+                        apply: kind == "maintain" && flag,
+                        ..MaintainFlags::default()
+                    },
+                    *legacy_cfg,
+                    &log,
+                )
+                .replace('\n', "\r\n");
+                if legacy_sync != script(flags) && !legacy_texts.contains(&legacy_sync) {
+                    legacy_texts.push(legacy_sync);
+                }
             }
         }
-        let mut item = serde_json::json!({
+        let script_pattern = if kind == "maintain" {
+            maintain_script_pattern(
+                &escaped_root,
+                &escaped_cmd,
+                escaped_cfg.as_deref(),
+                &escaped_log,
+            )
+        } else {
+            serve_script_pattern(
+                &escaped_root,
+                &escaped_cmd,
+                escaped_cfg.as_deref(),
+                &escaped_log,
+            )
+        };
+        let item = serde_json::json!({
             "name": format!("{prefix}-{kind}"),
             "kind": kind,
             "path": dir.join(format!("{kind}-task.cmd")),
             "text": script(flags),
             "alternate": script(alternate),
             "legacy_texts": legacy_texts,
+            "script_pattern": script_pattern,
         });
-        if kind == "maintain" {
-            item["script_pattern"] = serde_json::Value::String(maintain_script_pattern(
-                &escaped_root,
-                &escaped_cmd,
-                escaped_cfg.as_deref(),
-                &escaped_log,
-            ));
-        }
         items.push(item);
         if mode == "restart" {
             break;
@@ -275,7 +331,7 @@ fn task_plan(
     }
     Ok(serde_json::json!({
         "mode": mode,
-        "root": cfg.root,
+        "root": root,
         "time": times.first().map(String::as_str).unwrap_or(""),
         "times": times,
         "all_task_names": [format!("{prefix}-serve"), format!("{prefix}-maintain")],
@@ -403,12 +459,65 @@ fn format_command_line_raw(
     command_line
 }
 
-fn maintain_script_pattern(root: &str, cmd: &str, config_path: Option<&str>, log: &str) -> String {
-    let mut prefix = format!("\"{cmd}\"");
-    if let Some(config) = config_path {
-        prefix.push_str(&format!(" --config \"{config}\""));
+/// 构造受控路径正则：
+/// - 对 Windows 盘符路径，仅允许盘符单字母大小写差异以及 `/`、`\` 分隔符差异；
+/// - 其余目录名、文件名及 Linux 路径保持严格字面匹配。
+fn windows_path_regex(path: &str) -> String {
+    if !is_windows_drive_prefix(path) {
+        return regex::escape(path);
     }
-    prefix.push_str(" maintain");
+    let drive = path.as_bytes()[0];
+    let upper = drive.to_ascii_uppercase() as char;
+    let lower = drive.to_ascii_lowercase() as char;
+    let mut out = format!("[{upper}{lower}]:");
+    let mut segment = String::new();
+    for ch in path[2..].chars() {
+        if matches!(ch, '\\' | '/') {
+            if !segment.is_empty() {
+                out.push_str(&regex::escape(&segment));
+                segment.clear();
+            }
+            out.push_str(r"[\\/]");
+        } else {
+            segment.push(ch);
+        }
+    }
+    if !segment.is_empty() {
+        out.push_str(&regex::escape(&segment));
+    }
+    out
+}
+
+fn command_prefix_regex(cmd: &str, config_path: Option<&str>, command: &str) -> String {
+    let config_re = config_path
+        .map(|cfg| format!(" --config \"{}\"", windows_path_regex(cfg)))
+        .unwrap_or_default();
+    format!(
+        "\"{}\"{config_re} {}",
+        windows_path_regex(cmd),
+        regex::escape(command)
+    )
+}
+
+fn serve_script_pattern(root: &str, cmd: &str, config_path: Option<&str>, log: &str) -> String {
+    format!(
+        "^@echo off\n\
+         setlocal\n\
+         cd /d \"{root}\"\n\
+         if not exist \"{cmd}\" exit /b 2\n\
+         set \"LOG={log}\"\n\
+         if exist \"%LOG%\" for %%I in \\(\"%LOG%\"\\) do if %%~zI GTR {limit} del \"%LOG%\"\n\
+         call {prefix} >>\"%LOG%\" 2>&1\n\
+         exit /b %ERRORLEVEL%\n$",
+        root = windows_path_regex(root),
+        cmd = windows_path_regex(cmd),
+        log = windows_path_regex(log),
+        prefix = command_prefix_regex(cmd, config_path, "serve"),
+        limit = TASK_LOG_LIMIT,
+    )
+}
+
+fn maintain_script_pattern(root: &str, cmd: &str, config_path: Option<&str>, log: &str) -> String {
     format!(
         "^@echo off\n\
          setlocal\n\
@@ -418,10 +527,10 @@ fn maintain_script_pattern(root: &str, cmd: &str, config_path: Option<&str>, log
          if exist \"%LOG%\" for %%I in \\(\"%LOG%\"\\) do if %%~zI GTR {limit} del \"%LOG%\"\n\
          call {prefix}(?: --throughput| --apply| --bypass (?:disable_tun|off|auto|interface|process|process_rule)| --min-interval-mins [0-9]+)* >>\"%LOG%\" 2>&1\n\
          exit /b %ERRORLEVEL%\n$",
-        root = regex::escape(root),
-        cmd = regex::escape(cmd),
-        log = regex::escape(log),
-        prefix = regex::escape(&prefix),
+        root = windows_path_regex(root),
+        cmd = windows_path_regex(cmd),
+        log = windows_path_regex(log),
+        prefix = command_prefix_regex(cmd, config_path, "maintain"),
         limit = TASK_LOG_LIMIT,
     )
 }
@@ -627,6 +736,170 @@ mod tests {
         assert!(!re.is_match(&valid.replace("--apply", "--apply & calc")));
         assert!(!re.is_match(&valid.replace("--throughput", "--evil")));
         assert!(!re.is_match(&valid.replace("--bypass auto", "--bypass bogus")));
+    }
+
+    #[test]
+    fn normalize_windows_drive_path_uppercases_drive_and_slashes() {
+        assert_eq!(
+            normalize_windows_drive_path(Path::new(
+                r"f:\Documents\clash-eval\config/settings.yaml"
+            )),
+            PathBuf::from(r"F:\Documents\clash-eval\config\settings.yaml")
+        );
+        assert_eq!(
+            normalize_windows_drive_path(Path::new(r"c:/Users/test/config/settings.yaml")),
+            PathBuf::from(r"C:\Users\test\config\settings.yaml")
+        );
+        assert_eq!(
+            normalize_windows_drive_path(Path::new("/tmp/a/b")),
+            PathBuf::from("/tmp/a/b")
+        );
+        assert_eq!(
+            normalize_windows_drive_path(Path::new("config/settings.yaml")),
+            PathBuf::from("config/settings.yaml")
+        );
+    }
+
+    #[test]
+    fn serve_and_maintain_patterns_accept_drive_case_and_mixed_slashes_but_reject_tampering() {
+        let root = r"F:\Documents\clash-eval";
+        let cmd = r"F:\Documents\clash-eval\cnodes.cmd";
+        let cfg = r"F:\Documents\clash-eval\config\settings.yaml";
+        let log_serve = r"F:\Documents\clash-eval\data\ops\serve-task.log";
+        let log_maintain = r"F:\Documents\clash-eval\data\ops\maintain-task.log";
+
+        let serve_re =
+            regex::Regex::new(&serve_script_pattern(root, cmd, Some(cfg), log_serve)).unwrap();
+        let maintain_re =
+            regex::Regex::new(&maintain_script_pattern(root, cmd, Some(cfg), log_maintain))
+                .unwrap();
+
+        let serve_canonical = task_script_escaped(
+            root,
+            cmd,
+            "serve",
+            MaintainFlags::default(),
+            Some(cfg),
+            log_serve,
+        );
+        let maintain_canonical = task_script_escaped(
+            root,
+            cmd,
+            "maintain",
+            MaintainFlags {
+                apply: true,
+                throughput: true,
+                bypass: Some("auto"),
+                min_interval_mins: 60,
+            },
+            Some(cfg),
+            log_maintain,
+        );
+
+        let variants = [
+            (root, cmd, cfg, log_serve, log_maintain),
+            (
+                root,
+                cmd,
+                r"F:\Documents\clash-eval\config/settings.yaml",
+                log_serve,
+                log_maintain,
+            ),
+            (
+                r"f:\Documents\clash-eval",
+                r"f:\Documents\clash-eval\cnodes.cmd",
+                r"f:\Documents\clash-eval\config\settings.yaml",
+                r"f:\Documents\clash-eval\data\ops\serve-task.log",
+                r"f:\Documents\clash-eval\data\ops\maintain-task.log",
+            ),
+            (
+                r"f:\Documents\clash-eval",
+                r"f:\Documents\clash-eval\cnodes.cmd",
+                r"f:\Documents\clash-eval\config/settings.yaml",
+                r"f:\Documents\clash-eval\data\ops\serve-task.log",
+                r"f:\Documents\clash-eval\data\ops\maintain-task.log",
+            ),
+        ];
+
+        for (r, c, f, ls, lm) in variants {
+            let s = task_script_escaped(r, c, "serve", MaintainFlags::default(), Some(f), ls);
+            let m = task_script_escaped(
+                r,
+                c,
+                "maintain",
+                MaintainFlags {
+                    apply: true,
+                    throughput: true,
+                    bypass: Some("auto"),
+                    min_interval_mins: 60,
+                },
+                Some(f),
+                lm,
+            );
+            assert!(serve_re.is_match(&s), "serve 应匹配变体：{s}");
+            assert!(maintain_re.is_match(&m), "maintain 应匹配变体：{m}");
+        }
+
+        // 目录名大小写被改、额外参数、命令注入与未知 flag 均须拒绝。
+        assert!(!serve_re.is_match(&serve_canonical.replace("clash-eval", "Clash-Eval")));
+        assert!(!serve_re.is_match(&serve_canonical.replace(" serve ", " serve --port 1234 ")));
+        assert!(!serve_re.is_match(&serve_canonical.replace(" serve ", " serve & calc ")));
+        assert!(!maintain_re.is_match(&maintain_canonical.replace("clash-eval", "Clash-Eval")));
+        assert!(!maintain_re.is_match(&maintain_canonical.replace("--apply", "--apply & calc")));
+        assert!(!maintain_re.is_match(&maintain_canonical.replace("--throughput", "--evil")));
+    }
+
+    #[test]
+    fn task_plan_normalizes_mixed_slash_config_and_lowercase_drive_root() {
+        let root = PathBuf::from(r"f:\Documents\clash-eval");
+        let cfg_path = PathBuf::from(r"f:\Documents\clash-eval\config/settings.yaml");
+        let cfg = Config::new(crate::runtime_cfg::defaults(), Some(cfg_path.clone()), root);
+        let raw = task_plan(
+            &cfg,
+            "restart",
+            MaintainFlags::default(),
+            &["03:17".into()],
+            Some(&cfg_path),
+        )
+        .unwrap();
+        let plan: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(plan["root"].as_str(), Some(r"F:\Documents\clash-eval"));
+        let serve = &plan["items"][0];
+        let text = serve["text"].as_str().unwrap();
+        assert!(text.contains(r#"cd /d "F:\Documents\clash-eval""#));
+        assert!(text.contains(r#"--config "F:\Documents\clash-eval\config\settings.yaml""#));
+        assert!(!text.contains("config/settings.yaml"));
+        let pattern = serve["script_pattern"]
+            .as_str()
+            .expect("serve 应包含 script_pattern");
+        let re = regex::Regex::new(pattern).unwrap();
+        let norm_text = text.replace("\r\n", "\n");
+        assert!(re.is_match(&norm_text));
+        assert!(re.is_match(&norm_text.replace(r"config\settings.yaml", "config/settings.yaml")));
+        assert!(re.is_match(&norm_text.replace(r"F:\Documents", r"f:\Documents")));
+
+        // 确认 maintain 也包含规范正文与 script_pattern。
+        let raw_install = task_plan(
+            &cfg,
+            "install",
+            MaintainFlags {
+                apply: true,
+                ..MaintainFlags::default()
+            },
+            &["03:17".into()],
+            Some(&cfg_path),
+        )
+        .unwrap();
+        let install_plan: serde_json::Value = serde_json::from_str(&raw_install).unwrap();
+        for item in install_plan["items"].as_array().unwrap() {
+            let item_text = item["text"].as_str().unwrap();
+            assert!(
+                item_text.contains(r#"--config "F:\Documents\clash-eval\config\settings.yaml""#)
+            );
+            assert!(!item_text.contains("config/settings.yaml"));
+            let item_re = regex::Regex::new(item["script_pattern"].as_str().unwrap()).unwrap();
+            assert!(item_re.is_match(&item_text.replace("\r\n", "\n")));
+        }
     }
 
     #[test]
