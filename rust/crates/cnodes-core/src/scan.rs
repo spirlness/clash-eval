@@ -473,14 +473,69 @@ fn scan_with_tun(
         if !recent.slow.is_empty() {
             todo_refs.sort_by_key(|(k, _)| !recent.slow.contains(*k));
         }
-        net::tcp_probe_batch(
+        let check_fake_ip = crate::bypass::active_outbound().is_some();
+        let (first_probes, fake_ip_detected) = net::tcp_probe_batch_with_fake_dns(
             &todo_refs,
             tcp_timeout,
             dns,
             tcp_workers,
+            check_fake_ip,
             &|| progress.tick(),
             &|| tun.cancelled(),
-        )
+        );
+        if fake_ip_detected && crate::bypass::active_outbound().is_some() {
+            let mut sample: Vec<&Node> = {
+                let cache_guard = dns.lock().unwrap_or_else(|e| e.into_inner());
+                let mut seen_hosts = HashSet::new();
+                tcp_c
+                    .iter()
+                    .chain(udp_c)
+                    .filter(|node| {
+                        let Some(host) = nstr(node, "server") else {
+                            return false;
+                        };
+                        cache_guard
+                            .get(host)
+                            .and_then(|v| *v)
+                            .is_some_and(net::is_fake_ip)
+                            && seen_hosts.insert(host.to_ascii_lowercase())
+                    })
+                    .take(16)
+                    .collect()
+            };
+            if sample.is_empty() {
+                let mut seen_hosts = HashSet::new();
+                sample = tcp_c
+                    .iter()
+                    .chain(udp_c)
+                    .filter(|node| {
+                        let Some(host) = nstr(node, "server")
+                            .map(str::trim)
+                            .filter(|h| !h.is_empty())
+                        else {
+                            return false;
+                        };
+                        host.parse::<std::net::IpAddr>().is_err()
+                            && seen_hosts.insert(host.to_ascii_lowercase())
+                    })
+                    .take(16)
+                    .collect();
+            }
+            crate::workers::handle_interface_fake_dns(cfg, tun, &sample, dns)?;
+            let retry_progress = crate::progress::Progress::new("TCP", todo_refs.len());
+            net::tcp_probe_batch_with_fake_dns(
+                &todo_refs,
+                tcp_timeout,
+                dns,
+                tcp_workers,
+                false,
+                &|| retry_progress.tick(),
+                &|| tun.cancelled(),
+            )
+            .0
+        } else {
+            first_probes
+        }
     };
     tun.ensure_active()?;
     let latency = crate::metrics::distribution(

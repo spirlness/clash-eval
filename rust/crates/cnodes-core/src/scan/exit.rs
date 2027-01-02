@@ -329,9 +329,10 @@ pub(super) fn probe_exits(
                 if !cfg.concurrency()?.scan.retry_exit {
                     return Ok(0);
                 }
-                retry_unknown(
+                retry_unknown_with_mode(
                     nodes,
                     workers,
+                    true,
                     || {
                         tun.ensure_active()?;
                         sleep_cancellable(Duration::from_secs(2), &|| tun.cancelled());
@@ -383,9 +384,34 @@ pub(super) fn probe_exits(
     )
 }
 
+fn retry_width(lanes: usize, burst: bool, direct_routing: bool) -> usize {
+    let cap = if direct_routing {
+        if burst {
+            8
+        } else {
+            16
+        }
+    } else if burst {
+        2
+    } else {
+        4
+    };
+    lanes.min(cap)
+}
+
 fn retry_unknown(
     nodes: &mut [Node],
     lanes: usize,
+    wait: impl FnMut() -> Result<()>,
+    pass: impl FnMut(usize, Vec<&mut Node>, &'static str) -> Result<()>,
+) -> Result<usize> {
+    retry_unknown_with_mode(nodes, lanes, false, wait, pass)
+}
+
+fn retry_unknown_with_mode(
+    nodes: &mut [Node],
+    lanes: usize,
+    direct_routing: bool,
     mut wait: impl FnMut() -> Result<()>,
     mut pass: impl FnMut(usize, Vec<&mut Node>, &'static str) -> Result<()>,
 ) -> Result<usize> {
@@ -394,7 +420,7 @@ fn retry_unknown(
         return Ok(0);
     }
     let burst = exit_burst(count, nodes.len());
-    let width = lanes.min(if burst { 2 } else { 4 });
+    let width = retry_width(lanes, burst, direct_routing);
     for round in 0..=usize::from(burst) {
         let mut jobs = nodes
             .iter_mut()
@@ -878,5 +904,15 @@ mod tests {
         target.unblock();
         target_h.join().unwrap();
         assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn direct_retry_width_uses_higher_concurrency_than_global() {
+        assert_eq!(retry_width(32, false, true), 16);
+        assert_eq!(retry_width(32, true, true), 8);
+        assert_eq!(retry_width(4, true, true), 4);
+        assert_eq!(retry_width(32, false, false), 4);
+        assert_eq!(retry_width(32, true, false), 2);
+        assert_eq!(retry_width(1, true, false), 1);
     }
 }

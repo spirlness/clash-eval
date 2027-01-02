@@ -223,6 +223,14 @@ impl ActiveBackend {
         }
     }
 
+    fn defer_min_fresh(&self) -> usize {
+        match self {
+            // 单核 IN-USER 切换零开销，只要队列还有未测节点就立即异步延后重试。
+            Self::Direct { .. } => 1,
+            Self::Global { clients } => clients.len(),
+        }
+    }
+
     fn acquire_client(
         &self,
         index: usize,
@@ -521,7 +529,12 @@ fn verify_selected(
             let mut node = node;
             let (mut res, retried) = if !retried && retry && retryable(&first, &plan.require) {
                 tun.ensure_active()?;
-                match pending.defer((idx, node), RETRY_BACKOFF, lanes) {
+                match pending.defer_with_min_fresh(
+                    (idx, node),
+                    RETRY_BACKOFF,
+                    lanes,
+                    backend.defer_min_fresh(),
+                ) {
                     Ok(()) => {
                         deferred.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         continue;

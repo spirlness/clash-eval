@@ -305,6 +305,50 @@ where
         .num_threads(worker_count)
         .build()
         .context("创建下载线程池失败")?;
+    let fetch_one = |index: usize| -> Option<SourceResult<'_>> {
+        if cancelled() {
+            return None;
+        }
+        let (name, url) = &sources[index];
+        let file = &filenames[index];
+        let start = std::time::Instant::now();
+        let mut row = SourceResult {
+            elapsed_ms: 0,
+            input_index: index + 1,
+            name,
+            file,
+            downloaded_bytes: None,
+            written_bytes: None,
+            error: None,
+            error_kind: None,
+            both_unreachable: false,
+        };
+        let result = fetcher(url, staging.path(), max_download).and_then(|(raw, bytes)| {
+            row.downloaded_bytes = Some(bytes);
+            store_body(
+                raw,
+                bytes,
+                &outdir.join(file),
+                staging.path(),
+                max_decoded,
+                cancelled,
+            )
+        });
+        match result {
+            Ok(bytes) => row.written_bytes = Some(bytes),
+            Err(error) => {
+                if let Some(typed) = error.downcast_ref::<net::FetchError>() {
+                    row.error_kind = Some(typed.kind);
+                    row.both_unreachable = typed.both_unreachable;
+                } else {
+                    row.error_kind = Some(net::FetchErrorKind::Other);
+                }
+                row.error = Some(format!("{error:#}"));
+            }
+        }
+        row.elapsed_ms = start.elapsed().as_millis() as u64;
+        Some(row)
+    };
     let batch = |order: &[usize]| {
         let cursor = std::sync::atomic::AtomicUsize::new(0);
         pool.install(|| {
@@ -321,48 +365,9 @@ where
                         else {
                             break;
                         };
-                        if cancelled() {
+                        let Some(row) = fetch_one(index) else {
                             break;
-                        }
-                        let (name, url) = &sources[index];
-                        let file = &filenames[index];
-                        let start = std::time::Instant::now();
-                        let mut row = SourceResult {
-                            elapsed_ms: 0,
-                            input_index: index + 1,
-                            name,
-                            file,
-                            downloaded_bytes: None,
-                            written_bytes: None,
-                            error: None,
-                            error_kind: None,
-                            both_unreachable: false,
                         };
-                        let result =
-                            fetcher(url, staging.path(), max_download).and_then(|(raw, bytes)| {
-                                row.downloaded_bytes = Some(bytes);
-                                store_body(
-                                    raw,
-                                    bytes,
-                                    &outdir.join(file),
-                                    staging.path(),
-                                    max_decoded,
-                                    cancelled,
-                                )
-                            });
-                        match result {
-                            Ok(bytes) => row.written_bytes = Some(bytes),
-                            Err(error) => {
-                                if let Some(typed) = error.downcast_ref::<net::FetchError>() {
-                                    row.error_kind = Some(typed.kind);
-                                    row.both_unreachable = typed.both_unreachable;
-                                } else {
-                                    row.error_kind = Some(net::FetchErrorKind::Other);
-                                }
-                                row.error = Some(format!("{error:#}"));
-                            }
-                        }
-                        row.elapsed_ms = start.elapsed().as_millis() as u64;
                         local.push(row);
                     }
                     local
@@ -373,6 +378,7 @@ where
     let mut results = Vec::new();
     if cfg.get_bool("fetch.outage_guard", false) && order.len() > worker_count.max(3) + 3 {
         // 首波使用完整并发，跨主机的历史成功源分到首轮与确认轮，无重复下载。
+        // 流式门控：任意首波源非双路径不可达即刻放行剩余队列，避免被首波慢源卡成同步屏障。
         let mut hosts = HashSet::new();
         let trusted: Vec<_> = order
             .iter()
@@ -392,20 +398,138 @@ where
             order.retain(|i| !trusted.contains(i));
             let mut first = trusted[..3].to_vec();
             first.extend(order.drain(..worker_count.saturating_sub(3)));
-            results = batch(&first);
-            let all_down = |rows: &[SourceResult<'_>]| is_outage(rows, |r| r.both_unreachable);
-            if !cancelled() && all_down(&results) {
-                std::thread::sleep(std::time::Duration::from_millis(150));
-                results.extend(batch(&trusted[3..]));
-                if all_down(&results) {
-                    order.clear();
-                }
-            } else {
-                order.extend_from_slice(&trusted[3..]);
+            struct OutageGateState {
+                queue: std::collections::VecDeque<usize>,
+                confirm: Vec<usize>,
+                remaining: Vec<usize>,
+                probe_remaining: usize,
+                gate_open: bool,
+                confirm_phase: bool,
+                cooling_down: bool,
+                abort: bool,
             }
+            let gate = std::sync::Mutex::new(OutageGateState {
+                probe_remaining: first.len(),
+                queue: first.into_iter().collect(),
+                confirm: trusted[3..].to_vec(),
+                remaining: std::mem::take(&mut order),
+                gate_open: false,
+                confirm_phase: false,
+                cooling_down: false,
+                abort: false,
+            });
+            let cvar = std::sync::Condvar::new();
+            results = pool.install(|| {
+                (0..worker_count)
+                    .into_par_iter()
+                    .flat_map_iter(|_| {
+                        let mut local = Vec::new();
+                        loop {
+                            if cancelled() {
+                                cvar.notify_all();
+                                break;
+                            }
+                            let (index, is_probe) = {
+                                let mut state = gate.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if cancelled() || state.abort {
+                                        cvar.notify_all();
+                                        return local;
+                                    }
+                                    if let Some(next) = state.queue.pop_front() {
+                                        let probe = !state.gate_open;
+                                        break (next, probe);
+                                    }
+                                    if state.gate_open || state.cooling_down {
+                                        if state.gate_open {
+                                            return local;
+                                        }
+                                        let (guard, _) = cvar
+                                            .wait_timeout(
+                                                state,
+                                                std::time::Duration::from_millis(25),
+                                            )
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        state = guard;
+                                        continue;
+                                    }
+                                    if state.probe_remaining == 0 {
+                                        if !state.confirm_phase {
+                                            state.confirm_phase = true;
+                                            state.cooling_down = true;
+                                            drop(state);
+                                            let deadline = std::time::Instant::now()
+                                                + std::time::Duration::from_millis(150);
+                                            while std::time::Instant::now() < deadline {
+                                                if cancelled() {
+                                                    cvar.notify_all();
+                                                    return local;
+                                                }
+                                                let left = deadline.saturating_duration_since(
+                                                    std::time::Instant::now(),
+                                                );
+                                                std::thread::sleep(
+                                                    left.min(std::time::Duration::from_millis(25)),
+                                                );
+                                            }
+                                            let mut st =
+                                                gate.lock().unwrap_or_else(|e| e.into_inner());
+                                            st.cooling_down = false;
+                                            if cancelled() || st.gate_open {
+                                                cvar.notify_all();
+                                                state = st;
+                                                continue;
+                                            }
+                                            let confirm = std::mem::take(&mut st.confirm);
+                                            st.probe_remaining = confirm.len();
+                                            st.queue.extend(confirm);
+                                            cvar.notify_all();
+                                            state = st;
+                                            continue;
+                                        }
+                                        state.abort = true;
+                                        cvar.notify_all();
+                                        return local;
+                                    }
+                                    let (guard, _) = cvar
+                                        .wait_timeout(state, std::time::Duration::from_millis(25))
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    state = guard;
+                                }
+                            };
+                            let Some(row) = fetch_one(index) else {
+                                cvar.notify_all();
+                                break;
+                            };
+                            let healthy = !row.both_unreachable;
+                            local.push(row);
+                            if is_probe {
+                                let mut state = gate.lock().unwrap_or_else(|e| e.into_inner());
+                                if state.probe_remaining > 0 {
+                                    state.probe_remaining -= 1;
+                                }
+                                if healthy && !state.gate_open {
+                                    state.gate_open = true;
+                                    let remaining = std::mem::take(&mut state.remaining);
+                                    state.queue.extend(remaining);
+                                    if !state.confirm_phase {
+                                        let confirm = std::mem::take(&mut state.confirm);
+                                        state.queue.extend(confirm);
+                                    }
+                                    cvar.notify_all();
+                                } else if state.probe_remaining == 0 && !state.gate_open {
+                                    cvar.notify_all();
+                                }
+                            }
+                        }
+                        local
+                    })
+                    .collect::<Vec<SourceResult<'_>>>()
+            });
+        } else if !order.is_empty() && !cancelled() {
+            results.extend(batch(&order));
         }
-    }
-    if !order.is_empty() && !cancelled() {
+    } else if !order.is_empty() && !cancelled() {
         results.extend(batch(&order));
     }
     drop(pool);
@@ -1350,5 +1474,63 @@ mod scheduling_tests {
         let ok_row = serde_json::json!({"error": null});
         assert_eq!(index_row_error_kind(&ok_row), None);
         assert!(!row_both_unreachable(&ok_row));
+    }
+
+    #[test]
+    fn outage_guard_streams_remaining_sources_without_waiting_for_slow_first_wave() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cfg = Config::new(crate::config::defaults(), None, temp.path().into());
+        cfg.data["fetch"]["outage_guard"] = true.into();
+        let prev = crate::state::new_run(&cfg, Some("prev"))?;
+        let rows: Vec<_> = (0..12)
+            .map(|i| {
+                serde_json::json!({
+                    "file": format!("s{i}"),
+                    "written_bytes": 100,
+                    "elapsed_ms": if i == 0 { 900 } else { 100 }
+                })
+            })
+            .collect();
+        crate::util::write_json(&prev.file("sources.index.json"), &rows)?;
+        let run = crate::state::new_run(&cfg, None)?;
+        let items: Vec<_> = (0..12)
+            .map(|i| (format!("s{i}"), format!("https://h{i}.invalid/{i}")))
+            .collect();
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let remaining_started = std::sync::atomic::AtomicBool::new(false);
+        let slow_waited = std::sync::atomic::AtomicBool::new(false);
+
+        let stats = fetch_all_with(
+            &cfg,
+            &items,
+            &run.file("sources"),
+            Some(4),
+            &|| false,
+            |url, dir, _| {
+                if url.ends_with("/0") {
+                    slow_waited.store(true, std::sync::atomic::Ordering::SeqCst);
+                    // 等待某个剩余源启动后才放行慢源；若仍是全波同步屏障则会超时失败。
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(3));
+                    assert!(
+                        remaining_started.load(std::sync::atomic::Ordering::SeqCst),
+                        "剩余源应在慢源返回前即已启动下载"
+                    );
+                } else if url.ends_with("/11") || url.ends_with("/10") || url.ends_with("/9") {
+                    remaining_started.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = release_tx.send(());
+                }
+                Ok((tempfile::NamedTempFile::new_in(dir)?, 0))
+            },
+        )?;
+        assert!(slow_waited.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(remaining_started.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(stats.ok, 12);
+        assert_eq!(stats.fail, 0);
+        Ok(())
     }
 }

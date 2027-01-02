@@ -37,9 +37,20 @@ impl<T> ProbeScheduler<T> {
             retry_at: None,
         })
     }
+    #[cfg(test)]
     pub fn defer(&self, item: T, delay: Duration, lanes: usize) -> Result<(), T> {
+        self.defer_with_min_fresh(item, delay, lanes, lanes)
+    }
+    pub fn defer_with_min_fresh(
+        &self,
+        item: T,
+        delay: Duration,
+        lanes: usize,
+        min_fresh: usize,
+    ) -> Result<(), T> {
         let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if lanes <= 1 || q.fresh.len() < lanes || q.delayed.len() >= lanes {
+        let required_fresh = min_fresh.max(1);
+        if lanes <= 1 || q.fresh.len() < required_fresh || q.delayed.len() >= lanes {
             return Err(item);
         }
         q.delayed.push_back(Job {
@@ -80,5 +91,15 @@ mod tests {
         assert!(jobs.next().unwrap().remaining().is_some());
         assert!(jobs.next().is_some());
         assert!(jobs.next().is_none());
+    }
+
+    #[test]
+    fn defer_with_min_fresh_allows_direct_defer_below_lane_count() {
+        let jobs = ProbeScheduler::new(vec![1, 2, 3, 4, 5]);
+        assert_eq!(jobs.defer(99, Duration::from_millis(50), 24), Err(99));
+        assert!(jobs
+            .defer_with_min_fresh(99, Duration::from_millis(50), 24, 1)
+            .is_ok());
+        assert_eq!(jobs.next().unwrap().item, 5);
     }
 }

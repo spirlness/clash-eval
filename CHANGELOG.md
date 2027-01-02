@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - 统一 `config::load_strict_v2`、CLI 与诊断默认配置路径拼接为 `root.join("config").join("settings.yaml")`，避免 Windows 下混入正斜杠 `/`；在 Windows 计划任务脚本生成与校验中规范化盘符大小写与路径分隔符，并为 `serve` / `maintain` 均提供受控 `script_pattern` 匹配，修复 `ops restart-serve` / `ops install` / `ops uninstall` 误报脚本已修改的问题。
 
+### Performance
+
+- `check_interface_dns` 改为最多 16 个唯一域名的轻量化预检并在 TCP 流水线解析过程中实时拦截 Fake-IP，恢复纯 IP 先发与 DNS/TCP 并行重叠。
+- 直连路由模式下将 `exit` 复核并发从 4/2 提升至 16/8，并修复 `verify` 阶段 `ProbeScheduler::defer` 在节点数低于 2 倍并发时几乎恒拒绝延后的问题。
+- `fetch` 的 `outage_guard` 改为流式门控，任意首波健康源完成即刻放行剩余队列，消除首波慢源同步屏障。
+
 ## [2.1.0] - 2026-12-28
 
 - 发布前核对程序、Cargo 与标签版本，检查双平台归档内的文档链接。

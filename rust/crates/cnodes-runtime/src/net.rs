@@ -240,13 +240,32 @@ pub fn tcp_probe_batch<'a>(
     on_done: &(impl Fn() + Sync),
     cancelled: &(impl Fn() -> bool + Sync),
 ) -> Vec<(&'a str, TcpProbe)> {
+    tcp_probe_batch_with_fake_dns(todo, timeout, dns, workers, false, on_done, cancelled).0
+}
+
+/// 批量并发 TCP 探活，可选在解析或命中缓存到 TUN Fake-IP（`198.18.0.0/15`）时立即中止。
+/// 返回 `(探活结果, 是否检测到 Fake-IP)`。
+pub fn tcp_probe_batch_with_fake_dns<'a>(
+    todo: &[(&'a str, &Node)],
+    timeout: Duration,
+    dns: &DnsCache,
+    workers: usize,
+    abort_on_fake_ip: bool,
+    on_done: &(impl Fn() + Sync),
+    cancelled: &(impl Fn() -> bool + Sync),
+) -> (Vec<(&'a str, TcpProbe)>, bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
     if todo.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let outbound = crate::bypass::active_outbound();
+    let fake_ip_found = AtomicBool::new(false);
+    let should_stop = || cancelled() || (abort_on_fake_ip && fake_ip_found.load(Ordering::Relaxed));
     let (resolved, connected) = std::thread::scope(|scope| {
         // 先直发纯 IPv4 与缓存命中端点，再按唯一域名并行查询 DNS，避免慢域名阻塞早期连接预算。
         let (tx, rx) = std::sync::mpsc::channel();
+        let fake_ip_ref = &fake_ip_found;
+        let stop_ref = &should_stop;
         let resolver = scope.spawn(move || {
             let mut resolve_times = vec![Duration::ZERO; todo.len()];
             let mut pending_hosts: std::collections::HashMap<String, Vec<(usize, u16)>> =
@@ -254,7 +273,7 @@ pub fn tcp_probe_batch<'a>(
             let mut uncached_domains: Vec<(usize, String, u16)> = Vec::new();
 
             for (idx, (_, node)) in todo.iter().enumerate() {
-                if cancelled() {
+                if stop_ref() {
                     break;
                 }
                 let host = node
@@ -280,14 +299,21 @@ pub fn tcp_probe_batch<'a>(
                 }
             }
 
-            if !uncached_domains.is_empty() && !cancelled() {
+            if !uncached_domains.is_empty() && !stop_ref() {
                 let cache = dns.lock().ok();
                 for (idx, host, port) in uncached_domains {
-                    if cancelled() {
+                    if stop_ref() {
                         break;
                     }
                     if let Some(cached) = cache.as_ref().and_then(|map| map.get(&host)) {
                         match cached {
+                            Some(ip) if is_fake_ip(*ip) => {
+                                fake_ip_ref.store(true, Ordering::Relaxed);
+                                if abort_on_fake_ip {
+                                    break;
+                                }
+                                on_done();
+                            }
                             Some(ip)
                                 if cnodes_domain::parsing::public_endpoint((*ip).into())
                                     && port != 0 =>
@@ -302,11 +328,11 @@ pub fn tcp_probe_batch<'a>(
                 }
             }
 
-            if !pending_hosts.is_empty() && !cancelled() {
+            if !pending_hosts.is_empty() && !stop_ref() {
                 let unique: Vec<(String, Vec<(usize, u16)>)> = pending_hosts.into_iter().collect();
                 let resolve_threads = workers.clamp(1, 128).min(unique.len());
                 let resolve_one = |(host, ports): &(String, Vec<(usize, u16)>)| {
-                    if cancelled() {
+                    if stop_ref() {
                         return Vec::new();
                     }
                     let started = Instant::now();
@@ -327,8 +353,14 @@ pub fn tcp_probe_batch<'a>(
                         .map(|mut map| *map.entry(host.clone()).or_insert(ip))
                         .unwrap_or(ip);
                     let mut timings = Vec::with_capacity(ports.len());
+                    if resolved_ip.is_some_and(is_fake_ip) {
+                        fake_ip_ref.store(true, Ordering::Relaxed);
+                        if abort_on_fake_ip {
+                            return timings;
+                        }
+                    }
                     for (pos, &(idx, port)) in ports.iter().enumerate() {
-                        if cancelled() {
+                        if stop_ref() {
                             break;
                         }
                         let valid = resolved_ip.filter(|addr| {
@@ -366,11 +398,12 @@ pub fn tcp_probe_batch<'a>(
             workers,
             outbound.as_ref(),
             on_done,
-            cancelled,
+            stop_ref,
         );
         (resolver.join().expect("TCP 解析线程异常"), connections)
     });
-    todo.iter()
+    let results = todo
+        .iter()
         .zip(resolved)
         .zip(connected)
         .map(|(((key, _), resolve_time), (conn, connect_time))| {
@@ -383,7 +416,8 @@ pub fn tcp_probe_batch<'a>(
                 },
             )
         })
-        .collect()
+        .collect();
+    (results, fake_ip_found.load(Ordering::Relaxed))
 }
 
 #[cfg(windows)]
@@ -664,6 +698,11 @@ fn connect_batch(
     out.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 判断 IPv4 地址是否落在 Clash TUN Fake-IP 网段（`198.18.0.0/15`）。
+pub fn is_fake_ip(ip: std::net::Ipv4Addr) -> bool {
+    matches!(ip.octets(), [198, 18 | 19, _, _])
+}
+
 /// 实际节点域名可能被系统 DNS 映射为 TUN Fake-IP，而数字控制目标不会。
 pub fn has_fake_dns(nodes: &[&Node], dns: &DnsCache, workers: usize) -> Result<bool> {
     if nodes.is_empty() {
@@ -673,10 +712,9 @@ pub fn has_fake_dns(nodes: &[&Node], dns: &DnsCache, workers: usize) -> Result<b
         .num_threads(workers.clamp(1, 128).min(nodes.len()))
         .build()?;
     Ok(pool.install(|| {
-        nodes.par_iter().any(|node| {
-            lookup_target(node, dns)
-                .is_some_and(|addr| matches!(addr.ip().octets(), [198, 18 | 19, _, _]))
-        })
+        nodes
+            .par_iter()
+            .any(|node| lookup_target(node, dns).is_some_and(|addr| is_fake_ip(*addr.ip())))
     }))
 }
 
@@ -1871,5 +1909,32 @@ mod tests {
             assert_eq!(agg.both_unreachable, expected_both);
             assert_eq!(agg.message, expected_msg);
         }
+    }
+
+    #[test]
+    fn tcp_probe_batch_with_fake_dns_aborts_and_reports_fake_ip() {
+        let node: Node = serde_json::from_value(serde_json::json!({
+            "server": "fake.example",
+            "port": 443,
+        }))
+        .unwrap();
+        let todo = vec![("fake.example:443", &node)];
+        let dns = DnsCache::default();
+        dns.lock().unwrap().insert(
+            "fake.example".into(),
+            Some(std::net::Ipv4Addr::new(198, 18, 0, 1)),
+        );
+        let (probes, fake_detected) = tcp_probe_batch_with_fake_dns(
+            &todo,
+            Duration::from_millis(200),
+            &dns,
+            4,
+            true,
+            &|| {},
+            &|| false,
+        );
+        assert!(fake_detected);
+        assert_eq!(probes.len(), 1);
+        assert!(probes[0].1.connected.is_none());
     }
 }

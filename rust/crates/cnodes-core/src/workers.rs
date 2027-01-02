@@ -231,24 +231,44 @@ pub(crate) fn with_direct<T>(
     write_window(run, stage, label, tun_started);
     result
 }
-/// 仅在物理网卡模式、启动内核前运行。预检缓存供后续 TCP 探测复用。
-pub(crate) fn check_interface_dns<'a>(
+const INTERFACE_DNS_PRECHECK_LIMIT: usize = 16;
+
+fn collect_precheck_domain_nodes<'a>(
+    nodes: impl Iterator<Item = &'a Node>,
+    limit: usize,
+) -> Vec<&'a Node> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::with_capacity(limit);
+    let mut sample = Vec::with_capacity(limit);
+    for node in nodes {
+        let Some(host) = crate::util::nstr(node, "server")
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        else {
+            continue;
+        };
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            continue;
+        }
+        if seen.insert(host.to_ascii_lowercase()) {
+            sample.push(node);
+            if sample.len() >= limit {
+                break;
+            }
+        }
+    }
+    sample
+}
+
+/// 物理网卡旁路检测到 Fake-IP 时的统一处理：非 `auto` 直接报错，`auto` 回退至关闭 TUN 并用抽样域名复验。
+pub(crate) fn handle_interface_fake_dns(
     cfg: &Config,
     tun: &TunGuard,
-    nodes: impl Iterator<Item = &'a Node>,
+    sample_nodes: &[&Node],
     dns: &net::DnsCache,
 ) -> Result<()> {
-    if crate::bypass::active_outbound().is_none() {
-        return Ok(());
-    }
-    let mut seen = std::collections::HashSet::new();
-    let unique: Vec<_> = nodes
-        .filter(|node| crate::util::nstr(node, "server").is_some_and(|host| seen.insert(host)))
-        .collect();
-    let workers = cfg.concurrency()?.scan.tcp_workers;
-    if !net::has_fake_dns(&unique, dns, workers)? {
-        return Ok(());
-    }
     if crate::bypass::BypassMode::parse(&cfg.get_str("network.bypass_mode", ""))?
         != crate::bypass::BypassMode::Auto
     {
@@ -258,10 +278,33 @@ pub(crate) fn check_interface_dns<'a>(
     crate::bypass::clear_active();
     prepare(cfg, tun)?;
     dns.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    if net::has_fake_dns(&unique, dns, workers)? {
+    let workers = cfg.concurrency()?.scan.tcp_workers;
+    if net::has_fake_dns(sample_nodes, dns, workers)? {
         bail!("关闭 TUN 后仍解析到 Fake-IP，请检查 DNS 缓存");
     }
     Ok(())
+}
+
+/// 仅在物理网卡模式、启动内核前运行。仅抽样少量唯一域名预检 Fake-IP，
+/// 避免同步阻塞全量候选 DNS；剩余域名在 TCP 流水线解析过程中实时拦截 Fake-IP。
+pub(crate) fn check_interface_dns<'a>(
+    cfg: &Config,
+    tun: &TunGuard,
+    nodes: impl Iterator<Item = &'a Node>,
+    dns: &net::DnsCache,
+) -> Result<()> {
+    if crate::bypass::active_outbound().is_none() {
+        return Ok(());
+    }
+    let sample = collect_precheck_domain_nodes(nodes, INTERFACE_DNS_PRECHECK_LIMIT);
+    if sample.is_empty() {
+        return Ok(());
+    }
+    let workers = cfg.concurrency()?.scan.tcp_workers;
+    if !net::has_fake_dns(&sample, dns, workers)? {
+        return Ok(());
+    }
+    handle_interface_fake_dns(cfg, tun, &sample, dns)
 }
 
 fn sleep_while_active(tun: &TunGuard, total: Duration) -> Result<()> {
@@ -400,5 +443,31 @@ mod tests {
             with_direct_session(&cfg, &run, &|| bail!("收到停机信号"), |_, _| Ok(())).unwrap_err();
         assert!(err.to_string().contains("停机信号"), "{err}");
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn check_interface_dns_samples_bounded_domains_and_skips_ip_literals() {
+        use serde_json::json;
+        let mut nodes: Vec<Node> = (0..5)
+            .map(|i| {
+                serde_json::from_value(json!({"server": format!("1.1.1.{i}"), "port": 443}))
+                    .unwrap()
+            })
+            .collect();
+        for i in 0..25 {
+            nodes.push(
+                serde_json::from_value(json!({"server": format!("d{i}.example"), "port": 443}))
+                    .unwrap(),
+            );
+            nodes.push(
+                serde_json::from_value(json!({"server": format!("D{i}.EXAMPLE"), "port": 443}))
+                    .unwrap(),
+            );
+        }
+        let sample = collect_precheck_domain_nodes(nodes.iter(), INTERFACE_DNS_PRECHECK_LIMIT);
+        assert_eq!(sample.len(), INTERFACE_DNS_PRECHECK_LIMIT);
+        for (i, node) in sample.iter().enumerate() {
+            assert_eq!(node["server"], format!("d{i}.example"));
+        }
     }
 }
