@@ -1,20 +1,20 @@
 # 第三阶段实施计划 · 完成产品化
 
-基线为 2026-12-26 的 v2.0.1（7ce9482）。当前为本地实现与验收阶段，尚未正式发布。建议按兼容性功能版本 v2.1.0 管理，最终版本号在候选冻结时确认。历史性能报告中的 Phase 3 属于另一轮工作。
+基于 `v2.0.1 (7ce9482)` 的第三阶段产品化已于 **2026-12-28** 以 **`v2.1.0`（提交 `8c5f7f1`）** 正式发布，Windows 与 Linux 双平台收据已登记至 `release-receipts` 分支。历史性能报告中的 Phase 3 属于另一轮工作。
 
-## 2026-12-26 实施状态
+## 2026-12-28 实施与发布状态
 
-[本地与实网验收记录](benchmarks/20261226-productization.md)汇总测试、阻塞项及复验入口。以下计划中的勾选仅表示相应实现已落地。人工、实网及远程 CI 的验收以实测记录为准。
+[本地与实网验收记录](benchmarks/20261226-productization.md)汇总发布前测试、阻塞项及复验入口。正式发布状态与双平台收据以 `v2.1.0`（`8c5f7f1`）及 `release-receipts` 分支为准；下方各条历史勾选仅记录对应实现落地情况，未实测项不伪造数据。
 
 | 范围 | 交付入口 | 状态 |
 | --- | --- | --- |
-| 首页与五分钟安装 | [README](../README.md)、[安装](QUICKSTART.md) | 已实现，独立计时待验 |
-| 交互式初始化 | [向导](../rust/crates/cnodes-cli/src/wizard.rs)、[初始化](../rust/crates/cnodes-core/src/init.rs) | 本地确认、取消和预览测试通过，真实终端人工验收待办 |
-| 脱敏诊断 | [诊断实现](../rust/crates/cnodes-core/src/diagnostics.rs)、[排障](TROUBLESHOOTING.md) | Windows 拒写及 Linux 0600 文件权限实测通过 |
-| 升级与回退 | [升级指南](UPGRADE.md) | 通过临时配置迁移和恢复演练，完整服务切换待验 |
-| Linux 构建与交付 | [发布工作流](../.github/workflows/release.yml) | WSL2 双版本原生运行、真实内核及公网抽测已完成，正式 CI 候选待验 |
-| 双语核心文档 | [英文首页](../README.en.md) | 配对、命令块和内部链接检查通过 |
-| 社区与路线图 | [路线图](../ROADMAP.md)、[模板](../.github/ISSUE_TEMPLATE) | 本地 YAML 检查通过，GitHub 渲染待验 |
+| 首页与五分钟安装 | [README](../README.md)、[安装](QUICKSTART.md) | 已随 `v2.1.0` 正式发布；独立外部试用者五分钟安装计时未实测补齐，后续结合真实社区反馈补齐 |
+| 交互式初始化 | [向导](../rust/crates/cnodes-cli/src/wizard.rs)、[初始化](../rust/crates/cnodes-core/src/init.rs) | 已随 `v2.1.0` 正式发布；本地确认、取消和预览测试通过 |
+| 脱敏诊断 | [诊断实现](../rust/crates/cnodes-core/src/diagnostics.rs)、[排障](TROUBLESHOOTING.md) | 已随 `v2.1.0` 正式发布；Windows 拒写及 Linux 0600 文件权限实测通过 |
+| 升级与回退 | [升级指南](UPGRADE.md) | 已随 `v2.1.0` 正式发布；通过临时配置迁移和恢复演练 |
+| Linux 构建与交付 | [发布工作流](../.github/workflows/release.yml) | 已随 `v2.1.0` 正式发布，双平台收据已登记至 `release-receipts`；Linux 系统级 TUN 切换未实测补齐，后续结合真实社区反馈补齐 |
+| 双语核心文档 | [英文首页](../README.en.md) | 已随 `v2.1.0` 正式发布；配对、命令块和内部链接检查通过 |
+| 社区与路线图 | [路线图](../ROADMAP.md)、[模板](../.github/ISSUE_TEMPLATE) | 已随 `v2.1.0` 正式发布；本地 YAML 检查通过 |
 
 ## 目标和边界
 
