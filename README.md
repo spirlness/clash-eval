@@ -66,16 +66,16 @@ flowchart TD
 
 ### 1. 选择安装方式
 
-- **Windows x64** · 从 [v2.0.1 正式版](https://github.com/spirlness/clash-eval/releases/tag/v2.0.1) 下载 `cnodes-v2.0.1-windows-x86_64.zip` 和 `SHA256SUMS.txt` 到同一目录。按下方步骤校验并解压后，在解压目录使用 `.\cnodes.cmd`。
-- **Linux x64 GNU** · v2.0.1 没有 Linux 包，请从源码构建，入口为 `./rust/target/release/cnodes`。
-- **其他版本** · 查看[发布资产](https://github.com/spirlness/clash-eval/releases)并按[安装指南](docs/QUICKSTART.md)校验。Linux 完整包解压后使用 `./cnodes`。
+- **Windows x64** · 从 [v2.1.0 正式版](https://github.com/spirlness/clash-eval/releases/tag/v2.1.0) 下载 `cnodes-v2.1.0-windows-x86_64.zip` 和 `SHA256SUMS.txt` 到同一目录。按下方步骤校验并解压后，在解压目录使用 `.\cnodes.cmd`。
+- **Linux x64 GNU** · 从 [v2.1.0 正式版](https://github.com/spirlness/clash-eval/releases/tag/v2.1.0) 下载 `cnodes-v2.1.0-linux-x86_64.tar.gz` 和 `SHA256SUMS.txt`，按[安装指南](docs/QUICKSTART.md)校验并解压后使用 `./cnodes`；也可从源码构建使用 `./rust/target/release/cnodes`。
+- **其他版本** · 查看[发布资产](https://github.com/spirlness/clash-eval/releases)并按[安装指南](docs/QUICKSTART.md)核验 SHA-256。
 
 <details>
-<summary>Windows v2.0.1 校验与解压 · 在下载目录中打开 PowerShell</summary>
+<summary>Windows v2.1.0 校验与解压 · 在下载目录中打开 PowerShell</summary>
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$zip = 'cnodes-v2.0.1-windows-x86_64.zip'
+$zip = 'cnodes-v2.1.0-windows-x86_64.zip'
 $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
 $sums = Get-Content SHA256SUMS.txt
 if ($sums -notcontains "$hash  $zip") {
@@ -119,7 +119,7 @@ cargo build --locked --release --manifest-path rust/Cargo.toml
 ```
 
 > [!TIP]
-> v2.0.1 使用上面的普通 `init`。当前 `main` 分支还提供 `init --interactive` 和 `diagnose`。若 `init --help` 列出了 `--interactive`，可在终端用向导替换第二行，确认后输入 `y` 写入。
+> v2.1.0 起已内置交互式初始化向导 `init --interactive` 与脱敏诊断 `diagnose`。在交互终端中可用 `init --interactive` 替换上面的第二行，确认后输入 `y` 写入；自动化脚本继续使用普通 `init`。
 
 ### 3. 读懂结果
 

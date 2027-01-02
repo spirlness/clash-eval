@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- 升级 `tiny_http` 至 `0.12.4`，修复 `RUSTSEC-2026-0729`（HTTP Header 注入）与 `RUSTSEC-2026-0730`（HTTP 请求走私）。
+
+### Added
+
+- 新增 `core::inspect_exe` 与 `build_pc::pending_state` 只读诊断接口，并在 `init` / `doctor` / `recover` / `maintain --plan` / `wizard` / `schema` 中输出可执行的依赖与恢复提示。
+- 新增 9 项离线回归测试，覆盖 `PATH` 内核解析、Unix 可执行位、独立 `mihomo` `config.yaml` 提取、损坏 `Country.mmdb` 与损坏 `apply-journal.json`、`doctor` HTTP 401 分类及跨控制器共存事务恢复提示。
+
+### Changed
+
+- 改进 `init` 跨平台探测候选（含独立 `mihomo` 目录与 `XDG_*` 变量），增强 `diagnose` 的 `PATH` 内核与自定义 `paths.coretest` MMDB 有效性校验（保持 schema v1 与 9 键脱敏契约不变）。
+- 同步双语 `README`、`QUICKSTART` 至 `v2.1.0` 双平台正式发布指引，更新双语 `TROUBLESHOOTING` 排障表，并在 `ROADMAP` 中将 `v2.1.0` 产品化移入已完成。
+- 升级依赖：`maxminddb 0.35.0`、`flate2 1.2.0`、`libc 0.2.192`、`indexmap 2.15.0`、`zip 9.10.1`；在 `.github/dependabot.yml` 中忽略 `dtolnay/rust-toolchain` 以保持 MSRV `1.89.0` 固定检查。
+
 ## [2.1.0] - 2026-12-28
 
 - 发布前核对程序、Cargo 与标签版本，检查双平台归档内的文档链接。
