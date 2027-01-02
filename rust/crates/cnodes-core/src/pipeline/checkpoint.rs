@@ -96,7 +96,7 @@ impl Checkpoint {
         Ok(())
     }
     pub(super) fn valid(&self, cfg: &Config, run: &Run) -> Result<()> {
-        if !(0..=3600).contains(&(chrono::Utc::now().timestamp() - self.created)) {
+        if !(0..=3600).contains(&(jiff::Timestamp::now().as_second() - self.created)) {
             bail!("检查点已过期，请重新 maintain")
         }
         if self.fingerprint(cfg, run)? != self.fingerprint {

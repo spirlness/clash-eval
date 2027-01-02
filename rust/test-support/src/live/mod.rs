@@ -9,7 +9,6 @@ use crate::{
     sample::{detect_fallback, file_sha, fixed_sample, recent_sample, verify_baseline},
 };
 use anyhow::{ensure, Context, Result};
-use chrono::Utc;
 use cnodes_core::util::write_text;
 use process::{tree_rss, Running};
 use sandbox::{with_sandbox, Sandbox};
@@ -353,7 +352,12 @@ pub fn run(args: Args) -> Result<bool> {
     let parent = cwd.join("data").join("compare");
     fs::create_dir_all(&parent)?;
     let root = tempfile::Builder::new()
-        .prefix(&Utc::now().format("live-%Y%m%d-%H%M%S-").to_string())
+        .prefix(
+            &jiff::Timestamp::now()
+                .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+                .strftime("live-%Y%m%d-%H%M%S-")
+                .to_string(),
+        )
         .tempdir_in(parent)?
         .keep();
     let folder = root.join("trial");

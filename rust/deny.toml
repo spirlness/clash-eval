@@ -1,7 +1,5 @@
 [advisories]
-ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono upstream maintenance notice only, no security vulnerability; migration tracked post-v2.0" },
-]
+ignore = []
 
 [licenses]
 allow = [

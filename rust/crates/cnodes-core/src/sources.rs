@@ -120,11 +120,11 @@ fn outage_rows(rows: &[serde_json::Value]) -> bool {
 
 /// 读取源清单（使用当前本地日期展开 URL 中的日期占位符）；无法读取时返回空列表。
 pub fn load_sources(path: &Path) -> Vec<(String, String)> {
-    load_sources_on(path, chrono::Local::now().date_naive())
+    load_sources_on(path, jiff::ZonedDateTime::now().date())
 }
 
 /// 读取源清单，并用给定基准日期 `today` 展开 URL 中的日期占位符；无法读取时返回空列表。
-pub fn load_sources_on(path: &Path, today: chrono::NaiveDate) -> Vec<(String, String)> {
+pub fn load_sources_on(path: &Path, today: jiff::civil::Date) -> Vec<(String, String)> {
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
@@ -154,7 +154,7 @@ pub fn load_sources_on(path: &Path, today: chrono::NaiveDate) -> Vec<(String, St
 /// 展开订阅源 URL 中的动态日期占位符（`{YYYY}`、`{MM}`、`{DD}`、`{YYYYMMDD}` 及 `:-Nd` 偏移）。
 ///
 /// 非法、超范围或未闭合的占位符将原样保留。
-pub fn expand_source_url(url: &str, today: chrono::NaiveDate) -> String {
+pub fn expand_source_url(url: &str, today: jiff::civil::Date) -> String {
     let mut out = String::with_capacity(url.len());
     let mut rest = url;
     while let Some(open) = rest.find('{') {
@@ -189,7 +189,7 @@ pub fn expand_source_url(url: &str, today: chrono::NaiveDate) -> String {
     out
 }
 
-fn format_date_placeholder(expr: &str, today: chrono::NaiveDate) -> Option<String> {
+fn format_date_placeholder(expr: &str, today: jiff::civil::Date) -> Option<String> {
     let (token, offset_days) = match expr.split_once(":-") {
         Some((token, suffix)) => {
             let days_str = suffix.strip_suffix('d')?;
@@ -204,7 +204,9 @@ fn format_date_placeholder(expr: &str, today: chrono::NaiveDate) -> Option<Strin
         }
         None => (expr, 0),
     };
-    let target = today.checked_sub_days(chrono::Days::new(offset_days))?;
+    let target = today
+        .checked_sub(jiff::Span::new().days(offset_days as i64))
+        .ok()?;
     let fmt = match token {
         "YYYY" => "%Y",
         "MM" => "%m",
@@ -212,7 +214,7 @@ fn format_date_placeholder(expr: &str, today: chrono::NaiveDate) -> Option<Strin
         "YYYYMMDD" => "%Y%m%d",
         _ => return None,
     };
-    Some(target.format(fmt).to_string())
+    Some(target.strftime(fmt).to_string())
 }
 
 /// 并发下载全部源到 `outdir`；gzip 内容自动解压。
@@ -786,12 +788,12 @@ mod tests {
 
     #[test]
     fn expand_source_url_formats_today_and_day_offsets() {
-        let d1 = chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let d1 = jiff::civil::date(2026, 12, 17);
         assert_eq!(
             expand_source_url("https://example.com/{YYYY}/{MM}/{DD}/{YYYYMMDD}.yaml", d1),
             "https://example.com/2026/12/17/20261217.yaml"
         );
-        let d2 = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let d2 = jiff::civil::date(2026, 1, 1);
         assert_eq!(
             expand_source_url(
                 "https://example.com/{YYYY:-1d}/{MM:-1d}/0-{YYYYMMDD:-1d}.yaml",
@@ -799,7 +801,7 @@ mod tests {
             ),
             "https://example.com/2025/12/0-20251231.yaml"
         );
-        let d3 = chrono::NaiveDate::from_ymd_opt(2024, 3, 1).unwrap();
+        let d3 = jiff::civil::date(2024, 3, 1);
         assert_eq!(
             expand_source_url("https://example.com/{YYYYMMDD:-1d}.yaml", d3),
             "https://example.com/20240229.yaml"
@@ -822,7 +824,7 @@ mod tests {
             "daily\thttps://example.com/{YYYY}/{MM}/{YYYYMMDD}.yaml\nhttps://example.com/{YYYYMMDD:-1d}.txt\n",
         )
         .unwrap();
-        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let today = jiff::civil::date(2026, 12, 17);
         let got = load_sources_on(&path, today);
         assert_eq!(
             got,
