@@ -33,12 +33,15 @@ proxypool 类项目即使已经做过测活，也只当作**预筛选建议**，
 | `Diversan313/apex-parser` | `subs/main/alive_full.txt` | `apex_parser` | 上游实测存活 URI 集合，2026-12-25 实测高产出并含 `hysteria2`。[上游说明](https://github.com/Diversan313/apex-parser) |
 | `indelingDanil/MyAppVPN-subs` | `output/all.txt` | `indelingdanil` | 多分片真实 Xray 测活 `vless` 集合，含 `JP` 与低延迟节点（已覆盖同仓库地区切片）。[上游说明](https://github.com/indelingDanil/MyAppVPN-subs) |
 | `luxxuria/harvester` | `ping_tested.txt` | `luxxuria` | 超小高精 `vless` 实测集合，2026-12-25 实测产出率拔尖。[上游说明](https://github.com/luxxuria/harvester) |
-| `BIN-Network/Free-VPN-Configs` | `catalog/all.txt` | `bin_network` | 三轮真内核核验的小体量目录，提供独有 `SG` 与 `hysteria2` 候选。[上游说明](https://github.com/BIN-Network/Free-VPN-Configs) |
 | `whoahaow/rjsxrd` | `githubmirror/bypass/bypass-all.txt` | `whoahaow` | 持续维护的抗封锁节点列表，覆盖多地区低延迟候选。[上游说明](https://github.com/whoahaow/rjsxrd) |
 | `Au1rxx/free-vpn-subscriptions` | `output/protocol/hysteria2/clash-0001.yaml`、`output/country/SG/clash-0001.yaml` | `au1rxx_hy2`、`au1rxx_sg` | `hysteria2` 与新加坡专项 Clash 切片，2026-12-25 实测延迟低至 161ms。[上游说明](https://github.com/Au1rxx/free-vpn-subscriptions) |
 | `rtwo2/FastNodes` | `outputs/sub/protocols/hysteria2.txt` | `fastnodes_hy2` | `hysteria2` 专项 URI 切片，补齐低延迟 `TW` / `TH` / `US` / `DE`。[上游说明](https://github.com/rtwo2/FastNodes) |
 | `0xRadikal/Free-v2ray-Configs` | `Countries/Singapore.txt`、`Countries/Japan.txt` | `radikal_sg`、`radikal_jp` | 经上游实测出口定位的新加坡 / 日本小体量专项切片，提升亚太命中率。[上游说明](https://github.com/0xRadikal/Free-v2ray-Configs) |
 | `lanzm/MetaFetch` | `list.meta.yml` | `metafetch` | 中文圈多源精选 Clash YAML 小池，2026-12-25 实测提供高密度 `SG` 合格节点。[上游说明](https://github.com/lanzm/MetaFetch) |
+| `svinakraft-maker/FlareFeed` | `public/Top500.txt` | `flarefeed_top500` | 上游筛选前 500 节点集合，2027-01-02 隔离实测 2/2 通过（含全新 `NL` 1242ms `vless`），信噪比 1.34%。[上游说明](https://github.com/svinakraft-maker/FlareFeed) |
+| `iboxz/free-v2ray-collector` | `main/mix.txt` | `iboxz_mix` | 小体量多协议采集集合，2027-01-02 隔离实测 1/1 通过（`PL` 1172ms `vless`），新增候选 57 条。[上游说明](https://github.com/iboxz/free-v2ray-collector) |
+| `chenzhihan1751-cyber/node-sub-zixf` | `sub/v2ray.txt` | `node_sub_zixf` | 聚合公开源并做广告清洗、去重与 TCP 存活检测，2027-01-02 隔离实测 2/3 通过（含 `NL` 1038ms `vless`）。[上游说明](https://github.com/chenzhihan1751-cyber/node-sub-zixf) |
+| `rtwo2/FastNodes` | `outputs/sub/countries/JP.txt` | `fastnodes_jp` | 日本专项国家切片，2027-01-02 隔离实测带来 501 条独有候选并通过 1 条全新 `JP` `vless` 节点。[上游说明](https://github.com/rtwo2/FastNodes) |
 
 同一项目同时提供 YAML 与 URI 时，可以拉取两种格式，因为各自保留的字段可能不同。
 `pool` 按完整连接身份合并等价配置。同一地址使用不同凭据或协议参数时，各配置可独立送测。

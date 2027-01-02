@@ -38,7 +38,6 @@ guhao	https://raw.githubusercontent.com/guhaoxin123/dsh-vpn/main/clash.yaml
 vpnsub	https://raw.githubusercontent.com/VPN-Subcription-Links/ClashX-V2Ray-TopFreeProxy/master/combine/clash.config.yaml
 fcn0	https://freeclashnode.com/uploads/{YYYY}/{MM}/0-{YYYYMMDD}.yaml
 fcn1	https://freeclashnode.com/uploads/{YYYY}/{MM}/1-{YYYYMMDD}.yaml
-fcn2	https://freeclashnode.com/uploads/{YYYY}/{MM}/2-{YYYYMMDD}.yaml
 fcn4	https://freeclashnode.com/uploads/{YYYY}/{MM}/4-{YYYYMMDD}.yaml
 haiwanai	https://raw.githubusercontent.com/haiwanai/free-nodes/main/sub.yaml
 awesomevpn	https://raw.githubusercontent.com/awesome-vpn/awesome-vpn/master/clash.yaml
@@ -70,7 +69,6 @@ latina_sub	https://raw.githubusercontent.com/LalatinaHub/LatinaSub/main/result/s
 apex_parser	https://raw.githubusercontent.com/Diversan313/apex-parser/main/subs/main/alive_full.txt
 indelingdanil	https://raw.githubusercontent.com/indelingDanil/MyAppVPN-subs/output/all.txt
 luxxuria	https://raw.githubusercontent.com/luxxuria/harvester/main/ping_tested.txt
-bin_network	https://raw.githubusercontent.com/BIN-Network/Free-VPN-Configs/main/catalog/all.txt
 whoahaow	https://raw.githubusercontent.com/whoahaow/rjsxrd/main/githubmirror/bypass/bypass-all.txt
 
 # 亚太（SG/JP/TW/TH）与 hysteria2 低延迟专项切片：
@@ -82,3 +80,12 @@ radikal_jp	https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/C
 
 # 中文圈实测精选小池：
 metafetch	https://raw.githubusercontent.com/lanzm/MetaFetch/master/list.meta.yml
+
+# 2027-01-02 隔离实网 scan --all → verify 择优新增（4 个高信噪比/亚太新增源，同步移除 404 死源 bin_network 与低效慢源 fcn2）：
+# 上游实测筛选主源（低延迟 vless 独有新增）：
+flarefeed_top500	https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/main/public/Top500.txt
+iboxz_mix	https://raw.githubusercontent.com/iboxz/free-v2ray-collector/main/main/mix.txt
+node_sub_zixf	https://raw.githubusercontent.com/chenzhihan1751-cyber/node-sub-zixf/main/sub/v2ray.txt
+
+# 亚太（JP）专项国家切片：
+fastnodes_jp	https://raw.githubusercontent.com/rtwo2/FastNodes/outputs/sub/countries/JP.txt
