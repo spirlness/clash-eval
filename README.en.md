@@ -66,16 +66,16 @@ Already installed? Follow the [upgrade guide](docs/en/UPGRADE.md) and skip initi
 
 ### 1. Choose an installation method
 
-- **Windows x64** · Get `cnodes-v2.0.1-windows-x86_64.zip` and `SHA256SUMS.txt` from [v2.0.1](https://github.com/spirlness/clash-eval/releases/tag/v2.0.1). Save both in one directory. Verify and extract below, then run `.\cnodes.cmd` from the extracted directory.
-- **Linux x64 GNU** · v2.0.1 has no Linux archive. Build from source and run `./rust/target/release/cnodes`.
-- **Other versions** · Check the [release assets](https://github.com/spirlness/clash-eval/releases) and [verify the archive](docs/en/QUICKSTART.md). Linux archives use `./cnodes`.
+- **Windows x64** · Get `cnodes-v2.1.0-windows-x86_64.zip` and `SHA256SUMS.txt` from [v2.1.0](https://github.com/spirlness/clash-eval/releases/tag/v2.1.0). Save both in one directory. Verify and extract below, then run `.\cnodes.cmd` from the extracted directory.
+- **Linux x64 GNU** · Get `cnodes-v2.1.0-linux-x86_64.tar.gz` and `SHA256SUMS.txt` from [v2.1.0](https://github.com/spirlness/clash-eval/releases/tag/v2.1.0). Follow the [setup guide](docs/en/QUICKSTART.md) to verify and extract, then run `./cnodes` (or build from source and run `./rust/target/release/cnodes`).
+- **Other versions** · Check the [release assets](https://github.com/spirlness/clash-eval/releases) and verify SHA-256 with the [setup guide](docs/en/QUICKSTART.md).
 
 <details>
-<summary>Verify and extract Windows v2.0.1 · open PowerShell in the download directory</summary>
+<summary>Verify and extract Windows v2.1.0 · open PowerShell in the download directory</summary>
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$zip = 'cnodes-v2.0.1-windows-x86_64.zip'
+$zip = 'cnodes-v2.1.0-windows-x86_64.zip'
 $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
 $sums = Get-Content SHA256SUMS.txt
 if ($sums -notcontains "$hash  $zip") {
@@ -119,7 +119,7 @@ Run one line at a time and stop on errors. The first line previews detected path
 ```
 
 > [!TIP]
-> Use plain `init` with v2.0.1. The `main` branch also includes `init --interactive` and `diagnose`. If `init --help` lists `--interactive`, you can use the wizard in a terminal in place of the second line. Enter `y` to confirm writes.
+> Starting with v2.1.0, `init --interactive` and redacted `diagnose` are built in. In a terminal you can replace the second line with `init --interactive` and enter `y` to confirm writes; keep plain `init` for scripts.
 
 ### 3. Check the result
 

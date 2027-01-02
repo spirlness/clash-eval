@@ -4,7 +4,7 @@
 
 计时从下载和外部资源就绪开始，到本地校验和只读计划完成为止。五分钟是目标，尚待独立计时。使用普通用户，在可写空目录放入同一[发布版本](https://github.com/spirlness/clash-eval/releases)的一个完整包和 SHA256SUMS.txt。请准备可信来源的 mihomo、客户端目录及 Country.mmdb。可跳过缺失项完成配置预览，实际维护前须检查依赖。已有配置请走[升级](UPGRADE.md)。
 
-**v2.0.1** 提供 Windows 完整包，按下方示例使用普通 `init`。仅当 `init --help` 列出 `--interactive` 时才可用 `init --interactive` 替换普通 `init`。Linux 源码安装见[首页](../README.md)。
+**v2.1.0** 起同时提供 Windows x64 与 Linux x64 GNU 完整包，并内置可选交互向导 `init --interactive`（可在终端替换下方普通 `init`）与脱敏诊断 `diagnose`。源码构建说明见[首页](../README.md)。
 
 先读完再逐行执行，任一错误立即停止。若使用向导，回车采用探测值或跳过，输入 y 才写入。若取消或未出现完成提示，不要继续。
 

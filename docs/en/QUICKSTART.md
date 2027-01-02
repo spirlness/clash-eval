@@ -4,7 +4,7 @@
 
 The five-minute target runs from having the files ready to a validated local plan. Independent timing is pending. As a regular user, place one full archive and SHA256SUMS.txt from the [same release](https://github.com/spirlness/clash-eval/releases) in an empty writable directory. Prepare a trusted mihomo executable, client directory and Country.mmdb. Missing dependencies can be skipped for setup only. Existing installation? [Upgrade instead](UPGRADE.md).
 
-**v2.0.1** ships a Windows archive. Use plain `init` as shown below. If `init --help` includes `--interactive`, you can replace plain `init` with `init --interactive`. For a Linux source build, follow the [README](../../README.en.md).
+**v2.1.0** ships archives for both Windows x64 and Linux x64 GNU, including the optional `init --interactive` wizard (which can replace plain `init` in a terminal) and redacted `diagnose`. For source builds, see the [README](../../README.en.md).
 
 Read first, then run one command at a time. Stop on any error. In the optional wizard, Enter accepts detection or skips a missing path. Only y confirms writes. Stop if you cancel or do not see completion.
 
